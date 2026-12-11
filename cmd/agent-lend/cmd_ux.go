@@ -155,7 +155,10 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 			}
 			if chosen != nil {
 				peer, pErr := client.FindLender(env.paths.PeersPath(), chosen.PeerID, "")
-				if pErr == nil {
+				if pErr != nil {
+					// Orphaned lease for an unpaired lender; remove it cleanly.
+					_ = env.book.Remove(chosen.LeaseID)
+				} else {
 					conn, cErr := client.Connect(ctx, peer, a.dialOptions(env.bcfg))
 					if cErr != nil {
 						return cErr
@@ -170,6 +173,7 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 					_ = conn.Close()
 					// Stale lease on lender; remove from local book and request a fresh one.
 					_ = env.book.Remove(chosen.LeaseID)
+					fmt.Fprintf(a.err, "Previous %s lease on %s has ended; starting a new one.\n", chosen.EffectiveAgent(), peer.Name)
 					if !agentSpecified {
 						agentName = chosen.EffectiveAgent()
 					}

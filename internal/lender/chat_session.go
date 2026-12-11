@@ -670,6 +670,9 @@ func (s *chatSession) applyTurnModel(reqModel string) (string, error) {
 	s.mu.Lock()
 	m := s.model
 	s.mu.Unlock()
+	if m != "" && !s.d.launcher.isModelAllowed(m) {
+		return "", fmt.Errorf("model %q is not allowed by the lender", m)
+	}
 	return m, nil
 }
 

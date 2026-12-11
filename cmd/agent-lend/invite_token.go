@@ -39,15 +39,31 @@ func encodeInviteToken(p *service.PairInfo) string {
 }
 
 func isInviteToken(s string) bool {
-	return strings.HasPrefix(strings.TrimSpace(s), inviteTokenPrefix)
+	return extractInviteToken(s) != ""
+}
+
+// extractInviteToken pulls an alend1:... token from either a bare token or a
+// pasted command like "agent-lend join alend1:...".
+func extractInviteToken(s string) string {
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, inviteTokenPrefix) {
+		return s
+	}
+	for _, field := range strings.Fields(s) {
+		cleaned := strings.Trim(field, `"'`)
+		if strings.HasPrefix(cleaned, inviteTokenPrefix) {
+			return cleaned
+		}
+	}
+	return ""
 }
 
 func decodeInviteToken(s string) (invitePayload, error) {
-	s = strings.TrimSpace(s)
-	if !strings.HasPrefix(s, inviteTokenPrefix) {
+	tok := extractInviteToken(s)
+	if tok == "" {
 		return invitePayload{}, errors.New("invite token must start with " + inviteTokenPrefix)
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(s, inviteTokenPrefix))
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(tok, inviteTokenPrefix))
 	if err != nil {
 		return invitePayload{}, fmt.Errorf("invalid invite token: %w", err)
 	}

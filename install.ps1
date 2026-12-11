@@ -53,7 +53,12 @@ try {
     Copy-Item -Path (Join-Path $ExtractDir "agent-lend.exe") -Destination (Join-Path $InstallDir "agent-lend.exe") -Force
     $DaemonExe = Join-Path $ExtractDir "agent-lendd.exe"
     if (Test-Path $DaemonExe) {
-        Copy-Item -Path $DaemonExe -Destination (Join-Path $InstallDir "agent-lendd.exe") -Force
+        try {
+            Copy-Item -Path $DaemonExe -Destination (Join-Path $InstallDir "agent-lendd.exe") -Force
+        }
+        catch {
+            Write-Warning "Could not replace agent-lendd.exe (it may be running). Stop the background daemon and re-run the installer to update it."
+        }
     }
 
     # Add install dir to User PATH permanently AND to this PowerShell session.
