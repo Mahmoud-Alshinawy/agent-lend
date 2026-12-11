@@ -73,17 +73,19 @@ type command struct {
 
 func commands() []command {
 	return []command{
-		{name: "init", group: "Setup", summary: "Set up this machine (4 questions)", run: cmdInit},
+		{name: "init", group: "Setup", summary: "Quick setup wizard for this machine", run: cmdInit},
 		{name: "config", group: "Setup", args: "get|set <key> [value]", summary: "Read or change a setting", run: cmdConfig},
 		{name: "doctor", group: "Setup", summary: "Check this machine for problems", run: cmdDoctor},
 		{name: "service", group: "Setup", args: "install|uninstall|status", summary: "Manage the auto-start lender daemon", run: cmdService},
 
 		{name: "lend", group: "Lend", summary: "Start the lender daemon in the foreground", run: cmdLend},
-		{name: "invite", aliases: []string{"pair"}, group: "Lend", summary: "Create a one-time code for a borrower to join", run: cmdPair},
+		{name: "invite", aliases: []string{"pair"}, group: "Lend", summary: "Create a one-time invite token & code for a borrower", run: cmdPair},
+		{name: "watch", group: "Lend", summary: "Live dashboard of active leases and quota", run: cmdWatch},
+		{name: "peers", group: "Lend", args: "[list|remove|trust|untrust]", summary: "Manage paired friends and auto-approve rules", run: cmdPeers},
 		{name: "stop", group: "Lend", args: "[lease-id]", summary: "End a borrowed or lent lease", run: cmdStop},
 		{name: "status", group: "Lend", summary: "Show leases you hold and lend", run: cmdStatus},
 
-		{name: "join", group: "Borrow", args: "[code]", summary: "Pair with a lender", run: cmdJoin},
+		{name: "join", group: "Borrow", args: "[invite-token]", summary: "Pair with a lender", run: cmdJoin},
 		{name: "use", aliases: []string{"borrow"}, group: "Borrow", args: "[agent] [prompt]", summary: "Start or resume a borrowed agent chat", run: cmdUse},
 
 		// Backward-compatible aliases (hidden from grouped help, still runnable).

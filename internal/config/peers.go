@@ -39,19 +39,97 @@ func (e PeerEndpoints) Ordered(preferTailscale bool) []string {
 	return out
 }
 
+// AutoApprovePolicy controls automatic lease approval for a trusted borrower.
+// Any positive limit acts as an upper bound that the request must stay within;
+// requests exceeding the policy fall back to the normal interactive popup.
+type AutoApprovePolicy struct {
+	Enabled        bool     `json:"enabled"`
+	MaxHours       float64  `json:"max_hours,omitempty"`
+	MaxFiveHourPct float64  `json:"max_five_hour_pct,omitempty"`
+	MaxWeeklyPct   float64  `json:"max_weekly_pct,omitempty"`
+	MaxUSD         float64  `json:"max_usd,omitempty"`
+	MaxTurns       int64    `json:"max_turns,omitempty"`
+	AllowedAgents  []string `json:"allowed_agents,omitempty"`
+}
+
+// Validate checks AutoApprovePolicy bounds.
+func (p *AutoApprovePolicy) Validate() error {
+	if p == nil {
+		return nil
+	}
+	if p.MaxHours < 0 || p.MaxUSD < 0 || p.MaxTurns < 0 {
+		return errors.New("auto_approve limits must not be negative")
+	}
+	if p.MaxFiveHourPct < 0 || p.MaxFiveHourPct > 100 {
+		return errors.New("auto_approve max_five_hour_pct must be between 0 and 100")
+	}
+	if p.MaxWeeklyPct < 0 || p.MaxWeeklyPct > 100 {
+		return errors.New("auto_approve max_weekly_pct must be between 0 and 100")
+	}
+	return nil
+}
+
+// Allows reports whether a lease request qualifies for automatic approval under
+// this policy. Experimental agents are never auto-approved unless explicitly
+// named in AllowedAgents.
+func (p *AutoApprovePolicy) Allows(agent string, experimental bool, dur time.Duration, fiveHourPct, weeklyPct, maxUSD float64, maxTurns int64) bool {
+	if p == nil || !p.Enabled {
+		return false
+	}
+	agent = strings.ToLower(strings.TrimSpace(agent))
+	if agent == "" {
+		agent = "claude"
+	}
+	if len(p.AllowedAgents) > 0 {
+		matched := false
+		for _, allowed := range p.AllowedAgents {
+			a := strings.ToLower(strings.TrimSpace(allowed))
+			if a == "antigravity" {
+				a = "agy"
+			}
+			if a == agent {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	} else if experimental {
+		return false
+	}
+	if p.MaxHours > 0 && dur.Hours() > p.MaxHours+1e-9 {
+		return false
+	}
+	if p.MaxFiveHourPct > 0 && (fiveHourPct <= 0 || fiveHourPct > p.MaxFiveHourPct+1e-9) {
+		return false
+	}
+	if p.MaxWeeklyPct > 0 && (weeklyPct <= 0 || weeklyPct > p.MaxWeeklyPct+1e-9) {
+		return false
+	}
+	if p.MaxUSD > 0 && (maxUSD <= 0 || maxUSD > p.MaxUSD+1e-9) {
+		return false
+	}
+	if p.MaxTurns > 0 && (maxTurns <= 0 || maxTurns > p.MaxTurns) {
+		return false
+	}
+	return true
+}
+
 // Peer represents a paired peer stored in peers.json.
 // Borrowers persist Token (plaintext bearer token); lenders persist TokenHash (SHA-256 hex).
 type Peer struct {
-	ID         string        `json:"id"`
-	Name       string        `json:"name"`
-	Role       PeerRole      `json:"role"`
-	Endpoints  PeerEndpoints `json:"endpoints"`
-	SPKIPin    string        `json:"spki_pin,omitempty"`
-	Token      string        `json:"token,omitempty"`
-	TokenHash  string        `json:"token_hash,omitempty"`
-	AddedAt    time.Time     `json:"added_at"`
-	LastSeenAt time.Time     `json:"last_seen_at,omitempty"`
-	Revoked    bool          `json:"revoked,omitempty"`
+	ID          string             `json:"id"`
+	Name        string             `json:"name"`
+	Role        PeerRole           `json:"role"`
+	Endpoints   PeerEndpoints      `json:"endpoints"`
+	SPKIPin     string             `json:"spki_pin,omitempty"`
+	Token       string             `json:"token,omitempty"`
+	TokenHash   string             `json:"token_hash,omitempty"`
+	AddedAt     time.Time          `json:"added_at"`
+	LastSeenAt  time.Time          `json:"last_seen_at,omitempty"`
+	Revoked     bool               `json:"revoked,omitempty"`
+	AutoApprove *AutoApprovePolicy `json:"auto_approve,omitempty"`
 }
 
 // Validate checks required fields on a Peer record.
@@ -69,6 +147,9 @@ func (p Peer) Validate() error {
 	}
 	if p.Token != "" && p.TokenHash != "" {
 		return errors.New("peer must not store both plaintext token and token_hash")
+	}
+	if err := p.AutoApprove.Validate(); err != nil {
+		return err
 	}
 	return nil
 }

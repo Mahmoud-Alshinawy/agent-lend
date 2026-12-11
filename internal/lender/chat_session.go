@@ -48,6 +48,7 @@ type chatSession struct {
 	stream        io.ReadWriteCloser
 	claudeID      string
 	resumable     bool // claudeID names a conversation that exists
+	model         string
 	turn          *chatTurn
 	paused        *protocol.TurnEvent
 	closing       bool
@@ -55,6 +56,7 @@ type chatSession struct {
 	mcp           map[string]chan io.ReadWriteCloser
 	authNoted     bool
 	adapter       adapters.Adapter
+	adapterModel  string
 	adapterSpec   *adapters.LaunchSpec
 	adapterParser adapters.ExecStreamParser
 	adapterSecret string
@@ -82,6 +84,7 @@ func newChatSession(d *Daemon, pc *peerConn, open protocol.SessionOpen, lease Le
 		leaseID:     lease.ID,
 		peerID:      lease.PeerID,
 		open:        open,
+		model:       strings.TrimSpace(open.Model),
 		ws:          ws,
 		gate:        NewCutoffGate(),
 		releaseSlot: releaseSlot,
@@ -290,6 +293,11 @@ func (s *chatSession) runTurn(t *chatTurn, req protocol.TurnRequest) {
 		s.send(protocol.TurnEvent{TurnID: t.id, Kind: protocol.TurnEnd, Interrupted: interrupted, IsError: failed != ""})
 	}()
 
+	model, err := s.applyTurnModel(req.Model)
+	if err != nil {
+		failed = err.Error()
+		return
+	}
 	if req.NewConversation {
 		s.mu.Lock()
 		s.claudeID, s.resumable = "", false
@@ -336,7 +344,7 @@ func (s *chatSession) runTurn(t *chatTurn, req protocol.TurnRequest) {
 		SessionID:           s.id,
 		Workdir:             s.open.Workdir,
 		SystemPromptContext: s.open.SystemPromptContext,
-		Model:               s.open.Model,
+		Model:               model,
 		ClaudeSessionID:     claudeID,
 		Resume:              resume,
 		MCPBridgeAddr:       bridge.Addr(),
@@ -631,6 +639,29 @@ func (d *Daemon) summarize(leaseID, sessionID, transcript string) string {
 		return ""
 	}
 	return out.Text
+}
+
+func (s *chatSession) applyTurnModel(reqModel string) (string, error) {
+	reqModel = strings.TrimSpace(reqModel)
+	if reqModel != "" {
+		if strings.EqualFold(reqModel, "default") {
+			s.mu.Lock()
+			s.model = ""
+			s.mu.Unlock()
+			return "", nil
+		}
+		if !s.d.launcher.isModelAllowed(reqModel) {
+			return "", fmt.Errorf("model %q is not allowed by the lender", reqModel)
+		}
+		s.mu.Lock()
+		s.model = reqModel
+		s.mu.Unlock()
+		return reqModel, nil
+	}
+	s.mu.Lock()
+	m := s.model
+	s.mu.Unlock()
+	return m, nil
 }
 
 func (s *chatSession) claudeUsageEvent(turnID string, p StatusLinePayload) protocol.TurnEvent {

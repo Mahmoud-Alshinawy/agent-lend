@@ -1,0 +1,419 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+	"text/tabwriter"
+
+	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/service"
+)
+
+func cmdPeers(ctx context.Context, a *app, args []string) error {
+	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "-help") {
+		printPeersHelp(a)
+		return nil
+	}
+	if len(args) == 0 || args[0] == "list" || args[0] == "ls" {
+		rest := args
+		if len(rest) > 0 && (rest[0] == "list" || rest[0] == "ls") {
+			rest = rest[1:]
+		}
+		return cmdPeersList(a, rest)
+	}
+	switch args[0] {
+	case "remove", "rm", "unpair", "kick":
+		return cmdPeersRemove(ctx, a, args[1:])
+	case "trust":
+		return cmdPeersTrust(a, args[1:])
+	case "untrust":
+		return cmdPeersUntrust(a, args[1:])
+	default:
+		return usagef("unknown peers subcommand %q (expected list, remove, trust, or untrust)", args[0])
+	}
+}
+
+func printPeersHelp(a *app) {
+	fmt.Fprintln(a.err, `Usage: agent-lend peers [subcommand]
+
+Subcommands:
+  list                  Show all paired lenders and borrowers (default)
+  remove [name]         Unpair a lender or revoke a borrower (aliases: unpair, kick)
+  trust [name]          Auto-approve lease requests from a trusted borrower
+  untrust [name]        Require popup approval again for a borrower`)
+}
+
+func loadPeersOrEmpty(path string) (*config.PeerStore, error) {
+	store, err := config.LoadPeers(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return config.NewPeerStore(), nil
+	}
+	return store, err
+}
+
+func formatAutoApprove(p *config.AutoApprovePolicy) string {
+	if p == nil || !p.Enabled {
+		return "popup"
+	}
+	var parts []string
+	if p.MaxHours > 0 {
+		parts = append(parts, fmt.Sprintf("<=%gh", p.MaxHours))
+	}
+	if p.MaxFiveHourPct > 0 {
+		parts = append(parts, fmt.Sprintf("5h<=%.0f%%", p.MaxFiveHourPct))
+	}
+	if p.MaxWeeklyPct > 0 {
+		parts = append(parts, fmt.Sprintf("wk<=%.0f%%", p.MaxWeeklyPct))
+	}
+	if p.MaxUSD > 0 {
+		parts = append(parts, fmt.Sprintf("<=$%.2f", p.MaxUSD))
+	}
+	if p.MaxTurns > 0 {
+		parts = append(parts, fmt.Sprintf("<=%d turns", p.MaxTurns))
+	}
+	if len(p.AllowedAgents) > 0 {
+		parts = append(parts, strings.Join(p.AllowedAgents, "/"))
+	}
+	if len(parts) == 0 {
+		return "auto (any)"
+	}
+	return "auto (" + strings.Join(parts, ", ") + ")"
+}
+
+func cmdPeersList(a *app, args []string) error {
+	if _, err := parse(a.flags("peers list", ""), args); err != nil {
+		return err
+	}
+	paths, err := a.resolvePaths()
+	if err != nil {
+		return err
+	}
+	store, err := loadPeersOrEmpty(paths.PeersPath())
+	if err != nil {
+		return err
+	}
+	var lenders, borrowers []config.Peer
+	for _, p := range store.Peers {
+		if p.Revoked {
+			continue
+		}
+		if p.Role == config.RoleLender {
+			lenders = append(lenders, p)
+		} else {
+			borrowers = append(borrowers, p)
+		}
+	}
+	w := tabwriter.NewWriter(a.out, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "Paired Borrowers (can borrow from you):")
+	if len(borrowers) == 0 {
+		fmt.Fprintln(w, "  none (run `agent-lend invite` to pair someone)")
+	}
+	for _, p := range borrowers {
+		seen := "never"
+		if !p.LastSeenAt.IsZero() {
+			seen = p.LastSeenAt.Local().Format("Mon 15:04")
+		}
+		fmt.Fprintf(w, "  %s\t%s\tlast seen %s\n", p.Name, formatAutoApprove(p.AutoApprove), seen)
+	}
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Paired Lenders (you can borrow from):")
+	if len(lenders) == 0 {
+		fmt.Fprintln(w, "  none (run `agent-lend join` to pair with a lender)")
+	}
+	for _, p := range lenders {
+		addr := p.Endpoints.Tailscale
+		if addr == "" {
+			addr = p.Endpoints.LAN
+		}
+		fmt.Fprintf(w, "  %s\t%s\n", p.Name, addr)
+	}
+	return w.Flush()
+}
+
+func cmdPeersRemove(ctx context.Context, a *app, args []string) error {
+	fs := a.flags("peers remove", "[name]")
+	reason := fs.String("reason", "", "reason shown if revoking active borrower leases")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 1 {
+		return usagef("peers remove takes at most one peer name")
+	}
+	paths, err := a.resolvePaths()
+	if err != nil {
+		return err
+	}
+	store, err := loadPeersOrEmpty(paths.PeersPath())
+	if err != nil {
+		return err
+	}
+	var active []config.Peer
+	for _, p := range store.Peers {
+		if !p.Revoked {
+			active = append(active, p)
+		}
+	}
+	if len(active) == 0 {
+		return errors.New("no paired peers to remove")
+	}
+
+	var target config.Peer
+	if len(pos) == 1 {
+		found := false
+		for _, p := range active {
+			if strings.EqualFold(p.Name, pos[0]) || p.ID == pos[0] {
+				target = p
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("no paired peer named %q", pos[0])
+		}
+	} else {
+		opts := make([]string, len(active))
+		for i, p := range active {
+			opts[i] = fmt.Sprintf("[%s] %s", p.Role, p.Name)
+		}
+		idx, err := a.pick("Paired peers:", "Pick a peer to remove", opts, -1)
+		if err != nil {
+			return err
+		}
+		target = active[idx]
+	}
+
+	if target.Role == config.RoleBorrower {
+		_, callErr := service.Call(ctx, paths, service.ControlRequest{
+			Op:     service.OpRevokePeer,
+			PeerID: target.ID,
+			Reason: *reason,
+		})
+		if callErr != nil {
+			if !errors.Is(callErr, service.ErrDaemonNotRunning) {
+				return callErr
+			}
+			target.Revoked = true
+			target.AutoApprove = nil
+			if err := store.Upsert(target); err != nil {
+				return err
+			}
+			if err := config.SavePeers(paths.PeersPath(), store); err != nil {
+				return err
+			}
+		}
+		fmt.Fprintf(a.out, "Removed borrower %s (access revoked).\n", target.Name)
+		return nil
+	}
+
+	store.Remove(target.ID)
+	if err := config.SavePeers(paths.PeersPath(), store); err != nil {
+		return err
+	}
+	if bcfg, err := loadBorrower(paths); err == nil && strings.EqualFold(bcfg.DefaultPeer, target.Name) {
+		bcfg.DefaultPeer = ""
+		_ = config.SaveBorrowerConfig(paths.BorrowerConfigPath(), bcfg)
+	}
+	book := client.NewLeaseBook(paths.DataDir)
+	if leases, err := book.List(); err == nil {
+		for _, l := range leases {
+			if l.PeerID == target.ID {
+				_ = book.Remove(l.LeaseID)
+			}
+		}
+	}
+	fmt.Fprintf(a.out, "Unpaired lender %s.\n", target.Name)
+	return nil
+}
+
+func cmdPeersTrust(a *app, args []string) error {
+	fs := a.flags("peers trust", "[name]")
+	maxHours := fs.Float64("hours", 0, "maximum lease hours to auto-approve (0 = no cap)")
+	max5h := fs.Float64("5h", 0, "maximum 5-hour quota % to auto-approve (0 = no cap)")
+	maxWeekly := fs.Float64("weekly", 0, "maximum weekly quota % to auto-approve (0 = no cap)")
+	maxUSD := fs.Float64("usd", 0, "maximum USD budget to auto-approve (0 = no cap)")
+	maxTurns := fs.Int64("turns", 0, "maximum turns to auto-approve (0 = no cap)")
+	var agents listFlag
+	fs.Var(&agents, "agents", "comma-separated allowed agents (default: any non-experimental)")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 1 {
+		return usagef("peers trust takes at most one borrower name")
+	}
+	explicit := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+
+	paths, err := a.resolvePaths()
+	if err != nil {
+		return err
+	}
+	store, err := loadPeersOrEmpty(paths.PeersPath())
+	if err != nil {
+		return err
+	}
+	var borrowers []config.Peer
+	for _, p := range store.Peers {
+		if p.Role == config.RoleBorrower && !p.Revoked {
+			borrowers = append(borrowers, p)
+		}
+	}
+	if len(borrowers) == 0 {
+		return errors.New("no paired borrowers yet (run `agent-lend invite` first)")
+	}
+
+	var target config.Peer
+	if len(pos) == 1 {
+		found := false
+		for _, p := range borrowers {
+			if strings.EqualFold(p.Name, pos[0]) || p.ID == pos[0] {
+				target = p
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("no paired borrower named %q", pos[0])
+		}
+	} else if len(borrowers) == 1 {
+		target = borrowers[0]
+	} else {
+		opts := make([]string, len(borrowers))
+		for i, p := range borrowers {
+			opts[i] = fmt.Sprintf("%s (%s)", p.Name, formatAutoApprove(p.AutoApprove))
+		}
+		idx, err := a.pick("Paired borrowers:", "Pick a borrower to trust", opts, 0)
+		if err != nil {
+			return err
+		}
+		target = borrowers[idx]
+	}
+
+	policy := &config.AutoApprovePolicy{
+		Enabled:        true,
+		MaxHours:       *maxHours,
+		MaxFiveHourPct: *max5h,
+		MaxWeeklyPct:   *maxWeekly,
+		MaxUSD:         *maxUSD,
+		MaxTurns:       *maxTurns,
+		AllowedAgents:  []string(agents),
+	}
+	if !hasAnyLeaseLimitFlag(explicit) && !explicit["agents"] {
+		idx, err := a.pick(fmt.Sprintf("Auto-approve rule for %s:", target.Name), "Pick trust limit", []string{
+			"Up to 2 hours, 10% 5-hour cap (Recommended)",
+			"Up to 4 hours, 20% 5-hour cap",
+			"Up to 8 hours, 30% 5-hour cap",
+			"Any non-experimental request (no cap)",
+			"Custom limits...",
+		}, 0)
+		if err != nil {
+			return err
+		}
+		switch idx {
+		case 0:
+			policy.MaxHours, policy.MaxFiveHourPct = 2, 10
+		case 1:
+			policy.MaxHours, policy.MaxFiveHourPct = 4, 20
+		case 2:
+			policy.MaxHours, policy.MaxFiveHourPct = 8, 30
+		case 3:
+		case 4:
+			h, err := a.promptFloat("Max hours to auto-approve (0 = unlimited)", 0, 720, true)
+			if err != nil {
+				return err
+			}
+			fh, err := a.promptFloat("Max 5-hour % to auto-approve (0 = unlimited)", 0, 100, true)
+			if err != nil {
+				return err
+			}
+			wk, err := a.promptFloat("Max weekly % to auto-approve (0 = unlimited)", 0, 100, true)
+			if err != nil {
+				return err
+			}
+			policy.MaxHours, policy.MaxFiveHourPct, policy.MaxWeeklyPct = h, fh, wk
+		}
+	}
+	if err := policy.Validate(); err != nil {
+		return usageError{err.Error()}
+	}
+
+	target.AutoApprove = policy
+	if err := store.Upsert(target); err != nil {
+		return err
+	}
+	if err := config.SavePeers(paths.PeersPath(), store); err != nil {
+		return err
+	}
+	fmt.Fprintf(a.out, "Trusted %s: %s (active immediately).\n", target.Name, formatAutoApprove(policy))
+	return nil
+}
+
+func cmdPeersUntrust(a *app, args []string) error {
+	pos, err := parse(a.flags("peers untrust", "[name]"), args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 1 {
+		return usagef("peers untrust takes at most one borrower name")
+	}
+	paths, err := a.resolvePaths()
+	if err != nil {
+		return err
+	}
+	store, err := loadPeersOrEmpty(paths.PeersPath())
+	if err != nil {
+		return err
+	}
+	var trusted []config.Peer
+	for _, p := range store.Peers {
+		if p.Role == config.RoleBorrower && !p.Revoked && p.AutoApprove != nil && p.AutoApprove.Enabled {
+			trusted = append(trusted, p)
+		}
+	}
+	if len(trusted) == 0 {
+		return errors.New("no borrowers currently have auto-approve enabled")
+	}
+
+	var target config.Peer
+	if len(pos) == 1 {
+		found := false
+		for _, p := range trusted {
+			if strings.EqualFold(p.Name, pos[0]) || p.ID == pos[0] {
+				target = p
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("borrower %q does not have auto-approve enabled", pos[0])
+		}
+	} else if len(trusted) == 1 {
+		target = trusted[0]
+	} else {
+		opts := make([]string, len(trusted))
+		for i, p := range trusted {
+			opts[i] = fmt.Sprintf("%s (%s)", p.Name, formatAutoApprove(p.AutoApprove))
+		}
+		idx, err := a.pick("Trusted borrowers:", "Pick a borrower to untrust", opts, -1)
+		if err != nil {
+			return err
+		}
+		target = trusted[idx]
+	}
+
+	target.AutoApprove = nil
+	if err := store.Upsert(target); err != nil {
+		return err
+	}
+	if err := config.SavePeers(paths.PeersPath(), store); err != nil {
+		return err
+	}
+	fmt.Fprintf(a.out, "Disabled auto-approve for %s (popup approval required).\n", target.Name)
+	return nil
+}

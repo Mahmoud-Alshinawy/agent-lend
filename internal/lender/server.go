@@ -379,6 +379,23 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 	}
 
 	approved := pc.daemon.cfg.AutoApproveTrusted
+	autoApprovedByPolicy := false
+	if !approved {
+		if livePeer, ok := pc.daemon.lookupLivePeer(pc.peer.ID); ok {
+			if livePeer.Revoked {
+				_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
+					RequestID: req.RequestID,
+					Approved:  false,
+					Reason:    "peer access has been revoked",
+				})
+				return
+			}
+			if livePeer.AutoApprove.Allows(agent, ad != nil && ad.Experimental(), dur, req.FiveHourPct, req.WeeklyPct, req.MaxUSD, req.MaxTurns) {
+				approved = true
+				autoApprovedByPolicy = true
+			}
+		}
+	}
 	denyReason := ""
 
 	if !approved {
@@ -479,6 +496,17 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		ResetsAt:               resetsAt,
 		AllowedModels:          pc.daemon.cfg.AllowedModels,
 	})
+	if autoApprovedByPolicy && pc.daemon.plat != nil {
+		peerName, leaseAgent, leaseDur := pc.peer.Name, rec.Agent, dur
+		go func() {
+			nctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = pc.daemon.plat.Notify(nctx, platform.Notification{
+				Title: "Agent-Lend Auto-Approved",
+				Body:  fmt.Sprintf("Approved %s lease for %s (%s)", leaseAgent, peerName, leaseDur.Round(time.Minute)),
+			})
+		}()
+	}
 }
 
 func (pc *peerConn) handleLeaseRelease(env protocol.Envelope) {
@@ -615,6 +643,7 @@ func (pc *peerConn) handleSessionOpen(env protocol.Envelope) {
 		Resumed:          resumed,
 		ConversationLost: lost,
 		ExpiresAt:        rec.ExpiresAt,
+		AllowedModels:    pc.daemon.cfg.AllowedModels,
 	}
 	if rec.State == protocol.LeasePaused {
 		ack.Paused = &protocol.LeasePause{

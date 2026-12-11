@@ -122,6 +122,14 @@ func (d *Daemon) handleControl(ctx context.Context, req ControlRequest) ControlR
 		}
 		s := summarize(rec, d.peerNames())
 		return ControlResponse{Lease: &s}
+	case OpRevokePeer:
+		if req.PeerID == "" {
+			return ControlResponse{Error: "peer_id is required"}
+		}
+		if err := d.RevokePeer(req.PeerID, strings.TrimSpace(req.Reason)); err != nil {
+			return ControlResponse{Error: err.Error()}
+		}
+		return ControlResponse{}
 	case OpStatus:
 		st := d.status()
 		return ControlResponse{Status: &st}

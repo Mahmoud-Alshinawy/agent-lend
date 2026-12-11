@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/agent-lend/agent-lend/internal/gate"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
 
@@ -24,10 +25,12 @@ const (
 )
 
 const helpText = `Local commands (never sent to the lender):
-  /exit     leave; the lease stays and ` + "`agent-lend use`" + ` picks the conversation up again
-  /status   show the lease, its time left and the lender's quota
-  /new      start a new conversation
-  /help     show this help
+  /exit                    leave; the lease stays and ` + "`agent-lend use`" + ` picks the conversation up again
+  /status                  show the lease, time left, usage, mode, and model
+  /model [name|default]    show or switch the model for the next turn (e.g. /model opus)
+  /mode [ask|allowlist|auto]  show or switch local tool approval mode
+  /new                     start a new conversation
+  /help                    show this help
 Ctrl+C stops a running reply; pressing it twice at an empty prompt exits.
 End a line with \ to continue on the next line. Start a message with // to send a literal /.`
 
@@ -509,12 +512,28 @@ func (s *session) submit(ctx context.Context, text string) bool {
 		return false
 	}
 	if strings.HasPrefix(trimmed, "/") && !strings.HasPrefix(trimmed, "//") {
-		cmd := strings.Fields(trimmed)[0]
+		fields := strings.Fields(trimmed)
+		cmd := fields[0]
+		arg := ""
+		if len(fields) > 1 {
+			arg = strings.TrimSpace(strings.TrimPrefix(trimmed, cmd))
+		}
 		switch cmd {
 		case "/exit", "/quit":
 			return true
 		case "/status":
 			s.showStatus(ctx)
+			return false
+		case "/mode":
+			s.handleModeCommand(arg)
+			return false
+		case "/model":
+			s.handleModelCommand(arg)
+			return false
+		case "/help":
+			for _, l := range strings.Split(helpText, "\n") {
+				s.r.line(l)
+			}
 			return false
 		}
 		if s.paused != nil {
@@ -522,10 +541,6 @@ func (s *session) submit(ctx context.Context, text string) bool {
 			return false
 		}
 		switch cmd {
-		case "/help":
-			for _, l := range strings.Split(helpText, "\n") {
-				s.r.line(l)
-			}
 		case "/new":
 			s.ch.startNewConversation()
 			s.r.dim("Your next message starts a new conversation.")
@@ -554,6 +569,59 @@ func (s *session) submit(ctx context.Context, text string) bool {
 	s.turnID = id
 	s.turnFailed = false
 	return false
+}
+
+func (s *session) handleModeCommand(arg string) {
+	if arg == "" {
+		s.r.line(fmt.Sprintf("Tool approval mode: %s (options: ask, allowlist, auto)", s.g.Mode()))
+		return
+	}
+	m, err := gate.ParseMode(arg)
+	if err != nil {
+		s.r.errorLine(err.Error())
+		return
+	}
+	if err := s.g.SetMode(m); err != nil {
+		s.r.errorLine(err.Error())
+		return
+	}
+	s.r.good(fmt.Sprintf("Tool approval mode switched to %s.", m))
+}
+
+func (s *session) handleModelCommand(arg string) {
+	if arg == "" {
+		cur := s.ch.currentModel()
+		if cur == "" {
+			cur = "lender default"
+		}
+		s.r.line("Current model: " + cur)
+		if len(s.ack.AllowedModels) > 0 {
+			s.r.dim("Allowed by lender: " + strings.Join(s.ack.AllowedModels, ", "))
+		} else {
+			s.r.dim("Switch with e.g. /model sonnet, /model opus, /model haiku, or /model default")
+		}
+		return
+	}
+	if strings.EqualFold(arg, "default") {
+		s.ch.setModel("default")
+		s.r.good("Model reset to lender default for the next turn.")
+		return
+	}
+	if len(s.ack.AllowedModels) > 0 {
+		allowed := false
+		for _, m := range s.ack.AllowedModels {
+			if strings.EqualFold(strings.TrimSpace(m), arg) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			s.r.errorLine(fmt.Sprintf("Model %q is not in the lender's allowed list (%s).", arg, strings.Join(s.ack.AllowedModels, ", ")))
+			return
+		}
+	}
+	s.ch.setModel(arg)
+	s.r.good(fmt.Sprintf("Model switched to %s for the next turn.", arg))
 }
 
 func (s *session) showStatus(ctx context.Context) {
@@ -595,6 +663,11 @@ func (s *session) showStatus(ctx context.Context) {
 	} else if st.UsedTurns > 0 {
 		s.r.line(fmt.Sprintf("  Turns used: %d", st.UsedTurns))
 	}
+	curModel := s.ch.currentModel()
+	if curModel == "" {
+		curModel = "lender default"
+	}
+	s.r.line(fmt.Sprintf("  Model: %s  |  Tool mode: %s", curModel, s.g.Mode()))
 	if s.paused != nil {
 		s.r.notice("  " + pauseLine(s.paused, now))
 	}

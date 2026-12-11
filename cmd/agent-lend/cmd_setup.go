@@ -16,7 +16,9 @@ import (
 )
 
 func cmdInit(ctx context.Context, a *app, args []string) error {
-	if _, err := parse(a.flags("init", ""), args); err != nil {
+	fs := a.flags("init", "")
+	nameFlag := fs.String("name", "", "display name other machines see (default: this machine's hostname)")
+	if _, err := parse(fs, args); err != nil {
 		return err
 	}
 	paths, err := a.resolvePaths()
@@ -33,50 +35,67 @@ func cmdInit(ctx context.Context, a *app, args []string) error {
 	}
 
 	host, _ := os.Hostname()
-	name, err := a.prompt("1/4 Name other machines will see", firstNonEmpty(lcfg.DisplayName, bcfg.DisplayName, host))
+	name := firstNonEmpty(strings.TrimSpace(*nameFlag), lcfg.DisplayName, bcfg.DisplayName, host)
+	if name == "" {
+		name = "agent-lend"
+	}
+
+	roleIdx, err := a.pick("How will you use this machine?", "Pick a role", []string{
+		"Lend my agents to others (and borrow too)",
+		"Just borrow from someone else",
+	}, 0)
 	if err != nil {
 		return err
 	}
-	role, err := a.prompt("2/4 Will this machine lend, borrow, or both?", "both")
-	if err != nil {
-		return err
-	}
-	role = strings.ToLower(role)
-	if role != "lend" && role != "borrow" && role != "both" {
-		return usagef("answer lend, borrow or both, not %q", role)
-	}
-	lends := role != "borrow"
+	lends := roleIdx == 0
 
 	bcfg.DisplayName = name
 	if err := config.SaveBorrowerConfig(paths.BorrowerConfigPath(), bcfg); err != nil {
 		return err
 	}
-	fmt.Fprintf(a.err, "Saved %s\n", paths.BorrowerConfigPath())
 	if !lends {
-		fmt.Fprintln(a.err, "Next: on the lender run `agent-lend pair`, then run the `agent-lend join` command it prints here.")
+		fmt.Fprintf(a.out, "Ready as %s! Ask the lender to run `agent-lend invite`, then run `agent-lend join` here.\n", name)
 		return nil
 	}
 
-	answer, err := a.prompt("3/4 Lender safety reserve: % of your 5-hour quota never lent out", strconv.Itoa(lcfg.ReservePct))
+	reservePresets := []int{25, 40, 15}
+	resIdx, err := a.pick("Lender safety reserve (% of your 5-hour quota never lent out):", "Pick reserve", []string{
+		"25% (Recommended)",
+		"40% (Conservative)",
+		"15% (Generous)",
+		"Custom %...",
+	}, 0)
 	if err != nil {
 		return err
 	}
-	reserve, err := strconv.Atoi(strings.TrimSuffix(answer, "%"))
-	if err != nil || lender.ValidateReservePct(reserve) != nil {
-		return usagef("reserve must be a whole number between 1 and 99, not %q", answer)
+	var reserve int
+	if resIdx < len(reservePresets) {
+		reserve = reservePresets[resIdx]
+	} else {
+		v, err := a.promptInt("Safety reserve % (1-99)", 1, 99)
+		if err != nil {
+			return err
+		}
+		reserve = int(v)
 	}
+	if lender.ValidateReservePct(reserve) != nil {
+		return usagef("reserve must be a whole number between 1 and 99, not %d", reserve)
+	}
+
 	lcfg.DisplayName = name
 	lcfg.ReservePct = reserve
 	if err := config.SaveLenderConfig(paths.LenderConfigPath(), lcfg); err != nil {
 		return err
 	}
-	fmt.Fprintf(a.err, "Saved %s\n", paths.LenderConfigPath())
 
-	autostart, err := a.prompt("4/4 Start the lender daemon automatically at login? (y/n)", "y")
+	startIdx, err := a.pick("Start the lender daemon automatically at login?", "Auto-start", []string{
+		"Yes, install and start now (Recommended)",
+		"No, I'll start it manually with `agent-lend lend`",
+	}, 0)
 	if err != nil {
 		return err
 	}
-	if strings.HasPrefix(strings.ToLower(autostart), "y") {
+	if startIdx == 0 {
 		in, err := a.installer()
 		if err != nil {
 			return err
@@ -84,11 +103,12 @@ func cmdInit(ctx context.Context, a *app, args []string) error {
 		if err := in.Install(ctx); err != nil {
 			return fmt.Errorf("install auto-start: %w", err)
 		}
-		fmt.Fprintln(a.err, "Lender daemon installed and started.")
+		fmt.Fprintf(a.out, "Ready as %s (reserve %d%%, daemon running).\n", name, reserve)
+		fmt.Fprintln(a.out, "Next: run `agent-lend invite` to pair a friend, or `agent-lend watch` for the live dashboard.")
 	} else {
-		fmt.Fprintln(a.err, "Start the lender daemon with `agent-lend daemon` when you want to lend.")
+		fmt.Fprintf(a.out, "Ready as %s (reserve %d%%).\n", name, reserve)
+		fmt.Fprintln(a.out, "Next: run `agent-lend lend` when you want to start lending, then `agent-lend invite`.")
 	}
-	fmt.Fprintln(a.err, "Next: run `agent-lend pair` to let a borrower join.")
 	return nil
 }
 

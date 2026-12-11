@@ -301,6 +301,64 @@ func (d *Daemon) RevokeLease(leaseID, reason string) (LeaseRecord, error) {
 	return d.quota.RevokeLease(leaseID, reason)
 }
 
+// RevokePeer marks peerID as revoked in peers.json, revokes all of its active
+// or paused leases, and disconnects any live sessions from that peer.
+func (d *Daemon) RevokePeer(peerID, reason string) error {
+	if strings.TrimSpace(peerID) == "" {
+		return errors.New("peer id must not be empty")
+	}
+	if reason == "" {
+		reason = "peer unpaired by lender"
+	}
+	found := false
+	if err := d.upsertPeer(func(fresh *config.PeerStore) (config.Peer, bool) {
+		p, ok := fresh.GetByID(peerID)
+		if !ok {
+			p, ok = d.peers.GetByID(peerID)
+		}
+		if !ok {
+			return config.Peer{}, false
+		}
+		found = true
+		p.Revoked = true
+		p.AutoApprove = nil
+		return p, true
+	}); err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("peer %q not found", peerID)
+	}
+	for _, rec := range d.quota.ListLeases() {
+		if rec.PeerID == peerID && !rec.IsTerminal() {
+			_, _ = d.quota.RevokeLease(rec.ID, reason)
+		}
+	}
+	d.mu.Lock()
+	conns := append([]*peerConn(nil), d.peerClients[peerID]...)
+	d.mu.Unlock()
+	for _, pc := range conns {
+		pc.Close()
+	}
+	return nil
+}
+
+// lookupLivePeer returns the latest stored peer record (reloading peers.json
+// when available so CLI changes like `peers trust` take effect immediately).
+func (d *Daemon) lookupLivePeer(peerID string) (config.Peer, bool) {
+	d.peersMu.RLock()
+	fallback, ok := d.peers.GetByID(peerID)
+	d.peersMu.RUnlock()
+	if d.paths.PeersPath() != "" {
+		if fresh, err := config.LoadPeers(d.paths.PeersPath()); err == nil {
+			if p, fok := fresh.GetByID(peerID); fok {
+				return p, true
+			}
+		}
+	}
+	return fallback, ok
+}
+
 // Stop shuts the daemon down. Sessions stop their running turns without a
 // handoff: their conversations are kept. Workspaces of leases that are
 // still running stay (without their credentials link) so a restarted daemon

@@ -30,17 +30,13 @@ func cmdPair(ctx context.Context, a *app, args []string) error {
 	}
 	p := resp.Pair
 	fmt.Fprintf(a.out, "Pairing code: %s (valid until %s, single use)\n\n", p.Code, p.ExpiresAt.Local().Format("15:04"))
-	fmt.Fprintln(a.out, "On the borrower, run this and enter the code when asked:")
-	cmd := []string{"agent-lend", "join", "--name", shellArg(p.Name)}
-	if p.LAN != "" {
-		cmd = append(cmd, "--lan", shellArg(p.LAN))
-	}
-	if p.Tailscale != "" {
-		cmd = append(cmd, "--tailscale", shellArg(p.Tailscale))
-	}
-	cmd = append(cmd, "--pin", p.SPKIPin)
-	fmt.Fprintf(a.out, "  %s\n", strings.Join(cmd, " "))
-	if p.LAN == "" && p.Tailscale == "" {
+	tok := encodeInviteToken(p)
+	if p.LAN != "" || p.Tailscale != "" {
+		fmt.Fprintln(a.out, "On the borrower, run this and enter the code when asked:")
+		fmt.Fprintf(a.out, "  agent-lend join %s\n", tok)
+	} else {
+		fmt.Fprintln(a.out, "On the borrower, run this and enter the code when asked:")
+		fmt.Fprintf(a.out, "  agent-lend join --name %s --lan <host:port> --pin %s\n", shellArg(p.Name), p.SPKIPin)
 		fmt.Fprintln(a.err, "warning: no LAN or Tailscale address detected; pass --lan host:port on the borrower")
 	}
 	return nil
@@ -57,8 +53,8 @@ func shellArg(s string) string {
 }
 
 func cmdJoin(ctx context.Context, a *app, args []string) error {
-	fs := a.flags("join", "[code]")
-	pin := fs.String("pin", "", "lender certificate fingerprint (sha256:...), printed by `agent-lend pair`")
+	fs := a.flags("join", "[invite-token | code]")
+	pin := fs.String("pin", "", "lender certificate fingerprint (sha256:...), printed by `agent-lend invite`")
 	lan := fs.String("lan", "", "lender LAN address host:port")
 	ts := fs.String("tailscale", "", "lender Tailscale address host:port")
 	alias := fs.String("name", "", "name to save this lender under (default: the lender's own name)")
@@ -67,15 +63,66 @@ func cmdJoin(ctx context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
+	if len(pos) > 2 {
+		return usagef("join takes at most [invite-token] [code]")
+	}
+
+	var tokenArg, code string
+	switch len(pos) {
+	case 1:
+		if isInviteToken(pos[0]) {
+			tokenArg = pos[0]
+		} else {
+			code = pos[0]
+		}
+	case 2:
+		if !isInviteToken(pos[0]) {
+			return usagef("expected invite token starting with %s, got %q", inviteTokenPrefix, pos[0])
+		}
+		tokenArg = pos[0]
+		code = pos[1]
+	}
+
+	// If neither an invite token nor --pin/--lan/--tailscale was given,
+	// prompt for the compact invite token interactively so borrowers never
+	// have to memorize flags.
+	if tokenArg == "" && *pin == "" && *lan == "" && *ts == "" && code == "" {
+		tok, err := a.prompt("Invite token (from `agent-lend invite`)", "")
+		if err != nil {
+			return err
+		}
+		if strings.EqualFold(tok, "q") || strings.EqualFold(tok, "cancel") {
+			return errPickCancelled
+		}
+		tokenArg = tok
+	}
+
+	if tokenArg != "" {
+		payload, err := decodeInviteToken(tokenArg)
+		if err != nil {
+			return usageError{err.Error()}
+		}
+		if *pin == "" {
+			*pin = payload.Pin
+		}
+		if *lan == "" {
+			*lan = payload.LAN
+		}
+		if *ts == "" {
+			*ts = payload.Tailscale
+		}
+		if *alias == "" {
+			*alias = payload.Name
+		}
+	}
+
 	if *pin == "" {
-		return usagef("join needs --pin (copy the command `agent-lend pair` prints)")
+		return usagef("join needs an invite token or --pin (copy the command `agent-lend invite` prints)")
 	}
 	if *lan == "" && *ts == "" {
-		return usagef("join needs --lan or --tailscale")
+		return usagef("join needs an invite token or --lan/--tailscale")
 	}
-	if len(pos) > 1 {
-		return usagef("join takes at most one pairing code")
-	}
+
 	paths, err := a.resolvePaths()
 	if err != nil {
 		return err
@@ -85,11 +132,13 @@ func cmdJoin(ctx context.Context, a *app, args []string) error {
 		return err
 	}
 
-	code := ""
-	if len(pos) == 1 {
-		code = pos[0]
-	} else if code, err = a.prompt("Pairing code", ""); err != nil {
-		return err
+	if code == "" {
+		if code, err = a.prompt("Pairing code", ""); err != nil {
+			return err
+		}
+		if strings.EqualFold(code, "q") || strings.EqualFold(code, "cancel") {
+			return errPickCancelled
+		}
 	}
 	myName := firstNonEmpty(*as, bcfg.DisplayName)
 	if myName == "" {
@@ -103,8 +152,20 @@ func cmdJoin(ctx context.Context, a *app, args []string) error {
 	if err := client.SaveLender(paths.PeersPath(), peer); err != nil {
 		return err
 	}
+	// Auto-initialize borrower.json so new borrowers never have to run `init`.
+	changed := false
+	if bcfg.DisplayName == "" && myName != "" {
+		bcfg.DisplayName = myName
+		changed = true
+	}
 	if bcfg.DefaultPeer == "" {
 		bcfg.DefaultPeer = peer.Name
+		changed = true
+	}
+	if _, statErr := os.Stat(paths.BorrowerConfigPath()); os.IsNotExist(statErr) {
+		changed = true
+	}
+	if changed {
 		if err := config.SaveBorrowerConfig(paths.BorrowerConfigPath(), bcfg); err != nil {
 			return err
 		}

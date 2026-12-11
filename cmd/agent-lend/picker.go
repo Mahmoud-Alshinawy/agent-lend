@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"unicode"
@@ -15,14 +16,126 @@ import (
 
 var errPickCancelled = errors.New("cancelled")
 
-// pick shows a numbered menu on stderr and asks the user to choose one entry.
-// When defaultIdx >= 0, pressing Enter selects that 0-based index.
-// When defaultIdx < 0 (destructive actions), pressing Enter or typing q cancels
-// and returns errPickCancelled.
+// pick shows a menu and asks the user to choose one entry. On an interactive
+// TTY it uses arrow-key navigation (↑/↓, j/k, 1-9, Enter, Esc/q); otherwise it
+// falls back to a numbered line prompt on stdin.
+// When defaultIdx >= 0, pressing Enter in line mode selects that 0-based index.
+// When defaultIdx < 0 (destructive actions), pressing Enter in line mode or
+// typing q cancels and returns errPickCancelled.
 func (a *app) pick(header, promptText string, options []string, defaultIdx int) (int, error) {
 	if len(options) == 0 {
 		return -1, errors.New("nothing to choose from")
 	}
+	if a.canUseRawPicker() {
+		return a.pickRaw(a.terminal(), header, options, defaultIdx)
+	}
+	return a.pickLine(header, promptText, options, defaultIdx)
+}
+
+func (a *app) canUseRawPicker() bool {
+	if a.in != os.Stdin || a.terminal == nil {
+		return false
+	}
+	t := a.terminal()
+	return t != nil && t.IsTerminal()
+}
+
+func (a *app) pickRaw(t client.Terminal, header string, options []string, defaultIdx int) (int, error) {
+	restore, err := t.MakeRaw()
+	if err != nil {
+		return a.pickLine(header, "Pick an option", options, defaultIdx)
+	}
+	defer func() { _ = restore() }()
+
+	clean := make([]string, len(options))
+	for i, opt := range options {
+		clean[i] = sanitizeMenuText(opt)
+	}
+	cursor := 0
+	if defaultIdx >= 0 && defaultIdx < len(clean) {
+		cursor = defaultIdx
+	}
+
+	hint := "↑/↓ move, Enter select, q cancel"
+	title := strings.TrimSuffix(sanitizeMenuText(header), ":")
+	if title == "" {
+		title = "Select"
+	}
+
+	rowsDrawn := 0
+	render := func() {
+		var b strings.Builder
+		if rowsDrawn > 0 {
+			fmt.Fprintf(&b, "\r\x1b[%dA\x1b[J", rowsDrawn)
+		}
+		fmt.Fprintf(&b, "\x1b[1m%s\x1b[0m \x1b[2m(%s)\x1b[0m\r\n", title, hint)
+		for i, opt := range clean {
+			if i == cursor {
+				fmt.Fprintf(&b, "  \x1b[1;36m› %d) %s\x1b[0m\r\n", i+1, opt)
+			} else {
+				fmt.Fprintf(&b, "    \x1b[2m%d)\x1b[0m %s\r\n", i+1, opt)
+			}
+		}
+		_, _ = fmt.Fprint(a.err, b.String())
+		rowsDrawn = len(clean) + 1
+	}
+	clearMenu := func(chosen string) {
+		if rowsDrawn > 0 {
+			fmt.Fprintf(a.err, "\r\x1b[%dA\x1b[J", rowsDrawn)
+		}
+		if chosen != "" {
+			fmt.Fprintf(a.err, "\x1b[2m%s ›\x1b[0m %s\r\n", title, chosen)
+		}
+	}
+
+	render()
+	buf := make([]byte, 16)
+	for {
+		n, rerr := t.Read(buf)
+		if rerr != nil || n == 0 {
+			clearMenu("")
+			return -1, errPickCancelled
+		}
+		data := buf[:n]
+		switch {
+		case data[0] == '\r' || data[0] == '\n':
+			clearMenu(clean[cursor])
+			return cursor, nil
+		case data[0] == 0x03 || data[0] == 0x04 || data[0] == 'q' || data[0] == 'Q':
+			clearMenu("")
+			return -1, errPickCancelled
+		case data[0] == 0x1b:
+			if n == 1 {
+				clearMenu("")
+				return -1, errPickCancelled
+			}
+			if n >= 3 && (data[1] == '[' || data[1] == 'O') {
+				switch data[2] {
+				case 'A': // Up
+					cursor = (cursor - 1 + len(clean)) % len(clean)
+					render()
+				case 'B': // Down
+					cursor = (cursor + 1) % len(clean)
+					render()
+				}
+			}
+		case data[0] == 'k' || data[0] == 'K':
+			cursor = (cursor - 1 + len(clean)) % len(clean)
+			render()
+		case data[0] == 'j' || data[0] == 'J':
+			cursor = (cursor + 1) % len(clean)
+			render()
+		case data[0] >= '1' && data[0] <= '9':
+			idx := int(data[0] - '1')
+			if idx < len(clean) {
+				clearMenu(clean[idx])
+				return idx, nil
+			}
+		}
+	}
+}
+
+func (a *app) pickLine(header, promptText string, options []string, defaultIdx int) (int, error) {
 	if header != "" {
 		fmt.Fprintln(a.err, header)
 	}

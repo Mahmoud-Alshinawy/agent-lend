@@ -231,6 +231,8 @@ type SessionOpenAck struct {
 	Paused *LeasePause `json:"paused,omitempty"`
 	// ExpiresAt is the lease's wall-clock expiry, if any.
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	// AllowedModels lists the lender's allowed models, if restricted.
+	AllowedModels []string `json:"allowed_models,omitempty"`
 }
 
 // SessionClose signals that a session has ended or should be closed.
@@ -254,6 +256,9 @@ type TurnRequest struct {
 	Prompt    string `json:"prompt"`
 	// NewConversation drops the session's conversation and starts afresh.
 	NewConversation bool `json:"new_conversation,omitempty"`
+	// Model optionally overrides the session's model for this turn and
+	// subsequent turns ("default" clears any override).
+	Model string `json:"model,omitempty"`
 }
 
 // TurnInterrupt stops the running turn; the conversation is kept.

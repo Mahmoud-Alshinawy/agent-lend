@@ -151,13 +151,9 @@ func TestConfig_SetGet(t *testing.T) {
 func TestInit_Wizard(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
-	if code := h.run(t, "studio\nboth\n30%\ny\n", "init"); code != exitOK {
+	// Role=1 (lend+borrow), Reserve=4 (custom 30), Auto-start=1 (yes).
+	if code := h.run(t, "1\n4\n30\n1\n", "init", "--name", "studio"); code != exitOK {
 		t.Fatalf("init exit %d: %s", code, h.stderr.String())
-	}
-	for _, q := range []string{"1/4", "2/4", "3/4", "4/4"} {
-		if !strings.Contains(h.stderr.String(), q) {
-			t.Errorf("question %s not asked:\n%s", q, h.stderr.String())
-		}
 	}
 	lcfg, err := config.LoadLenderConfig(h.paths.LenderConfigPath())
 	if err != nil || lcfg.ReservePct != 30 || lcfg.DisplayName != "studio" {
@@ -172,22 +168,31 @@ func TestInit_Wizard(t *testing.T) {
 	}
 }
 
-func TestInit_BorrowOnlyAsksTwoQuestions(t *testing.T) {
+func TestInit_BorrowOnlyAsksOneQuestion(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
-	if code := h.run(t, "laptop\nborrow\n", "init"); code != exitOK {
+	// Role=2 (borrow only) -> done in one choice, never writes lender.json.
+	if code := h.run(t, "2\n", "init", "--name", "laptop"); code != exitOK {
 		t.Fatalf("init exit %d: %s", code, h.stderr.String())
 	}
 	if _, err := os.Stat(h.paths.LenderConfigPath()); !os.IsNotExist(err) {
 		t.Error("borrow-only init wrote lender.json")
+	}
+	bcfg, err := config.LoadBorrowerConfig(h.paths.BorrowerConfigPath())
+	if err != nil || bcfg.DisplayName != "laptop" {
+		t.Errorf("borrower config = %+v, %v", bcfg, err)
 	}
 }
 
 func TestInit_RejectsBadReserve(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
-	if code := h.run(t, "x\nlend\n100\n", "init"); code != exitUsage {
-		t.Errorf("exit %d, want usage error", code)
+	// Role=1, Reserve=4 (custom), then 100 (invalid) -> q to cancel.
+	if code := h.run(t, "1\n4\n100\nq\n", "init"); code != exitOK {
+		t.Errorf("exit %d, want cancel exitOK (stderr: %s)", code, h.stderr.String())
+	}
+	if !strings.Contains(h.stderr.String(), "between 1 and 99") {
+		t.Errorf("expected range hint in stderr:\n%s", h.stderr.String())
 	}
 }
 
@@ -244,15 +249,15 @@ func TestPairJoinStatusRevoke(t *testing.T) {
 	if code == nil || joinLine == nil {
 		t.Fatalf("pair output:\n%s", out)
 	}
-	if !strings.Contains(joinLine[1], "--name 'lender box'") || !strings.Contains(joinLine[1], "--lan "+d.Addr()) {
-		t.Errorf("join command = %s", joinLine[1])
+	if !strings.Contains(joinLine[1], "alend1:") {
+		t.Errorf("join command should use compact invite token: %s", joinLine[1])
 	}
 	if strings.Contains(joinLine[1], code[1]) {
 		t.Error("the printed join command embeds the pairing code")
 	}
 
-	// Run the printed command; the code arrives on stdin, not argv.
-	args := strings.Fields(strings.ReplaceAll(joinLine[1], "'lender box'", "lender-box"))[1:]
+	// Run the printed compact join command; the code arrives on stdin, not argv.
+	args := strings.Fields(joinLine[1])[1:]
 	if c := borrower.run(t, code[1]+"\n", args...); c != exitOK {
 		t.Fatalf("join exit %d: %s", c, borrower.stderr.String())
 	}
@@ -260,7 +265,7 @@ func TestPairJoinStatusRevoke(t *testing.T) {
 		t.Error("join did not prompt for the code")
 	}
 	peers, err := config.LoadPeers(borrower.paths.PeersPath())
-	if err != nil || len(peers.Peers) != 1 || peers.Peers[0].Token == "" || peers.Peers[0].Name != "lender-box" {
+	if err != nil || len(peers.Peers) != 1 || peers.Peers[0].Token == "" || peers.Peers[0].Name != "lender box" {
 		t.Fatalf("borrower peers = %+v, %v", peers, err)
 	}
 	token := peers.Peers[0].Token
@@ -268,7 +273,7 @@ func TestPairJoinStatusRevoke(t *testing.T) {
 		t.Error("join printed the bearer token")
 	}
 	bcfg, _ := config.LoadBorrowerConfig(borrower.paths.BorrowerConfigPath())
-	if bcfg.DefaultPeer != "lender-box" {
+	if bcfg.DefaultPeer != "lender box" {
 		t.Errorf("default peer = %q", bcfg.DefaultPeer)
 	}
 

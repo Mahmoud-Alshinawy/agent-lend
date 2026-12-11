@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -144,6 +145,7 @@ func RunSession(ctx context.Context, c *Conn, opts SessionOptions) (SessionResul
 	defer cancel()
 
 	ch := newChat(ctx, c, stream, opts.LeaseID, sessionID, srv)
+	ch.model = strings.TrimSpace(opts.Model)
 	defer ch.close()
 
 	s := &session{
@@ -186,11 +188,13 @@ type chat struct {
 	srv       *mcp.Server
 	events    chan protocol.Envelope
 
-	mu        sync.Mutex
-	seq       int
-	newConv   bool
-	mcpStream io.Closer
-	mcpDone   chan struct{}
+	mu           sync.Mutex
+	seq          int
+	newConv      bool
+	model        string
+	modelPending string
+	mcpStream    io.Closer
+	mcpDone      chan struct{}
 }
 
 func newChat(ctx context.Context, c *Conn, stream io.ReadWriteCloser, leaseID, sessionID string, srv *mcp.Server) *chat {
@@ -223,6 +227,25 @@ func newChat(ctx context.Context, c *Conn, stream io.ReadWriteCloser, leaseID, s
 
 // startTurn sends a prompt and opens the turn's tool stream, served by the
 // borrower's MCP server until the turn ends.
+func (ch *chat) currentModel() string {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	return ch.model
+}
+
+func (ch *chat) setModel(model string) {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	model = strings.TrimSpace(model)
+	if model == "" || strings.EqualFold(model, "default") {
+		ch.model = ""
+		ch.modelPending = "default"
+		return
+	}
+	ch.model = model
+	ch.modelPending = model
+}
+
 func (ch *chat) startTurn(prompt string) (string, error) {
 	ch.finishTurn()
 	ch.mu.Lock()
@@ -230,6 +253,8 @@ func (ch *chat) startTurn(prompt string) (string, error) {
 	turnID := fmt.Sprintf("turn-%d-%s", ch.seq, newID("t")[2:10])
 	newConv := ch.newConv
 	ch.newConv = false
+	model := ch.modelPending
+	ch.modelPending = ""
 	ch.mu.Unlock()
 
 	err := ch.codec.WriteMessage(protocol.MsgTurnRequest, "", protocol.TurnRequest{
@@ -237,6 +262,7 @@ func (ch *chat) startTurn(prompt string) (string, error) {
 		TurnID:          turnID,
 		Prompt:          prompt,
 		NewConversation: newConv,
+		Model:           model,
 	})
 	if err != nil {
 		return "", err

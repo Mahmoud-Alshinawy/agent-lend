@@ -39,7 +39,8 @@ func (g *Gate) CheckCommand(ctx context.Context, toolName string, req CommandReq
 	}
 	req.Cwd = cwdPath.AbsPath
 
-	if g.mode == ModeAuto {
+	mode := g.Mode()
+	if mode == ModeAuto {
 		g.Audit(AuditEntry{
 			Tool:     toolName,
 			Action:   "command",
@@ -52,7 +53,7 @@ func (g *Gate) CheckCommand(ctx context.Context, toolName string, req CommandReq
 
 	var suggestedPrefix string
 	activePrefixes := g.AllowedPrefixes()
-	if g.mode == ModeAllowlist || len(activePrefixes) > 0 {
+	if mode == ModeAllowlist || len(activePrefixes) > 0 {
 		analysis := AnalyzeCommand(g.goos, req, activePrefixes, func(target, cwd string) error {
 			_, err := g.ResolvePathFrom(target, cwd)
 			return err
@@ -164,7 +165,7 @@ func (g *Gate) CheckWrite(ctx context.Context, toolName, target string) (Resolve
 		return ResolvedPath{}, err
 	}
 
-	if g.mode == ModeAuto || !IsBuildOrExecutableFile(rp.AbsPath) {
+	if g.Mode() == ModeAuto || !IsBuildOrExecutableFile(rp.AbsPath) {
 		g.Audit(AuditEntry{
 			Tool:     toolName,
 			Action:   "write",
@@ -221,7 +222,7 @@ func (g *Gate) CheckWrite(ctx context.Context, toolName, target string) (Resolve
 // hop rather than rawURL); that requires AllowLocalhostFetch, ModeAuto, or approval.
 func (g *Gate) CheckWebFetch(ctx context.Context, rawURL, privateTarget string) error {
 	entry := AuditEntry{Tool: "web_fetch", Action: "fetch", URL: rawURL, Target: privateTarget}
-	if privateTarget == "" || g.allowLocalhostFetch || g.mode == ModeAuto {
+	if privateTarget == "" || g.allowLocalhostFetch || g.Mode() == ModeAuto {
 		entry.Decision = "allowed"
 		g.Audit(entry)
 		return nil

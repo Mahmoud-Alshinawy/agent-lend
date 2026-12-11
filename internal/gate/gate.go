@@ -167,9 +167,23 @@ func (g *Gate) ProjectDir() string {
 	return g.fs.projectDir
 }
 
-// Mode returns the configured approval mode.
+// Mode returns the current approval mode.
 func (g *Gate) Mode() Mode {
+	g.prefixMu.RLock()
+	defer g.prefixMu.RUnlock()
 	return g.mode
+}
+
+// SetMode changes the borrower approval mode dynamically for this session.
+func (g *Gate) SetMode(mode Mode) error {
+	m, err := ParseMode(string(mode))
+	if err != nil {
+		return err
+	}
+	g.prefixMu.Lock()
+	g.mode = m
+	g.prefixMu.Unlock()
+	return nil
 }
 
 // AllowLocalhostFetch reports whether localhost/private-network web_fetch is enabled without prompting.
@@ -231,7 +245,7 @@ func (g *Gate) Audit(entry AuditEntry) {
 		return
 	}
 	if entry.Mode == "" {
-		entry.Mode = string(g.mode)
+		entry.Mode = string(g.Mode())
 	}
 	_ = g.audit.Log(entry)
 }

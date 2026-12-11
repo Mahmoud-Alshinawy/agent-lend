@@ -34,9 +34,10 @@ var ErrDaemonNotRunning = errors.New("lender daemon is not running (start it wit
 
 // Control operations.
 const (
-	OpPair   = "pair"
-	OpRevoke = "revoke"
-	OpStatus = "status"
+	OpPair       = "pair"
+	OpRevoke     = "revoke"
+	OpRevokePeer = "revoke_peer"
+	OpStatus     = "status"
 )
 
 // ControlRequest is one CLI request to the daemon.
@@ -44,6 +45,7 @@ type ControlRequest struct {
 	Secret  string `json:"secret"`
 	Op      string `json:"op"`
 	LeaseID string `json:"lease_id,omitempty"`
+	PeerID  string `json:"peer_id,omitempty"`
 	Reason  string `json:"reason,omitempty"`
 }
 

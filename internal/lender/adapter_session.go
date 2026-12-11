@@ -95,13 +95,28 @@ func validateAdapterLeaseRequest(ctx context.Context, reg *adapters.Registry, cf
 	return ad, nil
 }
 
-func (s *chatSession) ensureAdapterPrepared(ctx context.Context) error {
+func (s *chatSession) ensureAdapterPrepared(ctx context.Context, model string) error {
 	s.mu.Lock()
-	if s.adapterSpec != nil {
+	if s.adapterSpec != nil && s.adapterModel == model {
 		s.mu.Unlock()
 		return nil
 	}
+	oldStop := s.stopTelemetry
+	oldHook := s.agyHook
+	oldSpec := s.adapterSpec
+	s.stopTelemetry = nil
+	s.agyHook = nil
+	s.adapterSpec = nil
 	s.mu.Unlock()
+	if oldStop != nil {
+		oldStop()
+	}
+	if oldHook != nil {
+		_ = oldHook.Close()
+	}
+	if oldSpec != nil && oldSpec.Cleanup != nil {
+		_ = oldSpec.Cleanup()
+	}
 
 	secret, err := generateIPCSecret()
 	if err != nil {
@@ -123,7 +138,7 @@ func (s *chatSession) ensureAdapterPrepared(ctx context.Context) error {
 	spec, err := s.adapter.Prepare(ctx, adapters.PrepareOpts{
 		SessionID:           s.id,
 		SelfExe:             s.d.launcher.selfExe,
-		Model:               s.open.Model,
+		Model:               model,
 		Provider:            rec.Provider,
 		BorrowerWorkdir:     s.open.Workdir,
 		SystemPromptContext: s.open.SystemPromptContext,
@@ -150,6 +165,7 @@ func (s *chatSession) ensureAdapterPrepared(ctx context.Context) error {
 
 	s.mu.Lock()
 	s.adapterSecret = secret
+	s.adapterModel = model
 	s.adapterSpec = spec
 	s.adapterParser = parser
 	s.agyHook = agySrv
@@ -216,11 +232,17 @@ func (s *chatSession) runAdapterTurn(t *chatTurn, req protocol.TurnRequest) {
 		s.send(protocol.TurnEvent{TurnID: t.id, Kind: protocol.TurnEnd, Interrupted: interrupted, IsError: failed != ""})
 	}()
 
+	model, err := s.applyTurnModel(req.Model)
+	if err != nil {
+		failed = err.Error()
+		return
+	}
+
 	s.mu.Lock()
 	s.relay.add("user", req.Prompt)
 	s.mu.Unlock()
 
-	if err := s.ensureAdapterPrepared(context.Background()); err != nil {
+	if err := s.ensureAdapterPrepared(context.Background(), model); err != nil {
 		failed = fmt.Sprintf("could not prepare %s on the lender: %v", s.adapter.Name(), err)
 		return
 	}
