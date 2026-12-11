@@ -1,0 +1,66 @@
+{
+  "range": {
+    "from": 1797012672183,
+    "to": 1797015432434
+  },
+  "sessions": 11,
+  "subagents": 0,
+  "prompts": 12,
+  "steps": 13,
+  "tokens": {
+    "input": 171,
+    "output": 30,
+    "reasoning": 0,
+    "cache": {
+      "read": 0,
+      "write": 0
+    }
+  },
+  "cost": 0,
+  "tools": {
+    "mode": "detail",
+    "totals": {
+      "calls": 1,
+      "succeeded": 1,
+      "failed": 0,
+      "unfinished": 0
+    },
+    "usage": [
+      {
+        "name": "remote_read_file",
+        "calls": 1,
+        "succeeded": 1,
+        "failed": 0,
+        "unfinished": 0,
+        "durationP50": 49
+      }
+    ]
+  },
+  "activeDays": 1,
+  "streak": 1,
+  "activity": [
+    {
+      "date": "2026-12-11",
+      "steps": 13
+    }
+  ],
+  "models": [
+    {
+      "model": {
+        "id": "m",
+        "providerID": "stub"
+      },
+      "steps": 13,
+      "tokens": {
+        "input": 171,
+        "output": 30,
+        "reasoning": 0,
+        "cache": {
+          "read": 0,
+          "write": 0
+        }
+      },
+      "cost": 0
+    }
+  ]
+}
