@@ -518,9 +518,9 @@ func (e *QuotaEngine) IngestStatusLine(leaseID, sessionID string, payload Status
 		}
 	}
 
-	// 3. Enforce weekly % cap across all non-terminal leases.
+	// 3. Enforce weekly % cap across non-terminal Claude leases.
 	for _, l := range e.leases {
-		if l.IsTerminal() {
+		if l.IsTerminal() || !isClaudeLease(l) {
 			continue
 		}
 		if l.WeeklyCapPct > 0 && l.UsedWeeklyPct >= l.WeeklyCapPct-1e-9 {
@@ -565,7 +565,7 @@ func (e *QuotaEngine) applySevenDayLocked(sd *RateLimitWindow, now time.Time) []
 		e.lastSevenDayResetsAt = resetsAt
 		e.lastSevenDayPct = sd.Utilization
 		for _, l := range e.leases {
-			if !l.IsTerminal() && l.LastResetsAt.IsZero() {
+			if !l.IsTerminal() && isClaudeLease(l) && l.LastResetsAt.IsZero() {
 				l.LastResetsAt = resetsAt
 				l.LastPct = sd.Utilization
 			}
@@ -576,7 +576,7 @@ func (e *QuotaEngine) applySevenDayLocked(sd *RateLimitWindow, now time.Time) []
 	if !resetsAt.IsZero() && !e.lastSevenDayResetsAt.IsZero() && resetsAt.After(e.lastSevenDayResetsAt) {
 		// Weekly epoch rolled over!
 		for _, l := range e.leases {
-			if l.IsTerminal() {
+			if l.IsTerminal() || !isClaudeLease(l) {
 				continue
 			}
 			if l.StopAtWeeklyReset {
@@ -609,14 +609,14 @@ func (e *QuotaEngine) applySevenDayLocked(sd *RateLimitWindow, now time.Time) []
 func (e *QuotaEngine) attributeWeeklyDeltaLocked(deltaPct, currentPct float64, resetsAt, now time.Time) {
 	var totalPending float64
 	for _, l := range e.leases {
-		if !l.IsTerminal() && l.PendingWeeklyCost > 0 {
+		if !l.IsTerminal() && isClaudeLease(l) && l.PendingWeeklyCost > 0 {
 			totalPending += l.PendingWeeklyCost
 		}
 	}
 	if totalPending <= 0 {
 		// Pure lender-side usage; no borrower incurred cost since last attribution.
 		for _, l := range e.leases {
-			if !l.IsTerminal() {
+			if !l.IsTerminal() && isClaudeLease(l) {
 				l.LastPct = currentPct
 				if !resetsAt.IsZero() {
 					l.LastResetsAt = resetsAt
@@ -627,7 +627,7 @@ func (e *QuotaEngine) attributeWeeklyDeltaLocked(deltaPct, currentPct float64, r
 	}
 
 	for _, l := range e.leases {
-		if l.IsTerminal() {
+		if l.IsTerminal() || !isClaudeLease(l) {
 			continue
 		}
 		if l.PendingWeeklyCost > 0 {
@@ -652,7 +652,7 @@ func (e *QuotaEngine) applyFiveHourLocked(fh *RateLimitWindow, now time.Time) []
 		e.lastFiveHourResetsAt = resetsAt
 		e.lastFiveHourPct = fh.Utilization
 		for _, l := range e.leases {
-			if !l.IsTerminal() {
+			if !l.IsTerminal() && isClaudeLease(l) {
 				l.FiveHourResetsAt = resetsAt
 			}
 		}
@@ -661,7 +661,7 @@ func (e *QuotaEngine) applyFiveHourLocked(fh *RateLimitWindow, now time.Time) []
 		e.lastFiveHourPct = 0
 		e.lastFiveHourResetsAt = resetsAt
 		for _, l := range e.leases {
-			if l.IsTerminal() {
+			if l.IsTerminal() || !isClaudeLease(l) {
 				continue
 			}
 			l.UsedFiveHourPct = 0
@@ -683,7 +683,7 @@ func (e *QuotaEngine) applyFiveHourLocked(fh *RateLimitWindow, now time.Time) []
 	} else {
 		e.lastFiveHourPct = fh.Utilization
 		for _, l := range e.leases {
-			if !l.IsTerminal() && !resetsAt.IsZero() {
+			if !l.IsTerminal() && isClaudeLease(l) && !resetsAt.IsZero() {
 				l.FiveHourResetsAt = resetsAt
 			}
 		}
@@ -709,10 +709,10 @@ func (e *QuotaEngine) applyFiveHourLocked(fh *RateLimitWindow, now time.Time) []
 		return transitions
 	}
 
-	// Reserve is NOT breached: resume any lender-reserve-paused leases (unless burst cap holds),
+	// Reserve is NOT breached: resume any lender-reserve-paused Claude leases (unless burst cap holds),
 	// and enforce per-lease 5h burst cap.
 	for _, l := range e.leases {
-		if l.IsTerminal() {
+		if l.IsTerminal() || !isClaudeLease(l) {
 			continue
 		}
 		if l.FiveHourCapPct > 0 && l.UsedFiveHourPct >= l.FiveHourCapPct-1e-9 {
@@ -739,20 +739,20 @@ func (e *QuotaEngine) applyFiveHourLocked(fh *RateLimitWindow, now time.Time) []
 func (e *QuotaEngine) attributeFiveHourDeltaLocked(deltaFH float64, resetsAt, now time.Time) {
 	var totalPending float64
 	for _, l := range e.leases {
-		if !l.IsTerminal() && l.PendingFiveHourCost > 0 {
+		if !l.IsTerminal() && isClaudeLease(l) && l.PendingFiveHourCost > 0 {
 			totalPending += l.PendingFiveHourCost
 		}
 	}
 	if totalPending <= 0 {
 		for _, l := range e.leases {
-			if !l.IsTerminal() && !resetsAt.IsZero() {
+			if !l.IsTerminal() && isClaudeLease(l) && !resetsAt.IsZero() {
 				l.FiveHourResetsAt = resetsAt
 			}
 		}
 		return
 	}
 	for _, l := range e.leases {
-		if l.IsTerminal() {
+		if l.IsTerminal() || !isClaudeLease(l) {
 			continue
 		}
 		if l.PendingFiveHourCost > 0 {

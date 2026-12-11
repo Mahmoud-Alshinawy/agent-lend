@@ -467,10 +467,63 @@ func TestAdapterSession_EndToEndMultiTurnResumeAndHandoff(t *testing.T) {
 			break
 		}
 	}
-	for _, want := range []string{"inspect repo", "read_file", "First reply", "Second reply"} {
+	for _, want := range []string{"inspect repo", "- → remote.read_file", "First reply", "Second reply"} {
 		if !strings.Contains(handoff.Transcript, want) {
 			t.Errorf("handoff transcript missing %q:\n%s", want, handoff.Transcript)
 		}
+	}
+	if strings.Contains(handoff.Transcript, "- → → ") {
+		t.Errorf("handoff transcript contains duplicate arrow:\n%s", handoff.Transcript)
+	}
+}
+
+func TestQuotaEngine_ClaudeResetDoesNotAffectCodexLease(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	q, err := NewQuotaEngine(nil, 25, WithQuotaClock(func() time.Time { return now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.CreateLease(LeaseCreateParams{ID: "lease-claude", PeerID: "p1", Agent: "claude"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.CreateLease(LeaseCreateParams{ID: "lease-codex", PeerID: "p2", Agent: "codex"}); err != nil {
+		t.Fatal(err)
+	}
+	// Pause Codex via Codex's own 5h reserve breach.
+	r5 := now.Add(2 * time.Hour).Unix()
+	fh80 := 80.0
+	if _, err := q.IngestAdapterSample("lease-codex", adapters.TelemetrySample{
+		FiveHourUsedPct:  &fh80,
+		FiveHourResetsAt: &r5,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rec, _ := q.GetLease("lease-codex"); rec.State != protocol.LeasePaused {
+		t.Fatalf("codex state = %s, want paused", rec.State)
+	}
+	// Claude reports low 5h usage and rolls over its weekly window; Codex must stay paused (not resumed or expired).
+	if _, err := q.IngestStatusLine("lease-claude", "s1", StatusLinePayload{
+		RateLimits: &RateLimits{
+			FiveHour: &RateLimitWindow{Utilization: 10, ResetsAt: FlexibleTime{now.Add(time.Hour)}},
+			SevenDay: &RateLimitWindow{Utilization: 20, ResetsAt: FlexibleTime{now.Add(24 * time.Hour)}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.IngestStatusLine("lease-claude", "s1", StatusLinePayload{
+		RateLimits: &RateLimits{
+			FiveHour: &RateLimitWindow{Utilization: 15, ResetsAt: FlexibleTime{now.Add(time.Hour)}},
+			SevenDay: &RateLimitWindow{Utilization: 1, ResetsAt: FlexibleTime{now.Add(8 * 24 * time.Hour)}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rec, _ := q.GetLease("lease-claude"); rec.State != protocol.LeaseExpired {
+		t.Fatalf("claude state after weekly reset = %s, want expired", rec.State)
+	}
+	if rec, _ := q.GetLease("lease-codex"); rec.State != protocol.LeasePaused {
+		t.Fatalf("codex state after claude weekly reset + low 5h = %s, want paused", rec.State)
 	}
 }
 

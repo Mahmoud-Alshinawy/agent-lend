@@ -286,7 +286,7 @@ func (s *chatSession) runAdapterTurn(t *chatTurn, req protocol.TurnRequest) {
 				s.send(protocol.TurnEvent{TurnID: t.id, Kind: protocol.TurnTextDelta, Text: ev.Text})
 			case adapters.EventToolCall:
 				s.mu.Lock()
-				s.relay.add("tool", fmt.Sprintf("→ %s %s", ev.ToolName, ev.ToolBrief))
+				s.relay.add("tool", strings.TrimSpace(ev.ToolName+" "+ev.ToolBrief))
 				s.mu.Unlock()
 				s.send(protocol.TurnEvent{TurnID: t.id, Kind: protocol.TurnToolCall, Tool: ev.ToolName, Text: ev.ToolBrief})
 			case adapters.EventToolResult:
