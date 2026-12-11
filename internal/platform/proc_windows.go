@@ -53,23 +53,39 @@ func StartProcessTree(cmd *exec.Cmd) (*ProcessTree, error) {
 		return nil, err
 	}
 
+	const statusPending uint32 = 259 // STILL_ACTIVE
+
 	procHandle, err := windows.OpenProcess(
-		windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE,
+		windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION,
 		false,
 		uint32(cmd.Process.Pid),
 	)
 	if err != nil {
+		// Fast child process already exited before OpenProcess ran.
+		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+			_ = windows.CloseHandle(job)
+			return &ProcessTree{cmd: cmd}, nil
+		}
 		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
 		_ = windows.CloseHandle(job)
 		return nil, fmt.Errorf("open child process %d: %w", cmd.Process.Pid, err)
 	}
 	assignErr := windows.AssignProcessToJobObject(job, procHandle)
-	_ = windows.CloseHandle(procHandle)
 	if assignErr != nil {
+		var exitCode uint32
+		if getErr := windows.GetExitCodeProcess(procHandle, &exitCode); getErr == nil && exitCode != statusPending {
+			_ = windows.CloseHandle(procHandle)
+			_ = windows.CloseHandle(job)
+			return &ProcessTree{cmd: cmd}, nil
+		}
+		_ = windows.CloseHandle(procHandle)
 		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
 		_ = windows.CloseHandle(job)
 		return nil, fmt.Errorf("assign process %d to job object: %w", cmd.Process.Pid, assignErr)
 	}
+	_ = windows.CloseHandle(procHandle)
 
 	return &ProcessTree{
 		cmd:   cmd,

@@ -105,6 +105,7 @@ func (p *linuxPlatform) approveNotifySend(ctx context.Context, bin string, req A
 	}
 	args = append(args,
 		"--action=deny="+req.DenyLabel,
+		"--",
 		req.Title,
 		req.Body,
 	)
@@ -185,6 +186,7 @@ func (p *linuxPlatform) approveZenity(ctx context.Context, bin string, req Appro
 	}
 	args := []string{
 		"--question",
+		"--no-markup",
 		"--title", req.Title,
 		"--text", req.Body,
 		"--ok-label", req.ApproveLabel,
@@ -227,7 +229,7 @@ func (p *linuxPlatform) Notify(ctx context.Context, n Notification) error {
 		return ErrNoNotificationBackend
 	}
 	urgency := string(n.Urgency)
-	res := p.run(ctx, bin, "--app-name=agent-lend", "--urgency="+urgency, n.Title, n.Body)
+	res := p.run(ctx, bin, "--app-name=agent-lend", "--urgency="+urgency, "--", n.Title, n.Body)
 	if res.err != nil {
 		return fmt.Errorf("notify-send failed: %w", res.err)
 	}

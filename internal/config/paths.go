@@ -128,9 +128,9 @@ func (p Paths) LeasesPath() string {
 	return filepath.Join(p.DataDir, "leases.json")
 }
 
-// AuditLogPath returns the path to audit.jsonl.
+// AuditLogPath returns the path to audit.log.
 func (p Paths) AuditLogPath() string {
-	return filepath.Join(p.DataDir, "audit.jsonl")
+	return filepath.Join(p.DataDir, "audit.log")
 }
 
 // CertPath returns the path to the TLS certificate PEM file.

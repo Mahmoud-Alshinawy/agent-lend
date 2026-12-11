@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"unsafe"
@@ -43,7 +44,41 @@ var (
 	procMessageBoxTimeoutW = user32DLL.NewProc("MessageBoxTimeoutW")
 	procMessageBoxW        = user32DLL.NewProc("MessageBoxW")
 	procSendMessageW       = user32DLL.NewProc("SendMessageW")
+
+	taskDialogCallbackOnce sync.Once
+	taskDialogCallbackPtr  uintptr
+	taskDialogStates       sync.Map
+	taskDialogNextID       atomic.Uintptr
 )
+
+type taskDialogState struct {
+	ctx       context.Context
+	timeoutMs uint32
+	timedOut  atomic.Bool
+}
+
+func getTaskDialogCallback() uintptr {
+	taskDialogCallbackOnce.Do(func() {
+		taskDialogCallbackPtr = syscall.NewCallback(func(hwnd uintptr, msg uint32, wParam uintptr, lParam uintptr, refData uintptr) uintptr {
+			if msg != tdnTimer {
+				return 0
+			}
+			v, ok := taskDialogStates.Load(refData)
+			if !ok {
+				return 0
+			}
+			st := v.(*taskDialogState)
+			if uint32(wParam) >= st.timeoutMs {
+				st.timedOut.Store(true)
+				_, _, _ = procSendMessageW.Call(hwnd, tdmClickButton, uintptr(winIDDeny), 0)
+			} else if st.ctx.Err() != nil {
+				_, _, _ = procSendMessageW.Call(hwnd, tdmClickButton, uintptr(winIDDeny), 0)
+			}
+			return 0
+		})
+	})
+	return taskDialogCallbackPtr
+}
 
 const windowsToastScript = `
 $title = [System.Security.SecurityElement]::Escape($env:AGENT_LEND_TOAST_TITLE)
@@ -124,29 +159,24 @@ func (p *windowsPlatform) approveTaskDialog(ctx context.Context, req ApprovalReq
 	if timeoutMs == 0 {
 		timeoutMs = 1
 	}
-	var timedOut atomic.Bool
-
-	cb := syscall.NewCallback(func(hwnd uintptr, msg uint32, wParam uintptr, lParam uintptr, refData uintptr) uintptr {
-		if msg == tdnTimer {
-			if uint32(wParam) >= timeoutMs {
-				timedOut.Store(true)
-				_, _, _ = procSendMessageW.Call(hwnd, tdmClickButton, uintptr(winIDDeny), 0)
-			} else if ctx.Err() != nil {
-				_, _, _ = procSendMessageW.Call(hwnd, tdmClickButton, uintptr(winIDDeny), 0)
-			}
-		}
-		return 0
-	})
+	st := &taskDialogState{
+		ctx:       ctx,
+		timeoutMs: timeoutMs,
+	}
+	token := taskDialogNextID.Add(1)
+	taskDialogStates.Store(token, st)
+	defer taskDialogStates.Delete(token)
 
 	cfgBytes := packTaskDialogConfig(taskDialogConfigSpec{
-		flags:          tdfAllowDialogCancellation | tdfCallbackTimer,
-		windowTitlePtr: uintptr(unsafe.Pointer(titleUTF16)),
-		mainInstrPtr:   uintptr(unsafe.Pointer(instrUTF16)),
-		contentPtr:     uintptr(unsafe.Pointer(bodyUTF16)),
-		buttonCount:    uint32(len(buttons)),
-		buttonsPtr:     uintptr(unsafe.Pointer(&packedButtons[0])),
-		defaultButton:  winIDDeny,
-		callbackPtr:    cb,
+		flags:           tdfAllowDialogCancellation | tdfCallbackTimer,
+		windowTitlePtr:  uintptr(unsafe.Pointer(titleUTF16)),
+		mainInstrPtr:    uintptr(unsafe.Pointer(instrUTF16)),
+		contentPtr:      uintptr(unsafe.Pointer(bodyUTF16)),
+		buttonCount:     uint32(len(buttons)),
+		buttonsPtr:      uintptr(unsafe.Pointer(&packedButtons[0])),
+		defaultButton:   winIDDeny,
+		callbackPtr:     getTaskDialogCallback(),
+		callbackDataPtr: token,
 	}, ptrSize)
 
 	var chosen int32
@@ -170,7 +200,7 @@ func (p *windowsPlatform) approveTaskDialog(ctx context.Context, req ApprovalReq
 	if hr != 0 {
 		return ApprovalResult{}, fmt.Errorf("TaskDialogIndirect failed: HRESULT 0x%x", hr)
 	}
-	if timedOut.Load() {
+	if st.timedOut.Load() {
 		return ApprovalResult{Outcome: TimedOut, Backend: "TaskDialogIndirect"}, nil
 	}
 	switch chosen {

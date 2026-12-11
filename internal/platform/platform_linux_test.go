@@ -24,10 +24,14 @@ func TestLinuxPlatform_RequestApprovalFallbackAndThreeButtons(t *testing.T) {
 		wantErr     error
 	}{
 		{
-			name:      "notify-send approve once",
+			name:      "notify-send approve once with leading dash title",
 			available: []string{"notify-send"},
-			req:       ApprovalRequest{Title: "Run command", Body: "git status"},
+			req:       ApprovalRequest{Title: "-danger title", Body: "--body"},
 			run: func(_ context.Context, name string, args ...string) linuxCmdResult {
+				idx := slices.Index(args, "--")
+				if idx < 0 || idx+2 >= len(args) || args[idx+1] != "-danger title" || args[idx+2] != "--body" {
+					t.Errorf("expected -- separator before title/body in args: %v", args)
+				}
 				return linuxCmdResult{stdout: "approve", exitCode: 0}
 			},
 			wantOutcome: ApprovedOnce,
@@ -87,10 +91,13 @@ func TestLinuxPlatform_RequestApprovalFallbackAndThreeButtons(t *testing.T) {
 			available: []string{"zenity"},
 			req: ApprovalRequest{
 				Title:            "Run command",
-				Body:             "cargo test",
+				Body:             "<b>cargo test</b>",
 				AllowAlwaysLabel: "Always Allow cargo",
 			},
 			run: func(_ context.Context, name string, args ...string) linuxCmdResult {
+				if !slices.Contains(args, "--no-markup") {
+					t.Errorf("expected --no-markup in zenity args: %v", args)
+				}
 				return linuxCmdResult{stdout: "Always Allow cargo", exitCode: 1}
 			},
 			wantOutcome: ApprovedAlways,
@@ -162,14 +169,18 @@ func TestLinuxPlatform_NotifyAndEphemeralFallback(t *testing.T) {
 	}
 
 	if err := p.Notify(context.Background(), Notification{
-		Title:   "Lease paused",
-		Body:    "Reserve limit reached",
+		Title:   "-Lease paused",
+		Body:    "--Reserve limit reached",
 		Urgency: UrgencyCritical,
 	}); err != nil {
 		t.Fatalf("Notify() error = %v", err)
 	}
 	if !slices.Contains(gotArgs, "--urgency=critical") {
 		t.Errorf("Notify args = %v, expected --urgency=critical", gotArgs)
+	}
+	idx := slices.Index(gotArgs, "--")
+	if idx < 0 || idx+2 >= len(gotArgs) || gotArgs[idx+1] != "-Lease paused" || gotArgs[idx+2] != "--Reserve limit reached" {
+		t.Errorf("Notify args = %v, expected -- before title and body", gotArgs)
 	}
 
 	dir, err := p.CreateEphemeralDir("fallback")

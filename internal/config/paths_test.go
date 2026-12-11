@@ -125,7 +125,7 @@ func TestPaths_HelpersAndEnsureDirs(t *testing.T) {
 		{"borrower config", p.BorrowerConfigPath(), filepath.Join(p.ConfigDir, "borrower.json")},
 		{"peers", p.PeersPath(), filepath.Join(p.ConfigDir, "peers.json")},
 		{"leases", p.LeasesPath(), filepath.Join(p.DataDir, "leases.json")},
-		{"audit log", p.AuditLogPath(), filepath.Join(p.DataDir, "audit.jsonl")},
+		{"audit log", p.AuditLogPath(), filepath.Join(p.DataDir, "audit.log")},
 		{"cert", p.CertPath(), filepath.Join(p.DataDir, "cert.pem")},
 		{"key", p.KeyPath(), filepath.Join(p.DataDir, "key.pem")},
 	}

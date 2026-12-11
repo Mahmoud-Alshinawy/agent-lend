@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"sync"
 	"syscall"
 )
 
 type procTreeState struct {
+	mu   sync.Mutex
 	pgid int
 }
 
@@ -55,17 +57,29 @@ func (p *ProcessTree) Kill() error {
 	return p.signal(syscall.SIGKILL)
 }
 
-// Close releases any OS resources associated with the ProcessTree.
+// Close clears the tracked process group so subsequent signal calls are safe no-ops.
 func (p *ProcessTree) Close() error {
+	if p == nil {
+		return nil
+	}
+	p.state.mu.Lock()
+	p.state.pgid = 0
+	p.state.mu.Unlock()
 	return nil
 }
 
 func (p *ProcessTree) signal(sig syscall.Signal) error {
-	if p == nil || p.state.pgid <= 0 {
+	if p == nil {
 		return nil
 	}
-	if err := syscall.Kill(-p.state.pgid, sig); err != nil && !errors.Is(err, syscall.ESRCH) {
-		return fmt.Errorf("signal process group -%d (%v): %w", p.state.pgid, sig, err)
+	p.state.mu.Lock()
+	pgid := p.state.pgid
+	p.state.mu.Unlock()
+	if pgid <= 0 {
+		return nil
+	}
+	if err := syscall.Kill(-pgid, sig); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return fmt.Errorf("signal process group -%d (%v): %w", pgid, sig, err)
 	}
 	return nil
 }
