@@ -126,6 +126,107 @@ func TestAnalyzeUnixShellAllowlist(t *testing.T) {
 	}
 }
 
+// reviewProbePrefixes allowlists the commands used by bypass probes so the
+// rejections come from the analyzer rather than a missing prefix.
+var reviewProbePrefixes = [][]string{
+	{"dd"}, {"find"}, {"rg"}, {"git"}, {"tar"}, {"awk"}, {"gawk"}, {"mawk"}, {"nawk"}, {"sed"},
+	{"perl"}, {"python"}, {"python3"}, {"python3.12"}, {"node"}, {"ruby"}, {"php"}, {"lua"}, {"osascript"},
+}
+
+// TestAnalyzeExecCapableArgs allowlists each probed command broadly, so a rejection
+// must come from the argument or interpreter checks rather than a missing prefix.
+func TestAnalyzeExecCapableArgs(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	g := newTestGate(t, env.config(ModeAllowlist, &fakeApprover{}))
+	validate := func(target, cwd string) error {
+		_, err := g.ResolvePathFrom(target, cwd)
+		return err
+	}
+	prefixes := append([][]string{{"echo"}}, reviewProbePrefixes...)
+	tests := []struct {
+		cmd  string
+		want bool
+	}{
+		// Tilde expansion after '=' and ':' (bash expands both).
+		{"dd if=~/.ssh/id_ed25519", false},
+		{"echo PATH=x:~/bin", false},
+		{"echo \\~/literal", true},
+
+		// Exec-capable arguments of allowlisted commands.
+		{"find . -exec sh -c 'cat ~/.ssh/id_ed25519' ';'", false},
+		{"find . -exec cat {} +", false},
+		{"find . -execdir id ';'", false},
+		{"find . -ok id ';'", false},
+		{"find . -okdir id ';'", false},
+		{"find . -name x", true},
+		{"rg --pre ./x foo", false},
+		{"rg --pre=./x foo", false},
+		{"rg --pre-glob x foo", true},
+		{"git -c core.pager=id log", false},
+		{"git --config-env=core.pager=X log", false},
+		{"git --exec-path=. log", false},
+		{"git log --upload-pack=x", false},
+		{"git log --receive-pack=x", false},
+		{"git log --ext-diff", false},
+		{"tar --to-command=sh -xf a.tar", false},
+		{"tar --checkpoint-action=exec=id -xf a.tar", false},
+		{"tar --use-compress-program=./x -xf a.tar", false},
+		{"tar -I ./x -xf a.tar", false},
+		{"tar -xIf ./x a.tar", false},
+		{"tar xIf ./x a.tar", false},
+		{"tar --info-script=./x -xf a.tar", false},
+		{"tar -F ./x -xf a.tar", false},
+		{"tar -xf a.tar", true},
+
+		// Interpreters are never auto-approved, even when allowlisted.
+		{"awk 'BEGIN{system(\"id\")}'", false},
+		{"gawk x", false},
+		{"mawk x", false},
+		{"nawk x", false},
+		{"sed -n 1p main.go", false},
+		{"perl -e x", false},
+		{"python -c x", false},
+		{"python3 -c x", false},
+		{"python3.12 -c x", false},
+		{"node -e x", false},
+		{"ruby -e x", false},
+		{"php -r x", false},
+		{"lua -e x", false},
+		{"osascript -e x", false},
+	}
+	for _, tt := range tests {
+		res := AnalyzeCommand("linux", CommandRequest{Command: tt.cmd, Cwd: env.project}, prefixes, validate)
+		if res.AutoApprove != tt.want {
+			t.Errorf("AnalyzeCommand(%q) AutoApprove = %v (reason %q), want %v", tt.cmd, res.AutoApprove, res.Reason, tt.want)
+		}
+	}
+}
+
+func TestAnalyzeDirectArgvExecFlags(t *testing.T) {
+	t.Parallel()
+	prefixes := append([][]string{}, reviewProbePrefixes...)
+	tests := []struct {
+		argv []string
+		want bool
+	}{
+		{[]string{"git", "log"}, true},
+		{[]string{"git", "-c", "core.pager=id", "log"}, false},
+		{[]string{"git.exe", "--ext-diff"}, false},
+		{[]string{"find", ".", "-exec", "id", ";"}, false},
+		{[]string{"rg", "--pre=./x", "foo"}, false},
+		{[]string{"tar", "-xIf", "x", "a.tar"}, false},
+		{[]string{"python.exe", "-c", "x"}, false},
+		{[]string{"C:\\Tools\\perl.exe", "-e", "x"}, false},
+	}
+	for _, tt := range tests {
+		res := AnalyzeCommand("windows", CommandRequest{Argv: tt.argv}, prefixes, nil)
+		if res.AutoApprove != tt.want {
+			t.Errorf("argv %q AutoApprove = %v (%s), want %v", tt.argv, res.AutoApprove, res.Reason, tt.want)
+		}
+	}
+}
+
 func TestAnalyzeCommandWindows(t *testing.T) {
 	t.Parallel()
 	env := newTestEnv(t)

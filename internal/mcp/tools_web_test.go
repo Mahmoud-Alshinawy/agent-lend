@@ -115,6 +115,16 @@ func TestWebFetchDNSRebinding(t *testing.T) {
 		}
 	}
 
+	f.approver.mu.Lock()
+	bodies := make([]string, len(f.approver.requests))
+	for i, r := range f.approver.requests {
+		bodies[i] = r.Body
+	}
+	f.approver.mu.Unlock()
+	if len(bodies) != 2 || !strings.Contains(bodies[0], "rebind.example -> 127.0.0.1") || !strings.Contains(bodies[1], "mixed.example -> 10.0.0.1") {
+		t.Errorf("approval dialogs must name the private host and address:\n%q", bodies)
+	}
+
 	f2 := newFixture(t, fixtureOpts{allowLocalhost: true, server: Options{lookupIP: resolver}})
 	text, isErr := f2.call(t, "web_fetch", map[string]any{"url": "http://metadata.example/latest"})
 	if !isErr || !strings.Contains(text, "metadata") {

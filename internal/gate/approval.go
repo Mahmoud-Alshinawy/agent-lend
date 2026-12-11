@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/agent-lend/agent-lend/internal/platform"
 )
@@ -79,9 +82,9 @@ func (g *Gate) CheckCommand(ctx context.Context, toolName string, req CommandReq
 		allowAlwaysLabel = alwaysAllowPrefixLabel
 	}
 
-	body := fmt.Sprintf("Command:\n%s\n\nWorking directory:\n%s", req.Display(), req.Cwd)
+	body := fmt.Sprintf("Command:\n%s\n\nWorking directory:\n%s", dialogCommand(req), escapeForDialog(req.Cwd))
 	if allowAlwaysLabel != "" {
-		body += fmt.Sprintf("\n\nPrefix for \"%s\": %s", allowAlwaysLabel, suggestedPrefix)
+		body += fmt.Sprintf("\n\nPrefix for \"%s\": %s", allowAlwaysLabel, escapeForDialog(suggestedPrefix))
 	}
 
 	res, err := g.approver.RequestApproval(ctx, platform.ApprovalRequest{
@@ -173,7 +176,7 @@ func (g *Gate) CheckWrite(ctx context.Context, toolName, target string) (Resolve
 
 	res, err := g.approver.RequestApproval(ctx, platform.ApprovalRequest{
 		Title:        "agent-lend: Approve Script/Build File Write",
-		Body:         fmt.Sprintf("Tool %s wants to modify executable or build file:\n%s", toolName, rp.AbsPath),
+		Body:         fmt.Sprintf("Tool %s wants to modify executable or build file:\n%s", toolName, escapeForDialog(rp.AbsPath)),
 		ApproveLabel: platform.DefaultApproveLabel,
 		DenyLabel:    platform.DefaultDenyLabel,
 	})
@@ -212,57 +215,82 @@ func (g *Gate) CheckWrite(ctx context.Context, toolName, target string) (Resolve
 	return ResolvedPath{}, retErr
 }
 
-// CheckWebFetch enforces policy for web_fetch requests. Public URLs are allowed automatically;
-// localhost/private/link-local targets require AllowLocalhostFetch or explicit borrower approval.
-func (g *Gate) CheckWebFetch(ctx context.Context, rawURL string, isLocalOrPrivate bool) error {
-	if !isLocalOrPrivate || g.allowLocalhostFetch || g.mode == ModeAuto {
-		g.Audit(AuditEntry{
-			Tool:     "web_fetch",
-			Action:   "fetch",
-			Decision: "allowed",
-			URL:      rawURL,
-		})
+// CheckWebFetch enforces policy for web_fetch requests. privateTarget is empty for
+// public destinations, which are allowed automatically. Otherwise it describes the
+// local/private host and address actually being contacted (which may be a redirect
+// hop rather than rawURL); that requires AllowLocalhostFetch, ModeAuto, or approval.
+func (g *Gate) CheckWebFetch(ctx context.Context, rawURL, privateTarget string) error {
+	entry := AuditEntry{Tool: "web_fetch", Action: "fetch", URL: rawURL, Target: privateTarget}
+	if privateTarget == "" || g.allowLocalhostFetch || g.mode == ModeAuto {
+		entry.Decision = "allowed"
+		g.Audit(entry)
 		return nil
 	}
 
 	res, err := g.approver.RequestApproval(ctx, platform.ApprovalRequest{
-		Title:        "agent-lend: Approve Local/Private Network Fetch",
-		Body:         fmt.Sprintf("Remote Claude wants to fetch a local or private network URL:\n%s", rawURL),
+		Title: "agent-lend: Approve Local/Private Network Fetch",
+		Body: fmt.Sprintf("Remote Claude wants to connect to a local or private network address:\n%s\n\nRequested URL (may have redirected there):\n%s",
+			escapeForDialog(privateTarget), escapeForDialog(rawURL)),
 		ApproveLabel: platform.DefaultApproveLabel,
 		DenyLabel:    platform.DefaultDenyLabel,
 	})
 	if err != nil {
-		g.Audit(AuditEntry{
-			Tool:     "web_fetch",
-			Action:   "fetch",
-			Decision: "error",
-			URL:      rawURL,
-			Error:    err.Error(),
-		})
+		entry.Decision = "error"
+		entry.Error = err.Error()
+		g.Audit(entry)
 		return fmt.Errorf("approval dialog failed: %w", err)
 	}
-
-	if res.Approved() {
-		g.Audit(AuditEntry{
-			Tool:     "web_fetch",
-			Action:   "fetch",
-			Decision: string(res.Outcome),
-			URL:      rawURL,
-		})
+	entry.Decision = string(res.Outcome)
+	g.Audit(entry)
+	switch {
+	case res.Approved():
 		return nil
+	case res.Outcome == platform.TimedOut:
+		return ErrApprovalTimedOut
+	default:
+		return ErrDenied
 	}
+}
 
-	retErr := ErrDenied
-	if res.Outcome == platform.TimedOut {
-		retErr = ErrApprovalTimedOut
+// dialogCommand renders a command for the approval dialog. Argv elements containing
+// whitespace or invisible characters are quoted so word boundaries stay visible.
+func dialogCommand(req CommandRequest) string {
+	if len(req.Argv) == 0 {
+		return escapeForDialog(strings.TrimSpace(req.Command))
 	}
-	g.Audit(AuditEntry{
-		Tool:     "web_fetch",
-		Action:   "fetch",
-		Decision: string(res.Outcome),
-		URL:      rawURL,
-	})
-	return retErr
+	parts := make([]string, len(req.Argv))
+	for i, a := range req.Argv {
+		if a == "" || strings.IndexFunc(a, func(r rune) bool { return unicode.IsSpace(r) || needsEscape(r) }) >= 0 {
+			parts[i] = strconv.Quote(a)
+		} else {
+			parts[i] = a
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+// escapeForDialog replaces control and invisible formatting characters (including
+// Unicode bidi overrides that can visually reorder a command) with \u{XXXX} escapes.
+func escapeForDialog(s string) string {
+	if strings.IndexFunc(s, needsEscape) < 0 {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if needsEscape(r) {
+			fmt.Fprintf(&b, "\\u{%04X}", r)
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func needsEscape(r rune) bool {
+	if r == '\n' || r == '\t' {
+		return false
+	}
+	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' || r == utf8.RuneError
 }
 
 // IsBuildOrExecutableFile reports whether path is an executable script, build manifest,

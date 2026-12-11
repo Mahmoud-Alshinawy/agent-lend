@@ -19,6 +19,9 @@ var (
 	ErrPathOutsideRoots = errors.New("path is outside allowed roots")
 	// ErrSensitivePath is returned when a path hits the hard-blocked sensitive path deny list.
 	ErrSensitivePath = errors.New("access to sensitive path is blocked")
+	// ErrAmbiguousPath is returned for Windows paths using alternate data streams or
+	// trailing dots/spaces, which name the same file as a different-looking path.
+	ErrAmbiguousPath = errors.New("path uses Windows alternate data stream or trailing dot/space syntax")
 )
 
 type rootEntry struct {
@@ -165,6 +168,10 @@ func (p *fsPolicy) resolve(target, baseDir string) (ResolvedPath, error) {
 		candidate = filepath.Clean(filepath.Join(baseDir, target))
 	}
 
+	if p.goos == "windows" && isAmbiguousWindowsPath(candidate) {
+		return ResolvedPath{}, fmt.Errorf("%w: %s", ErrAmbiguousPath, candidate)
+	}
+
 	// 1. Check lexical path against deny list BEFORE any filesystem traversal.
 	if p.matchesDenyList(candidate) {
 		return ResolvedPath{}, fmt.Errorf("%w: %s", ErrSensitivePath, candidate)
@@ -299,6 +306,28 @@ func resolveSymlinksPartial(path string) (string, error) {
 	}
 }
 
+// isAmbiguousWindowsPath reports paths that Windows would map onto a different name:
+// a ':' after the volume (alternate data streams such as file::$DATA) or a component
+// ending in '.' or ' ' (which Win32 silently strips).
+func isAmbiguousWindowsPath(path string) bool {
+	rest := path
+	if len(rest) >= 2 && rest[1] == ':' && isASCIILetter(rest[0]) {
+		rest = rest[2:]
+	}
+	if strings.Contains(rest, ":") {
+		return true
+	}
+	for _, comp := range strings.FieldsFunc(rest, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if comp == "." || comp == ".." {
+			continue
+		}
+		if strings.HasSuffix(comp, ".") || strings.HasSuffix(comp, " ") {
+			return true
+		}
+	}
+	return false
+}
+
 func normalizeForCompare(path, goos string) string {
 	cleaned := filepath.ToSlash(filepath.Clean(path))
 	cleaned = strings.TrimRight(cleaned, "/")
@@ -333,6 +362,31 @@ func buildDenyList(homeDir string, appPaths config.Paths, goos string) []string 
 			".netrc",
 			".pypirc",
 			".git-credentials",
+			// Shell, session and tool startup files that run code at login or on use.
+			".zshenv",
+			".zlogin",
+			".bash_login",
+			".bash_logout",
+			".xprofile",
+			".xinitrc",
+			".pam_environment",
+			".gitconfig",
+			filepath.Join(".config", "git"),
+			filepath.Join(".config", "fish"),
+			filepath.Join(".config", "systemd", "user"),
+			filepath.Join(".config", "environment.d"),
+			filepath.Join(".local", "bin"),
+			filepath.Join("Documents", "PowerShell"),
+			filepath.Join("Documents", "WindowsPowerShell"),
+			// Token and credential stores.
+			filepath.Join(".config", "gh"),
+			filepath.Join(".config", "gcloud"),
+			".azure",
+			".terraform.d",
+			filepath.Join(".cargo", "credentials.toml"),
+			filepath.Join(".cargo", "credentials"),
+			".password-store",
+			filepath.Join(".local", "share", "keyrings"),
 			filepath.Join(".config", "autostart"),
 			// Linux browser profiles
 			filepath.Join(".config", "google-chrome"),
@@ -550,4 +604,9 @@ func (g *Gate) WriteFileAtomic(rp ResolvedPath, data []byte, perm fs.FileMode) e
 // IsSensitivePath additionally resolves symlinks.
 func (g *Gate) MatchesDenyList(absPath string) bool {
 	return g.fs.matchesDenyList(filepath.Clean(absPath))
+}
+
+func isASCIILetter(c byte) bool {
+	c |= 0x20
+	return c >= 'a' && c <= 'z'
 }

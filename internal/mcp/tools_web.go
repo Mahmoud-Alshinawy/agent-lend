@@ -117,13 +117,14 @@ func (s *Server) webFetch(ctx context.Context, _ *mcp.CallToolRequest, in webFet
 	}
 	maxLen := clampLimit(in.MaxLength, defaultFetchLength, maxFetchLength)
 
-	if err := s.gate.CheckWebFetch(ctx, u.String(), false); err != nil {
+	if err := s.gate.CheckWebFetch(ctx, u.String(), ""); err != nil {
 		return nil, nil, toolError(err)
 	}
 	resp, body, err := s.doFetch(ctx, u.String())
 	var private *errPrivateAddress
 	if errors.As(err, &private) {
-		if err := s.gate.CheckWebFetch(ctx, u.String(), true); err != nil {
+		target := fmt.Sprintf("%s -> %s", private.host, private.addr)
+		if err := s.gate.CheckWebFetch(ctx, u.String(), target); err != nil {
 			return nil, nil, toolError(fmt.Errorf("%v: %w", private, err))
 		}
 		resp, body, err = s.doFetch(context.WithValue(ctx, privateApprovalKey{}, true), u.String())
@@ -192,7 +193,7 @@ func (s *Server) fetchClient() *http.Client {
 					return nil, fmt.Errorf("%s resolves to cloud metadata address %s, which is always blocked", host, ip)
 				}
 				if !isPublicAddr(ip) && !allowPrivate(ctx) {
-					return nil, &errPrivateAddress{host: host, addr: ip}
+					return nil, &errPrivateAddress{host: host, addr: ip.Unmap()}
 				}
 			}
 			var lastErr error

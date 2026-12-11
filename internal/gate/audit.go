@@ -20,6 +20,7 @@ type AuditEntry struct {
 	Command   string `json:"command,omitempty"`
 	Cwd       string `json:"cwd,omitempty"`
 	URL       string `json:"url,omitempty"`
+	Target    string `json:"target,omitempty"`
 	Error     string `json:"error,omitempty"`
 }
 

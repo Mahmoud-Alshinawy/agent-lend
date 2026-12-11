@@ -119,6 +119,20 @@ func TestDenyListHoldsUnderAllowHome(t *testing.T) {
 		filepath.Join(env.home, "Library", "Keychains", "login.keychain-db"),
 		filepath.Join(env.home, "Library", "LaunchAgents", "x.plist"),
 		filepath.Join(env.home, "AppData", "Roaming", "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "x.lnk"),
+		filepath.Join(env.home, ".zshenv"),
+		filepath.Join(env.home, ".gitconfig"),
+		filepath.Join(env.home, ".config", "git", "config"),
+		filepath.Join(env.home, ".config", "fish", "config.fish"),
+		filepath.Join(env.home, ".config", "systemd", "user", "x.service"),
+		filepath.Join(env.home, ".local", "bin", "git"),
+		filepath.Join(env.home, ".config", "gh", "hosts.yml"),
+		filepath.Join(env.home, ".config", "gcloud", "credentials.db"),
+		filepath.Join(env.home, ".azure", "msal_token_cache.json"),
+		filepath.Join(env.home, ".cargo", "credentials.toml"),
+		filepath.Join(env.home, ".password-store", "x.gpg"),
+		filepath.Join(env.home, ".local", "share", "keyrings", "login.keyring"),
+		filepath.Join(env.home, "Documents", "PowerShell", "profile.ps1"),
+		filepath.Join(env.home, "Documents", "WindowsPowerShell", "profile.ps1"),
 		filepath.Join(env.project, "claude-link", "settings.json"),
 		filepath.Join(env.project, "..", ".ssh", "id_ed25519"),
 	}
@@ -196,5 +210,51 @@ func TestWriteFileAtomic(t *testing.T) {
 	leftovers, _ := filepath.Glob(filepath.Join(env.project, ".*.tmp-*"))
 	if len(leftovers) != 0 {
 		t.Errorf("temp files left behind: %v", leftovers)
+	}
+}
+
+func TestWindowsAmbiguousPaths(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	cfg := env.config(ModeAuto, &fakeApprover{}, env.home)
+	cfg.GOOS = "windows"
+	g := newTestGate(t, cfg)
+
+	blocked := []string{
+		filepath.Join(env.home, ".npmrc::$DATA"),
+		filepath.Join(env.home, ".git-credentials."),
+		filepath.Join(env.home, ".git-credentials "),
+		filepath.Join(env.home, ".ssh.", "id_ed25519"),
+		"main.go:stream",
+		"notes.txt.",
+	}
+	for _, p := range blocked {
+		if _, err := g.ResolvePath(p); !errors.Is(err, ErrAmbiguousPath) {
+			t.Errorf("ResolvePath(%q) err = %v, want ErrAmbiguousPath", p, err)
+		}
+	}
+	for _, p := range []string{"main.go", "./sub/../main.go", filepath.Join(env.home, "notes.txt")} {
+		if _, err := g.ResolvePath(p); err != nil {
+			t.Errorf("ResolvePath(%q) unexpected error: %v", p, err)
+		}
+	}
+}
+
+func TestIsAmbiguousWindowsPath(t *testing.T) {
+	t.Parallel()
+	tests := map[string]bool{
+		`C:\Users\u\proj\main.go`:      false,
+		`c:/Users/u/proj`:              false,
+		`C:\Users\u\.npmrc::$DATA`:     true,
+		`C:\Users\u\.npmrc:x`:          true,
+		`C:\Users\u\.git-credentials.`: true,
+		`C:\Users\u\dir \file`:         true,
+		`C:\Users\u\..\u\file`:         false,
+		`\\server\share\file.txt`:      false,
+	}
+	for p, want := range tests {
+		if got := isAmbiguousWindowsPath(p); got != want {
+			t.Errorf("isAmbiguousWindowsPath(%q) = %v, want %v", p, got, want)
+		}
 	}
 }

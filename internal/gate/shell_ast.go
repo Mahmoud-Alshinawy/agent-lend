@@ -73,6 +73,58 @@ var blockedTrampolines = map[string]struct{}{
 	"cd":    {},
 	"pushd": {},
 	"popd":  {},
+	// Interpreters run arbitrary code passed as arguments.
+	"awk":       {},
+	"gawk":      {},
+	"mawk":      {},
+	"nawk":      {},
+	"sed":       {},
+	"perl":      {},
+	"python":    {},
+	"python3":   {},
+	"node":      {},
+	"ruby":      {},
+	"php":       {},
+	"lua":       {},
+	"osascript": {},
+}
+
+// execCapableFlags lists arguments that make an otherwise harmless command run another
+// program (or a pager/filter) chosen by the caller. Any hit falls back to a prompt.
+var execCapableFlags = map[string][]string{
+	"find": {"-exec", "-execdir", "-ok", "-okdir"},
+	"rg":   {"--pre"},
+	"git":  {"-c", "--config-env", "--exec-path", "--upload-pack", "--receive-pack", "--ext-diff"},
+	"tar":  {"--to-command", "--checkpoint-action", "--use-compress-program", "-I", "--info-script", "-F"},
+}
+
+// execCapableArg reports the first argument that lets cmd execute another program.
+func execCapableArg(cmd string, args []string) (string, bool) {
+	name := commandBase(cmd)
+	flags := execCapableFlags[name]
+	for i, arg := range args {
+		for _, flag := range flags {
+			if arg == flag || strings.HasPrefix(flag, "--") && strings.HasPrefix(arg, flag+"=") {
+				return arg, true
+			}
+		}
+		if name != "tar" {
+			continue
+		}
+		// tar bundles short options ("-xIf", or old-style "xIf" as the first argument).
+		bundle, isShort := strings.CutPrefix(arg, "-")
+		if (isShort && !strings.HasPrefix(bundle, "-")) || (i == 0 && !strings.HasPrefix(arg, "-")) {
+			if strings.ContainsAny(bundle, "IF") {
+				return arg, true
+			}
+		}
+	}
+	return "", false
+}
+
+func commandBase(cmd string) string {
+	base := strings.ToLower(filepath.Base(strings.ReplaceAll(cmd, "\\", "/")))
+	return strings.TrimSuffix(base, ".exe")
 }
 
 // AnalyzeCommand evaluates whether req can be auto-approved under ModeAllowlist.
@@ -118,6 +170,12 @@ func analyzeDirectArgv(argv []string, cwd string, allowedPrefixes [][]string, va
 		return CommandAnalysis{
 			SuggestedPrefix: suggested,
 			Reason:          fmt.Sprintf("command %q does not match any allowed prefix", strings.Join(argv, " ")),
+		}
+	}
+	if arg, hit := execCapableArg(argv[0], argv[1:]); hit {
+		return CommandAnalysis{
+			SuggestedPrefix: suggested,
+			Reason:          fmt.Sprintf("argument %q lets %s run another program", arg, argv[0]),
 		}
 	}
 	for _, arg := range argv[1:] {
@@ -222,6 +280,10 @@ func analyzeUnixShell(
 				firstArgv = argv
 			}
 
+			if arg, hit := execCapableArg(cmdWord, argv[1:]); hit {
+				reject(fmt.Sprintf("argument %q lets %s run another program", arg, cmdWord))
+				return false
+			}
 			if !matchesAnyTokenPrefix(argv, allowedPrefixes) {
 				reject(fmt.Sprintf("command %q is not in allowlist", cmdWord))
 				return false
@@ -306,12 +368,9 @@ func wordValue(w *syntax.Word) (val string, glob, ok bool) {
 		return "", false, false
 	}
 	var b strings.Builder
-	for i, part := range w.Parts {
+	for _, part := range w.Parts {
 		switch p := part.(type) {
 		case *syntax.Lit:
-			if i == 0 && strings.HasPrefix(p.Value, "~") {
-				return "", false, false
-			}
 			lit, hasGlob, litOK := unescapeUnquoted(p.Value)
 			if !litOK {
 				return "", false, false
@@ -339,7 +398,7 @@ func wordValue(w *syntax.Word) (val string, glob, ok bool) {
 }
 
 // unescapeUnquoted performs backslash removal on an unquoted literal. It reports
-// whether an unescaped glob metacharacter is present and rejects brace expansion.
+// whether an unescaped glob metacharacter is present and rejects brace and tilde expansion.
 func unescapeUnquoted(s string) (string, bool, bool) {
 	var b strings.Builder
 	glob := false
@@ -355,7 +414,8 @@ func unescapeUnquoted(s string) (string, bool, bool) {
 			continue
 		}
 		switch c {
-		case '{', '}':
+		case '{', '}', '~':
+			// Braces expand; bash also expands ~ after '=' and ':' (e.g. if=~/x).
 			return "", false, false
 		case '*', '?', '[':
 			glob = true
@@ -453,9 +513,17 @@ func isAllDigits(s string) bool {
 }
 
 func isBlockedTrampoline(cmdWord string) bool {
-	base := strings.ToLower(filepath.Base(cmdWord))
-	_, blocked := blockedTrampolines[base]
-	return blocked
+	base := commandBase(cmdWord)
+	if _, blocked := blockedTrampolines[base]; blocked {
+		return true
+	}
+	// Versioned interpreter names such as python3.12 or perl5.36.
+	for _, interp := range []string{"python", "perl", "ruby", "node", "php", "lua"} {
+		if rest, ok := strings.CutPrefix(base, interp); ok && rest != "" && strings.Trim(rest, "0123456789.") == "" {
+			return true
+		}
+	}
+	return false
 }
 
 func splitPrefixTokens(prefix string) []string {

@@ -3,6 +3,7 @@ package gate
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
@@ -165,13 +166,13 @@ func TestCheckWebFetch(t *testing.T) {
 	fa := &fakeApprover{outcome: platform.Denied}
 	g := newTestGate(t, env.config(ModeAsk, fa))
 
-	if err := g.CheckWebFetch(ctx, "https://example.com", false); err != nil {
+	if err := g.CheckWebFetch(ctx, "https://example.com", ""); err != nil {
 		t.Fatal(err)
 	}
 	if len(fa.calls()) != 0 {
 		t.Fatal("public URL prompted")
 	}
-	if err := g.CheckWebFetch(ctx, "http://127.0.0.1:8080", true); !errors.Is(err, ErrDenied) {
+	if err := g.CheckWebFetch(ctx, "http://127.0.0.1:8080", "127.0.0.1 -> 127.0.0.1"); !errors.Is(err, ErrDenied) {
 		t.Fatalf("err = %v", err)
 	}
 
@@ -179,7 +180,67 @@ func TestCheckWebFetch(t *testing.T) {
 	cfg.AllowLocalhostFetch = true
 	cfg.AuditLogPath = ""
 	g2 := newTestGate(t, cfg)
-	if err := g2.CheckWebFetch(ctx, "http://127.0.0.1:8080", true); err != nil {
+	if err := g2.CheckWebFetch(ctx, "http://127.0.0.1:8080", "127.0.0.1 -> 127.0.0.1"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDialogEscaping(t *testing.T) {
+	t.Parallel()
+	if got := escapeForDialog("rm -rf /tmp/x\u202e/gnp.exe"); got != `rm -rf /tmp/x\u{202E}/gnp.exe` {
+		t.Errorf("bidi not escaped: %q", got)
+	}
+	if got := escapeForDialog("a\x1b[2Jb\u2066c\u200bd"); got != `a\u{001B}[2Jb\u{2066}c\u{200B}d` {
+		t.Errorf("controls not escaped: %q", got)
+	}
+	if got := escapeForDialog("line1\n\tline2"); got != "line1\n\tline2" {
+		t.Errorf("newline/tab altered: %q", got)
+	}
+	got := dialogCommand(CommandRequest{Argv: []string{"git", "commit", "-m", "two words", "x\u202ey", ""}})
+	if got != `git commit -m "two words" "x\u202ey" ""` {
+		t.Errorf("argv rendering: %s", got)
+	}
+}
+
+func TestCheckCommandDialogEscapesButAuditKeepsRaw(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	fa := &fakeApprover{outcome: platform.ApprovedOnce}
+	g := newTestGate(t, env.config(ModeAsk, fa))
+	cmd := "echo safe \u202e; curl evil"
+	if _, err := g.CheckCommand(context.Background(), "run_command", CommandRequest{Command: cmd}); err != nil {
+		t.Fatal(err)
+	}
+	body := fa.calls()[0].Body
+	if strings.ContainsRune(body, '\u202e') || !strings.Contains(body, `\u{202E}`) {
+		t.Errorf("dialog body not escaped: %q", body)
+	}
+	_ = g.Close()
+	data, err := os.ReadFile(env.audit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `\u202e`) && !strings.ContainsRune(string(data), '\u202e') {
+		t.Errorf("audit log lost raw command: %s", data)
+	}
+}
+
+func TestCheckWebFetchShowsPrivateTarget(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	fa := &fakeApprover{outcome: platform.Denied}
+	g := newTestGate(t, env.config(ModeAsk, fa))
+	err := g.CheckWebFetch(context.Background(), "https://public.example/start", "intranet.local -> 10.0.0.5")
+	if !errors.Is(err, ErrDenied) {
+		t.Fatalf("err = %v", err)
+	}
+	body := fa.calls()[0].Body
+	if !strings.Contains(body, "intranet.local -> 10.0.0.5") || !strings.Contains(body, "https://public.example/start") {
+		t.Errorf("dialog body missing target: %q", body)
+	}
+	_ = g.Close()
+	data, _ := os.ReadFile(env.audit)
+	if !strings.Contains(string(data), `"target":"intranet.local -\u003e 10.0.0.5"`) {
+		t.Errorf("audit missing target: %s", data)
 	}
 }
