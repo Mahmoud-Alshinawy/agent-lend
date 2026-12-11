@@ -1,0 +1,249 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+
+	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/platform"
+	"github.com/agent-lend/agent-lend/internal/service"
+)
+
+// Set at build time with -ldflags "-X main.version=...".
+var (
+	version = "dev"
+	commit  = "none"
+)
+
+// Exit codes.
+const (
+	exitOK          = 0
+	exitError       = 1
+	exitUsage       = 2
+	exitInterrupted = 130
+)
+
+type streams struct {
+	in  io.Reader
+	out io.Writer
+	err io.Writer
+}
+
+// app carries the process environment; tests replace any of its hooks.
+type app struct {
+	streams
+	paths     func() (config.Paths, error)
+	terminal  func() client.Terminal
+	dial      client.DialOptions
+	approver  platform.Approver
+	installer func() (*service.Installer, error)
+	// daemon adjusts daemon options before start (tests inject mocks).
+	daemon func(*service.DaemonOptions)
+
+	stdin *bufio.Reader
+}
+
+func newApp(s streams) *app {
+	return &app{
+		streams:   s,
+		paths:     config.ResolvePaths,
+		terminal:  func() client.Terminal { return client.StdTerminal() },
+		installer: service.NewInstaller,
+	}
+}
+
+type command struct {
+	name    string
+	args    string
+	summary string
+	hidden  bool
+	run     func(ctx context.Context, a *app, args []string) error
+}
+
+func commands() []command {
+	return []command{
+		{name: "init", summary: "Set up this machine (4 questions)", run: cmdInit},
+		{name: "pair", summary: "Lender: create a one-time code for a borrower to join", run: cmdPair},
+		{name: "join", args: "[code]", summary: "Borrower: pair with a lender", run: cmdJoin},
+		{name: "request", summary: "Borrower: request a lease and open a Claude terminal", run: cmdRequest},
+		{name: "open", summary: "Borrower: open another terminal on an active lease", run: cmdOpen},
+		{name: "release", args: "[lease-id]", summary: "Borrower: end a lease early", run: cmdRelease},
+		{name: "revoke", args: "<lease-id>", summary: "Lender: end a borrower's lease now", run: cmdRevoke},
+		{name: "status", summary: "Show leases you hold and lend", run: cmdStatus},
+		{name: "config", args: "get|set <key> [value]", summary: "Read or change a setting", run: cmdConfig},
+		{name: "service", args: "install|uninstall|status", summary: "Manage the auto-start lender daemon", run: cmdService},
+		{name: "doctor", summary: "Check this machine for problems", run: cmdDoctor},
+		{name: "daemon", summary: "Run the lender daemon in the foreground", run: cmdDaemon},
+		{name: "version", summary: "Print the version", run: cmdVersion},
+		{name: "_mcp-bridge", hidden: true, run: cmdMCPBridge},
+		{name: "_statusline", hidden: true, run: cmdStatusLine},
+	}
+}
+
+func run(args []string, s streams) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer stop()
+	return newApp(s).run(ctx, args)
+}
+
+func (a *app) run(ctx context.Context, args []string) int {
+	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
+		a.usage(a.out)
+		return exitOK
+	}
+	if args[0] == "--version" {
+		args[0] = "version"
+	}
+	for _, c := range commands() {
+		if c.name != args[0] {
+			continue
+		}
+		err := c.run(ctx, a, args[1:])
+		return a.exitCode(ctx, err)
+	}
+	fmt.Fprintf(a.err, "agent-lend: unknown command %q\n\n", args[0])
+	a.usage(a.err)
+	return exitUsage
+}
+
+func (a *app) usage(w io.Writer) {
+	fmt.Fprintln(w, "Usage: agent-lend <command> [flags]")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Commands:")
+	for _, c := range commands() {
+		if c.hidden {
+			continue
+		}
+		fmt.Fprintf(w, "  %-9s %s\n", c.name, c.summary)
+	}
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Run `agent-lend <command> -h` for a command's flags.")
+}
+
+// usageError marks bad flags or arguments (exit 2).
+type usageError struct{ msg string }
+
+func (e usageError) Error() string { return e.msg }
+
+func usagef(format string, args ...any) error { return usageError{fmt.Sprintf(format, args...)} }
+
+// exitStatus passes a remote process's exit code through.
+type exitStatus struct{ code int }
+
+func (e exitStatus) Error() string { return fmt.Sprintf("exit status %d", e.code) }
+
+func (a *app) exitCode(ctx context.Context, err error) int {
+	var ue usageError
+	var es exitStatus
+	switch {
+	case err == nil:
+		return exitOK
+	case errors.Is(err, flag.ErrHelp):
+		return exitOK
+	case errors.As(err, &es):
+		return es.code
+	case errors.As(err, &ue):
+		fmt.Fprintf(a.err, "agent-lend: %v\n", err)
+		return exitUsage
+	case ctx.Err() != nil:
+		return exitInterrupted
+	}
+	fmt.Fprintf(a.err, "agent-lend: %v\n", err)
+	return exitError
+}
+
+// flags returns a FlagSet whose usage names the command.
+func (a *app) flags(name, args string) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(a.err)
+	fs.Usage = func() {
+		fmt.Fprintf(a.err, "Usage: agent-lend %s [flags] %s\n", name, args)
+		fs.PrintDefaults()
+	}
+	return fs
+}
+
+// parse accepts flags before and after positional arguments, which the
+// standard library alone does not.
+func parse(fs *flag.FlagSet, args []string) ([]string, error) {
+	var positional []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil, err
+			}
+			return nil, usageError{err.Error()}
+		}
+		args = fs.Args()
+		if len(args) == 0 {
+			return positional, nil
+		}
+		if args[0] == "--" {
+			return append(positional, args[1:]...), nil
+		}
+		positional = append(positional, args[0])
+		args = args[1:]
+	}
+}
+
+func (a *app) resolvePaths() (config.Paths, error) {
+	p, err := a.paths()
+	if err != nil {
+		return p, err
+	}
+	return p, p.EnsureDirs()
+}
+
+// prompt asks a question on stdin, returning def for an empty answer.
+func (a *app) prompt(question, def string) (string, error) {
+	if a.stdin == nil {
+		a.stdin = bufio.NewReader(a.in)
+	}
+	if def != "" {
+		fmt.Fprintf(a.err, "%s [%s]: ", question, def)
+	} else {
+		fmt.Fprintf(a.err, "%s: ", question)
+	}
+	line, err := a.stdin.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	if answer := strings.TrimSpace(line); answer != "" {
+		return answer, nil
+	}
+	if err != nil && def == "" {
+		return "", errors.New("no answer on stdin")
+	}
+	return def, nil
+}
+
+// listFlag collects a repeatable, comma-separable flag.
+type listFlag []string
+
+func (l *listFlag) String() string { return strings.Join(*l, ",") }
+
+func (l *listFlag) Set(v string) error {
+	for _, part := range strings.Split(v, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			*l = append(*l, part)
+		}
+	}
+	return nil
+}
+
+func cmdVersion(_ context.Context, a *app, args []string) error {
+	if _, err := parse(a.flags("version", ""), args); err != nil {
+		return err
+	}
+	fmt.Fprintf(a.out, "agent-lend %s (%s)\n", version, commit)
+	return nil
+}

@@ -1,0 +1,237 @@
+package client
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/crypto"
+)
+
+// handshakeTimeout bounds the pair or auth exchange after connecting.
+const handshakeTimeout = 15 * time.Second
+
+// Join pairs with a lender using a single-use code and returns the lender
+// record to store in peers.json. alias overrides the lender's advertised
+// name; myName is how this borrower appears in the lender's approval dialogs.
+func Join(ctx context.Context, ep Endpoints, code, myName, alias string, opts DialOptions) (config.Peer, error) {
+	pin, err := crypto.NormalizeSPKIFingerprint(ep.SPKIPin)
+	if err != nil {
+		return config.Peer{}, err
+	}
+	ep.SPKIPin = pin
+	c, err := Dial(ctx, ep, opts)
+	if err != nil {
+		return config.Peer{}, err
+	}
+	defer func() { _ = c.Close() }()
+
+	pairCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
+	resp, err := c.Pair(pairCtx, strings.TrimSpace(code), myName)
+	if err != nil {
+		return config.Peer{}, err
+	}
+	name := strings.TrimSpace(alias)
+	if name == "" {
+		name = stripControls(resp.PeerName)
+	}
+	if name == "" {
+		name = "lender"
+	}
+	return config.Peer{
+		ID:        resp.PeerID,
+		Name:      name,
+		Role:      config.RoleLender,
+		Endpoints: config.PeerEndpoints{LAN: ep.LAN, Tailscale: ep.Tailscale},
+		SPKIPin:   pin,
+		Token:     resp.Token,
+		AddedAt:   time.Now().UTC(),
+	}, nil
+}
+
+// Connect dials a paired lender and authenticates with the stored token.
+func Connect(ctx context.Context, p config.Peer, opts DialOptions) (*Conn, error) {
+	if p.Role != config.RoleLender || p.Token == "" {
+		return nil, fmt.Errorf("peer %q is not a paired lender", p.Name)
+	}
+	c, err := Dial(ctx, Endpoints{LAN: p.Endpoints.LAN, Tailscale: p.Endpoints.Tailscale, SPKIPin: p.SPKIPin}, opts)
+	if err != nil {
+		return nil, err
+	}
+	authCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
+	if _, err := c.Authenticate(authCtx, p.ID, p.Token); err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+// SaveLender stores a lender record, replacing any older lender with the
+// same name so names stay unambiguous.
+func SaveLender(path string, p config.Peer) error {
+	store, err := loadPeers(path)
+	if err != nil {
+		return err
+	}
+	for _, old := range append([]config.Peer(nil), store.Peers...) {
+		if old.Role == config.RoleLender && strings.EqualFold(old.Name, p.Name) && old.ID != p.ID {
+			store.Remove(old.ID)
+		}
+	}
+	if err := store.Upsert(p); err != nil {
+		return err
+	}
+	return config.SavePeers(path, store)
+}
+
+// FindLender resolves a lender by name. An empty name selects the only
+// lender, or fallback when several exist.
+func FindLender(path, name, fallback string) (config.Peer, error) {
+	store, err := loadPeers(path)
+	if err != nil {
+		return config.Peer{}, err
+	}
+	var lenders []config.Peer
+	for _, p := range store.Peers {
+		if p.Role == config.RoleLender && !p.Revoked {
+			lenders = append(lenders, p)
+		}
+	}
+	if name == "" {
+		name = fallback
+	}
+	if name == "" {
+		switch len(lenders) {
+		case 0:
+			return config.Peer{}, errors.New("no lender paired yet; run `agent-lend join` first")
+		case 1:
+			return lenders[0], nil
+		}
+		return config.Peer{}, errors.New("several lenders are paired; pick one with --peer")
+	}
+	for _, p := range lenders {
+		if strings.EqualFold(p.Name, name) || p.ID == name {
+			return p, nil
+		}
+	}
+	return config.Peer{}, fmt.Errorf("no paired lender named %q", name)
+}
+
+func loadPeers(path string) (*config.PeerStore, error) {
+	store, err := config.LoadPeers(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return config.NewPeerStore(), nil
+	}
+	return store, err
+}
+
+// BorrowedLease is the borrower's record of a lease it holds.
+type BorrowedLease struct {
+	LeaseID   string     `json:"lease_id"`
+	PeerID    string     `json:"peer_id"`
+	PeerName  string     `json:"peer_name"`
+	GrantedAt time.Time  `json:"granted_at"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+}
+
+// Expired reports whether the lease's wall-clock deadline has passed.
+func (l BorrowedLease) Expired(now time.Time) bool {
+	return l.ExpiresAt != nil && !now.Before(*l.ExpiresAt)
+}
+
+type leaseBookFile struct {
+	Leases []BorrowedLease `json:"leases"`
+}
+
+// LeaseBook persists the borrower's leases in borrowed.json (0600).
+type LeaseBook struct {
+	path string
+}
+
+// NewLeaseBook returns the lease book stored under dataDir.
+func NewLeaseBook(dataDir string) *LeaseBook {
+	return &LeaseBook{path: filepath.Join(dataDir, "borrowed.json")}
+}
+
+// List returns all recorded leases, oldest first.
+func (b *LeaseBook) List() ([]BorrowedLease, error) {
+	var f leaseBookFile
+	if err := config.ReadJSON(b.path, &f); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	sort.SliceStable(f.Leases, func(i, j int) bool { return f.Leases[i].GrantedAt.Before(f.Leases[j].GrantedAt) })
+	return f.Leases, nil
+}
+
+// Add records a newly granted lease and drops expired ones.
+func (b *LeaseBook) Add(l BorrowedLease) error {
+	leases, err := b.List()
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	kept := leases[:0]
+	for _, old := range leases {
+		if !old.Expired(now) && old.LeaseID != l.LeaseID {
+			kept = append(kept, old)
+		}
+	}
+	return config.WriteJSONAtomic(b.path, leaseBookFile{Leases: append(kept, l)})
+}
+
+// Remove forgets a lease.
+func (b *LeaseBook) Remove(leaseID string) error {
+	leases, err := b.List()
+	if err != nil {
+		return err
+	}
+	kept := leases[:0]
+	for _, l := range leases {
+		if l.LeaseID != leaseID {
+			kept = append(kept, l)
+		}
+	}
+	return config.WriteJSONAtomic(b.path, leaseBookFile{Leases: kept})
+}
+
+// Latest returns the newest unexpired lease, optionally for one lender.
+func (b *LeaseBook) Latest(peerID string) (BorrowedLease, bool, error) {
+	leases, err := b.List()
+	if err != nil {
+		return BorrowedLease{}, false, err
+	}
+	now := time.Now()
+	for i := len(leases) - 1; i >= 0; i-- {
+		l := leases[i]
+		if l.Expired(now) || (peerID != "" && l.PeerID != peerID) {
+			continue
+		}
+		return l, true, nil
+	}
+	return BorrowedLease{}, false, nil
+}
+
+// Find returns the lease with the given ID.
+func (b *LeaseBook) Find(leaseID string) (BorrowedLease, bool, error) {
+	leases, err := b.List()
+	if err != nil {
+		return BorrowedLease{}, false, err
+	}
+	for _, l := range leases {
+		if l.LeaseID == leaseID {
+			return l, true, nil
+		}
+	}
+	return BorrowedLease{}, false, nil
+}

@@ -1,0 +1,370 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/gate"
+	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/service"
+)
+
+func cmdPair(ctx context.Context, a *app, args []string) error {
+	if _, err := parse(a.flags("pair", ""), args); err != nil {
+		return err
+	}
+	paths, err := a.resolvePaths()
+	if err != nil {
+		return err
+	}
+	resp, err := service.Call(ctx, paths, service.ControlRequest{Op: service.OpPair})
+	if err != nil {
+		return err
+	}
+	p := resp.Pair
+	fmt.Fprintf(a.out, "Pairing code: %s (valid until %s, single use)\n\n", p.Code, p.ExpiresAt.Local().Format("15:04"))
+	fmt.Fprintln(a.out, "On the borrower, run this and enter the code when asked:")
+	cmd := []string{"agent-lend", "join", "--name", shellArg(p.Name)}
+	if p.LAN != "" {
+		cmd = append(cmd, "--lan", shellArg(p.LAN))
+	}
+	if p.Tailscale != "" {
+		cmd = append(cmd, "--tailscale", shellArg(p.Tailscale))
+	}
+	cmd = append(cmd, "--pin", p.SPKIPin)
+	fmt.Fprintf(a.out, "  %s\n", strings.Join(cmd, " "))
+	if p.LAN == "" && p.Tailscale == "" {
+		fmt.Fprintln(a.err, "warning: no LAN or Tailscale address detected; pass --lan host:port on the borrower")
+	}
+	return nil
+}
+
+// shellArg quotes s for a POSIX shell when it needs quoting.
+func shellArg(s string) string {
+	if s != "" && strings.IndexFunc(s, func(r rune) bool {
+		return !strings.ContainsRune("-_.:/@+=,", r) && !(r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z')
+	}) < 0 {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func cmdJoin(ctx context.Context, a *app, args []string) error {
+	fs := a.flags("join", "[code]")
+	pin := fs.String("pin", "", "lender certificate fingerprint (sha256:...), printed by `agent-lend pair`")
+	lan := fs.String("lan", "", "lender LAN address host:port")
+	ts := fs.String("tailscale", "", "lender Tailscale address host:port")
+	alias := fs.String("name", "", "name to save this lender under (default: the lender's own name)")
+	as := fs.String("as", "", "how this machine appears in the lender's approval dialogs")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if *pin == "" {
+		return usagef("join needs --pin (copy the command `agent-lend pair` prints)")
+	}
+	if *lan == "" && *ts == "" {
+		return usagef("join needs --lan or --tailscale")
+	}
+	if len(pos) > 1 {
+		return usagef("join takes at most one pairing code")
+	}
+	paths, err := a.resolvePaths()
+	if err != nil {
+		return err
+	}
+	bcfg, err := loadBorrower(paths)
+	if err != nil {
+		return err
+	}
+
+	code := ""
+	if len(pos) == 1 {
+		code = pos[0]
+	} else if code, err = a.prompt("Pairing code", ""); err != nil {
+		return err
+	}
+	myName := firstNonEmpty(*as, bcfg.DisplayName)
+	if myName == "" {
+		myName, _ = os.Hostname()
+	}
+
+	peer, err := client.Join(ctx, client.Endpoints{LAN: *lan, Tailscale: *ts, SPKIPin: *pin}, code, myName, *alias, a.dialOptions(bcfg))
+	if err != nil {
+		return err
+	}
+	if err := client.SaveLender(paths.PeersPath(), peer); err != nil {
+		return err
+	}
+	if bcfg.DefaultPeer == "" {
+		bcfg.DefaultPeer = peer.Name
+		if err := config.SaveBorrowerConfig(paths.BorrowerConfigPath(), bcfg); err != nil {
+			return err
+		}
+	}
+	fmt.Fprintf(a.out, "Paired with %s. Request a lease with `agent-lend request`.\n", peer.Name)
+	return nil
+}
+
+func (a *app) dialOptions(b config.BorrowerConfig) client.DialOptions {
+	o := a.dial
+	if o.Timeout == 0 {
+		o.Timeout = b.ConnectTimeout.Std()
+	}
+	o.PreferTailscale = o.PreferTailscale || b.PreferTailscale
+	return o
+}
+
+// sessionFlags are shared by request and open.
+type sessionFlags struct {
+	peer    *string
+	allow   listFlag
+	exec    *string
+	mode    *string
+	project *string
+	model   *string
+}
+
+func addSessionFlags(fs *flag.FlagSet) *sessionFlags {
+	sf := &sessionFlags{
+		peer:    fs.String("peer", "", "lender to use (default: borrower.default_peer)"),
+		exec:    fs.String("exec", "", "run this prompt non-interactively instead of opening a terminal"),
+		mode:    fs.String("mode", string(gate.ModeAsk), "tool approval: ask, allowlist or auto"),
+		project: fs.String("project", "", "project directory Claude works in (default: current directory)"),
+		model:   fs.String("model", "", "Claude model to request"),
+	}
+	fs.Var(&sf.allow, "allow", "extra directory the tools may use (repeatable)")
+	return sf
+}
+
+func cmdRequest(ctx context.Context, a *app, args []string) error {
+	fs := a.flags("request", "")
+	sf := addSessionFlags(fs)
+	agent := fs.String("agent", "claude", "agent to run (only claude is supported)")
+	weekly := fs.Float64("weekly", 0, "cap on the lender's weekly quota, in percent")
+	fiveHour := fs.Float64("5h", 0, "cap on the lender's 5-hour quota, in percent")
+	usd := fs.Float64("usd", 0, "cap in US dollars (API-key lenders)")
+	hours := fs.Float64("hours", 0, "lease length in hours (default: the lender's default)")
+	rollover := fs.Bool("allow-rollover", false, "keep the lease across the lender's weekly reset")
+	private := fs.Bool("private", false, "ask the lender not to keep prompt history")
+	if _, err := parse(fs, args); err != nil {
+		return err
+	}
+	if *agent != "claude" {
+		return usagef("unsupported agent %q (only claude)", *agent)
+	}
+	for name, v := range map[string]float64{"--weekly": *weekly, "--5h": *fiveHour} {
+		if v < 0 || v > 100 {
+			return usagef("%s must be between 0 and 100", name)
+		}
+	}
+	if *usd < 0 || *hours < 0 {
+		return usagef("--usd and --hours must not be negative")
+	}
+
+	env, err := a.sessionEnv(sf)
+	if err != nil {
+		return err
+	}
+	conn, err := client.Connect(ctx, env.peer, a.dialOptions(env.bcfg))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+
+	fmt.Fprintf(a.err, "Waiting for %s to approve the lease...\n", env.peer.Name)
+	approval, err := conn.RequestLease(ctx, protocol.LeaseRequest{
+		Agent:          *agent,
+		WeeklyPct:      *weekly,
+		FiveHourPct:    *fiveHour,
+		MaxUSD:         *usd,
+		MaxHours:       *hours,
+		AllowRollover:  *rollover,
+		Private:        *private,
+		RequestedModel: *sf.model,
+		WorkdirHint:    env.project,
+	})
+	if err != nil {
+		return err
+	}
+	if err := env.book.Add(client.BorrowedLease{
+		LeaseID:   approval.LeaseID,
+		PeerID:    env.peer.ID,
+		PeerName:  env.peer.Name,
+		GrantedAt: time.Now().UTC(),
+		ExpiresAt: approval.ExpiresAt,
+	}); err != nil {
+		return err
+	}
+	fmt.Fprintf(a.err, "Lease %s approved%s.\n", approval.LeaseID, untilText(approval.ExpiresAt))
+	return a.runSession(ctx, conn, env, approval.LeaseID, sf)
+}
+
+func cmdOpen(ctx context.Context, a *app, args []string) error {
+	fs := a.flags("open", "")
+	sf := addSessionFlags(fs)
+	leaseID := fs.String("lease", "", "lease to use (default: your newest lease from this lender)")
+	if _, err := parse(fs, args); err != nil {
+		return err
+	}
+	env, err := a.sessionEnv(sf)
+	if err != nil {
+		return err
+	}
+	id := *leaseID
+	if id == "" {
+		l, ok, err := env.book.Latest(env.peer.ID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("no active lease from %s; run `agent-lend request` first", env.peer.Name)
+		}
+		id = l.LeaseID
+	}
+	conn, err := client.Connect(ctx, env.peer, a.dialOptions(env.bcfg))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	return a.runSession(ctx, conn, env, id, sf)
+}
+
+type sessionEnv struct {
+	paths   config.Paths
+	bcfg    config.BorrowerConfig
+	peer    config.Peer
+	book    *client.LeaseBook
+	project string
+	mode    gate.Mode
+}
+
+func (a *app) sessionEnv(sf *sessionFlags) (sessionEnv, error) {
+	var env sessionEnv
+	mode, err := gate.ParseMode(*sf.mode)
+	if err != nil {
+		return env, usageError{err.Error()}
+	}
+	env.mode = mode
+	env.project = *sf.project
+	if env.project == "" {
+		if env.project, err = os.Getwd(); err != nil {
+			return env, err
+		}
+	}
+	if env.paths, err = a.resolvePaths(); err != nil {
+		return env, err
+	}
+	if env.bcfg, err = loadBorrower(env.paths); err != nil {
+		return env, err
+	}
+	if env.peer, err = client.FindLender(env.paths.PeersPath(), *sf.peer, env.bcfg.DefaultPeer); err != nil {
+		return env, err
+	}
+	env.book = client.NewLeaseBook(env.paths.DataDir)
+	return env, nil
+}
+
+func (a *app) runSession(ctx context.Context, conn *client.Conn, env sessionEnv, leaseID string, sf *sessionFlags) error {
+	if *sf.exec == "" {
+		fmt.Fprintf(a.err, "Connected to %s via %s. Type Enter ~. to disconnect.\n", env.peer.Name, conn.Endpoint())
+	}
+	paths := env.paths
+	res, err := client.RunSession(ctx, conn, client.SessionOptions{
+		LeaseID:      leaseID,
+		PeerName:     env.peer.Name,
+		ProjectDir:   env.project,
+		AllowDirs:    sf.allow,
+		Mode:         env.mode,
+		Approver:     a.approver,
+		AuditLogPath: paths.AuditLogPath(),
+		AppPaths:     &paths,
+		MCP:          mcpOptions(),
+		ExecPrompt:   *sf.exec,
+		Model:        *sf.model,
+		Terminal:     a.terminal(),
+	})
+	if err != nil {
+		return err
+	}
+	switch {
+	case res.Disconnected:
+		fmt.Fprintf(a.err, "\r\nDisconnected. Lease %s is still active; `agent-lend open` reconnects.\n", leaseID)
+	case res.Reason != "":
+		fmt.Fprintf(a.err, "\r\nSession ended: %s\n", res.Reason)
+	}
+	if res.ExitCode != 0 {
+		return exitStatus{res.ExitCode}
+	}
+	return nil
+}
+
+func untilText(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return " until " + t.Local().Format("Mon 15:04")
+}
+
+func cmdRelease(ctx context.Context, a *app, args []string) error {
+	fs := a.flags("release", "[lease-id]")
+	peerName := fs.String("peer", "", "lender the lease is from")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 1 {
+		return usagef("release takes at most one lease id")
+	}
+	paths, err := a.resolvePaths()
+	if err != nil {
+		return err
+	}
+	bcfg, err := loadBorrower(paths)
+	if err != nil {
+		return err
+	}
+	book := client.NewLeaseBook(paths.DataDir)
+
+	var lease client.BorrowedLease
+	var ok bool
+	if len(pos) == 1 {
+		lease, ok, err = book.Find(pos[0])
+	} else {
+		var peer config.Peer
+		if peer, err = client.FindLender(paths.PeersPath(), *peerName, bcfg.DefaultPeer); err != nil {
+			return err
+		}
+		lease, ok, err = book.Latest(peer.ID)
+	}
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("no matching lease to release")
+	}
+	peer, err := client.FindLender(paths.PeersPath(), lease.PeerID, "")
+	if err != nil {
+		return err
+	}
+	conn, err := client.Connect(ctx, peer, a.dialOptions(bcfg))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	if err := conn.ReleaseLease(ctx, lease.LeaseID, "released by borrower"); err != nil {
+		return err
+	}
+	if err := book.Remove(lease.LeaseID); err != nil {
+		return err
+	}
+	fmt.Fprintf(a.out, "Released lease %s.\n", lease.LeaseID)
+	return nil
+}

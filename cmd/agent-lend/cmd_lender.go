@@ -1,0 +1,221 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"runtime"
+	"text/tabwriter"
+	"time"
+
+	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/lender"
+	"github.com/agent-lend/agent-lend/internal/mcp"
+	"github.com/agent-lend/agent-lend/internal/service"
+)
+
+func mcpOptions() mcp.Options { return mcp.Options{Version: version} }
+
+func cmdRevoke(ctx context.Context, a *app, args []string) error {
+	fs := a.flags("revoke", "<lease-id>")
+	reason := fs.String("reason", "", "reason shown to the borrower")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return usagef("revoke takes exactly one lease id (see `agent-lend status`)")
+	}
+	paths, err := a.resolvePaths()
+	if err != nil {
+		return err
+	}
+	resp, err := service.Call(ctx, paths, service.ControlRequest{Op: service.OpRevoke, LeaseID: pos[0], Reason: *reason})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(a.out, "Revoked lease %s (%s).\n", resp.Lease.ID, resp.Lease.Peer)
+	return nil
+}
+
+type statusReport struct {
+	Borrowed []client.BorrowedLease `json:"borrowed"`
+	Lender   *service.DaemonStatus  `json:"lender"`
+}
+
+func cmdStatus(ctx context.Context, a *app, args []string) error {
+	fs := a.flags("status", "")
+	asJSON := fs.Bool("json", false, "print machine-readable JSON")
+	if _, err := parse(fs, args); err != nil {
+		return err
+	}
+	paths, err := a.resolvePaths()
+	if err != nil {
+		return err
+	}
+	borrowed, err := client.NewLeaseBook(paths.DataDir).List()
+	if err != nil {
+		return err
+	}
+	report := statusReport{Borrowed: []client.BorrowedLease{}}
+	now := time.Now()
+	for _, l := range borrowed {
+		if !l.Expired(now) {
+			report.Borrowed = append(report.Borrowed, l)
+		}
+	}
+	resp, err := service.Call(ctx, paths, service.ControlRequest{Op: service.OpStatus})
+	switch {
+	case err == nil:
+		report.Lender = resp.Status
+	case !errors.Is(err, service.ErrDaemonNotRunning):
+		return err
+	}
+
+	if *asJSON {
+		enc := json.NewEncoder(a.out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(report)
+	}
+
+	w := tabwriter.NewWriter(a.out, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "Borrowing:")
+	if len(report.Borrowed) == 0 {
+		fmt.Fprintln(w, "  no active leases")
+	}
+	for _, l := range report.Borrowed {
+		fmt.Fprintf(w, "  %s\tfrom %s\t%s\n", l.LeaseID, l.PeerName, untilText(l.ExpiresAt))
+	}
+	fmt.Fprintln(w)
+	if report.Lender == nil {
+		fmt.Fprintln(w, "Lending: daemon not running")
+		return w.Flush()
+	}
+	st := report.Lender
+	fmt.Fprintf(w, "Lending as %s on %s: 5h %.0f%% used, weekly %.0f%% used, reserve %d%%\n",
+		st.Name, st.Addr, st.FiveHourPct, st.WeeklyPct, st.ReservePct)
+	if len(st.Leases) == 0 {
+		fmt.Fprintln(w, "  no leases")
+	}
+	for _, l := range st.Leases {
+		state := l.State
+		if l.PauseCause != "" {
+			state += " (" + l.PauseCause + ")"
+		}
+		fmt.Fprintf(w, "  %s\t%s\t%s\tweekly %.1f%%\t$%.2f\t%s\n", l.ID, l.Peer, state, l.UsedWeeklyPct, l.UsedUSD, untilText(l.ExpiresAt))
+	}
+	return w.Flush()
+}
+
+func cmdService(ctx context.Context, a *app, args []string) error {
+	pos, err := parse(a.flags("service", "install|uninstall|status"), args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return usagef("service needs install, uninstall or status")
+	}
+	in, err := a.installer()
+	if err != nil {
+		return err
+	}
+	switch pos[0] {
+	case "install":
+		if err := in.Install(ctx); err != nil {
+			return err
+		}
+		fmt.Fprintln(a.out, "Lender daemon installed; it starts at login and is running now.")
+		if runtime.GOOS == "linux" {
+			fmt.Fprintln(a.out, "Run `agent-lend doctor` to confirm it can show approval dialogs.")
+		}
+	case "uninstall":
+		if err := in.Uninstall(ctx); err != nil {
+			return err
+		}
+		fmt.Fprintln(a.out, "Lender daemon removed from auto-start.")
+	case "status":
+		if in.Installed(ctx) {
+			fmt.Fprintln(a.out, "installed")
+		} else {
+			fmt.Fprintln(a.out, "not installed")
+		}
+	default:
+		return usagef("service needs install, uninstall or status, not %q", pos[0])
+	}
+	return nil
+}
+
+func cmdDoctor(ctx context.Context, a *app, args []string) error {
+	if _, err := parse(a.flags("doctor", ""), args); err != nil {
+		return err
+	}
+	paths, err := a.paths()
+	if err != nil {
+		return err
+	}
+	in, err := a.installer()
+	if err != nil {
+		fmt.Fprintf(a.err, "auto-start check skipped: %v\n", err)
+		in = nil
+	}
+	checks := service.Doctor(ctx, service.DoctorEnv{
+		GOOS:      runtime.GOOS,
+		Paths:     paths,
+		Installer: in,
+		Getenv:    os.Getenv,
+		LookPath:  exec.LookPath,
+		Stat:      os.Stat,
+		Run:       service.ExecRunner,
+		Status: func(ctx context.Context) (*service.DaemonStatus, error) {
+			resp, err := service.Call(ctx, paths, service.ControlRequest{Op: service.OpStatus})
+			return resp.Status, err
+		},
+	})
+	failed := false
+	for _, c := range checks {
+		fmt.Fprintf(a.out, "[%-4s] %-19s %s\n", c.Severity, c.Name, c.Detail)
+		if c.Fix != "" {
+			fmt.Fprintf(a.out, "       fix: %s\n", c.Fix)
+		}
+		failed = failed || c.Severity == service.Fail
+	}
+	if failed {
+		return errors.New("doctor found problems")
+	}
+	return nil
+}
+
+func cmdDaemon(ctx context.Context, a *app, args []string) error {
+	if _, err := parse(a.flags("daemon", ""), args); err != nil {
+		return err
+	}
+	paths, err := a.resolvePaths()
+	if err != nil {
+		return err
+	}
+	opts := service.DaemonOptions{Paths: paths}
+	if a.daemon != nil {
+		a.daemon(&opts)
+	}
+	d, err := service.StartDaemon(ctx, opts)
+	if err != nil {
+		return err
+	}
+	logger := log.New(a.err, "agent-lend: ", log.LstdFlags)
+	logger.Printf("lending on %s (SPKI %s)", d.Addr(), d.SPKIPin())
+	<-ctx.Done()
+	logger.Printf("shutting down")
+	return d.Stop()
+}
+
+func cmdMCPBridge(ctx context.Context, a *app, _ []string) error {
+	return lender.RunMCPBridge(ctx, a.in, a.out)
+}
+
+func cmdStatusLine(ctx context.Context, a *app, _ []string) error {
+	return lender.HandleStatusLine(ctx, a.in, a.out)
+}

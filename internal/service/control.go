@@ -1,0 +1,239 @@
+package service
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/agent-lend/agent-lend/internal/config"
+)
+
+// The control channel lets CLI commands (pair, revoke, status) reach the
+// running daemon. It listens on an owner-only Unix socket or named pipe; its
+// address and a 256-bit secret are kept in control.json (0600) in the data
+// directory, never in argv or service files.
+
+const (
+	controlFile       = "control.json"
+	controlIOTimeout  = 10 * time.Second
+	maxControlMessage = 64 * 1024
+)
+
+// ErrDaemonNotRunning means no daemon answered on the control channel.
+var ErrDaemonNotRunning = errors.New("lender daemon is not running (start it with `agent-lend daemon` or `agent-lend service install`)")
+
+// Control operations.
+const (
+	OpPair   = "pair"
+	OpRevoke = "revoke"
+	OpStatus = "status"
+)
+
+// ControlRequest is one CLI request to the daemon.
+type ControlRequest struct {
+	Secret  string `json:"secret"`
+	Op      string `json:"op"`
+	LeaseID string `json:"lease_id,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+// ControlResponse is the daemon's reply.
+type ControlResponse struct {
+	Error  string        `json:"error,omitempty"`
+	Pair   *PairInfo     `json:"pair,omitempty"`
+	Status *DaemonStatus `json:"status,omitempty"`
+	Lease  *LeaseSummary `json:"lease,omitempty"`
+}
+
+// PairInfo is everything a borrower needs to join: the single-use code,
+// where to dial and which SPKI to pin.
+type PairInfo struct {
+	Code      string    `json:"code"`
+	ExpiresAt time.Time `json:"expires_at"`
+	Name      string    `json:"name"`
+	LAN       string    `json:"lan,omitempty"`
+	Tailscale string    `json:"tailscale,omitempty"`
+	SPKIPin   string    `json:"spki_pin"`
+}
+
+// DaemonStatus summarizes the lender daemon.
+type DaemonStatus struct {
+	Name             string         `json:"name"`
+	Addr             string         `json:"addr"`
+	SPKIPin          string         `json:"spki_pin"`
+	ReservePct       int            `json:"reserve_pct"`
+	FiveHourPct      float64        `json:"five_hour_pct"`
+	FiveHourResetsAt *time.Time     `json:"five_hour_resets_at,omitempty"`
+	WeeklyPct        float64        `json:"weekly_pct"`
+	WeeklyResetsAt   *time.Time     `json:"weekly_resets_at,omitempty"`
+	Leases           []LeaseSummary `json:"leases"`
+}
+
+// LeaseSummary is one lease as the lender sees it.
+type LeaseSummary struct {
+	ID            string     `json:"id"`
+	Peer          string     `json:"peer"`
+	State         string     `json:"state"`
+	PauseCause    string     `json:"pause_cause,omitempty"`
+	UsedWeeklyPct float64    `json:"used_weekly_pct"`
+	WeeklyCapPct  float64    `json:"weekly_cap_pct,omitempty"`
+	UsedUSD       float64    `json:"used_usd"`
+	MaxUSD        float64    `json:"max_usd,omitempty"`
+	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+}
+
+type controlInfo struct {
+	Addr   string `json:"addr"`
+	Secret string `json:"secret"`
+	PID    int    `json:"pid"`
+}
+
+func controlInfoPath(p config.Paths) string { return filepath.Join(p.DataDir, controlFile) }
+
+// controlHandler answers one request.
+type controlHandler func(ctx context.Context, req ControlRequest) ControlResponse
+
+type controlServer struct {
+	ln      net.Listener
+	cleanup func()
+	secret  string
+	handle  controlHandler
+	info    string
+	wg      sync.WaitGroup
+	once    sync.Once
+}
+
+func startControlServer(paths config.Paths, handle controlHandler) (*controlServer, error) {
+	if daemonAnswers(paths) {
+		return nil, errors.New("another agent-lend daemon is already running")
+	}
+	ln, addr, cleanup, err := listenControl(paths)
+	if err != nil {
+		return nil, err
+	}
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		_ = ln.Close()
+		cleanup()
+		return nil, err
+	}
+	s := &controlServer{
+		ln:      ln,
+		cleanup: cleanup,
+		secret:  hex.EncodeToString(raw[:]),
+		handle:  handle,
+		info:    controlInfoPath(paths),
+	}
+	data, err := json.Marshal(controlInfo{Addr: addr, Secret: s.secret, PID: os.Getpid()})
+	if err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	if err := config.WriteSecretFileAtomic(s.info, data); err != nil {
+		_ = s.Close()
+		return nil, fmt.Errorf("write %s: %w", controlFile, err)
+	}
+	s.wg.Add(1)
+	go s.acceptLoop()
+	return s, nil
+}
+
+func (s *controlServer) Close() error {
+	var err error
+	s.once.Do(func() {
+		err = s.ln.Close()
+		s.wg.Wait()
+		s.cleanup()
+		_ = os.Remove(s.info)
+	})
+	return err
+}
+
+func (s *controlServer) acceptLoop() {
+	defer s.wg.Done()
+	for {
+		conn, err := s.ln.Accept()
+		if err != nil {
+			return
+		}
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.serve(conn)
+		}()
+	}
+}
+
+func (s *controlServer) serve(conn net.Conn) {
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(controlIOTimeout))
+	var req ControlRequest
+	if err := json.NewDecoder(io.LimitReader(conn, maxControlMessage)).Decode(&req); err != nil {
+		return
+	}
+	if len(req.Secret) != len(s.secret) || subtle.ConstantTimeCompare([]byte(req.Secret), []byte(s.secret)) != 1 {
+		_ = json.NewEncoder(conn).Encode(ControlResponse{Error: "unauthorized"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), controlIOTimeout)
+	defer cancel()
+	_ = json.NewEncoder(conn).Encode(s.handle(ctx, req))
+}
+
+func daemonAnswers(paths config.Paths) bool {
+	var info controlInfo
+	if err := config.ReadJSON(controlInfoPath(paths), &info); err != nil || info.Addr == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	c, err := dialControl(ctx, info.Addr)
+	if err != nil {
+		return false
+	}
+	_ = c.Close()
+	return true
+}
+
+// Call sends one request to the running daemon.
+func Call(ctx context.Context, paths config.Paths, req ControlRequest) (ControlResponse, error) {
+	var info controlInfo
+	if err := config.ReadJSON(controlInfoPath(paths), &info); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ControlResponse{}, ErrDaemonNotRunning
+		}
+		return ControlResponse{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, controlIOTimeout)
+	defer cancel()
+	conn, err := dialControl(ctx, info.Addr)
+	if err != nil {
+		return ControlResponse{}, ErrDaemonNotRunning
+	}
+	defer func() { _ = conn.Close() }()
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+	req.Secret = info.Secret
+	if err := json.NewEncoder(conn).Encode(req); err != nil {
+		return ControlResponse{}, err
+	}
+	var resp ControlResponse
+	if err := json.NewDecoder(io.LimitReader(conn, maxControlMessage)).Decode(&resp); err != nil {
+		return ControlResponse{}, fmt.Errorf("read daemon reply: %w", err)
+	}
+	if resp.Error != "" {
+		return resp, errors.New(resp.Error)
+	}
+	return resp, nil
+}
