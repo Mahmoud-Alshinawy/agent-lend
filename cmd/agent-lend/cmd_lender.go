@@ -14,6 +14,7 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
 	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/mcp"
 	"github.com/agent-lend/agent-lend/internal/service"
@@ -21,26 +22,69 @@ import (
 
 func mcpOptions() mcp.Options { return mcp.Options{Version: version} }
 
-func cmdRevoke(ctx context.Context, a *app, args []string) error {
-	fs := a.flags("revoke", "<lease-id>")
-	reason := fs.String("reason", "", "reason shown to the borrower")
-	pos, err := parse(fs, args)
+func activeLentLeases(ctx context.Context, paths config.Paths) ([]service.LeaseSummary, error) {
+	resp, err := service.Call(ctx, paths, service.ControlRequest{Op: service.OpStatus})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if len(pos) != 1 {
-		return usagef("revoke takes exactly one lease id (see `agent-lend status`)")
+	if resp.Status == nil {
+		return nil, nil
 	}
-	paths, err := a.resolvePaths()
-	if err != nil {
-		return err
+	var out []service.LeaseSummary
+	for _, l := range resp.Status.Leases {
+		if l.State == "active" || l.State == "paused" {
+			out = append(out, l)
+		}
 	}
-	resp, err := service.Call(ctx, paths, service.ControlRequest{Op: service.OpRevoke, LeaseID: pos[0], Reason: *reason})
+	return out, nil
+}
+
+func revokeLease(ctx context.Context, a *app, paths config.Paths, leaseID, reason string) error {
+	resp, err := service.Call(ctx, paths, service.ControlRequest{Op: service.OpRevoke, LeaseID: leaseID, Reason: reason})
 	if err != nil {
 		return err
 	}
 	fmt.Fprintf(a.out, "Revoked lease %s (%s).\n", resp.Lease.ID, resp.Lease.Peer)
 	return nil
+}
+
+func cmdRevoke(ctx context.Context, a *app, args []string) error {
+	fs := a.flags("revoke", "[lease-id]")
+	reason := fs.String("reason", "", "reason shown to the borrower")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 1 {
+		return usagef("revoke takes at most one lease id")
+	}
+	paths, err := a.resolvePaths()
+	if err != nil {
+		return err
+	}
+	if len(pos) == 1 {
+		return revokeLease(ctx, a, paths, pos[0], *reason)
+	}
+	active, err := activeLentLeases(ctx, paths)
+	if err != nil {
+		return err
+	}
+	switch len(active) {
+	case 0:
+		return errors.New("no active lent leases to revoke")
+	case 1:
+		return revokeLease(ctx, a, paths, active[0].ID, *reason)
+	default:
+		opts := make([]string, len(active))
+		for i, l := range active {
+			opts[i] = formatLentOption(l, false)
+		}
+		idx, err := a.pick("Active lent leases:", "Pick a lease to revoke", opts, -1)
+		if err != nil {
+			return err
+		}
+		return revokeLease(ctx, a, paths, active[idx].ID, *reason)
+	}
 }
 
 type statusReport struct {
@@ -89,7 +133,7 @@ func cmdStatus(ctx context.Context, a *app, args []string) error {
 		fmt.Fprintln(w, "  no active leases")
 	}
 	for _, l := range report.Borrowed {
-		fmt.Fprintf(w, "  %s\tfrom %s\t%s\n", l.LeaseID, l.PeerName, untilText(l.ExpiresAt))
+		fmt.Fprintf(w, "  %s\t%s\tfrom %s\t%s\n", l.LeaseID, l.EffectiveAgent(), l.PeerName, untilText(l.ExpiresAt))
 	}
 	fmt.Fprintln(w)
 	if report.Lender == nil {
@@ -107,7 +151,11 @@ func cmdStatus(ctx context.Context, a *app, args []string) error {
 		if l.PauseCause != "" {
 			state += " (" + l.PauseCause + ")"
 		}
-		fmt.Fprintf(w, "  %s\t%s\t%s\tweekly %.1f%%\t$%.2f\t%s\n", l.ID, l.Peer, state, l.UsedWeeklyPct, l.UsedUSD, untilText(l.ExpiresAt))
+		agent := l.Agent
+		if agent == "" {
+			agent = "claude"
+		}
+		fmt.Fprintf(w, "  %s\t%s\t%s\t%s\tweekly %.1f%%\t$%.2f\t%s\n", l.ID, agent, l.Peer, state, l.UsedWeeklyPct, l.UsedUSD, untilText(l.ExpiresAt))
 	}
 	return w.Flush()
 }

@@ -92,6 +92,21 @@ func SaveLender(path string, p config.Peer) error {
 	return config.SavePeers(path, store)
 }
 
+// ListLenders returns all paired, non-revoked lenders.
+func ListLenders(path string) ([]config.Peer, error) {
+	store, err := loadPeers(path)
+	if err != nil {
+		return nil, err
+	}
+	var lenders []config.Peer
+	for _, p := range store.Peers {
+		if p.Role == config.RoleLender && !p.Revoked {
+			lenders = append(lenders, p)
+		}
+	}
+	return lenders, nil
+}
+
 // FindLender resolves a lender by name. An empty name selects the only
 // lender, or fallback when several exist.
 func FindLender(path, name, fallback string) (config.Peer, error) {
@@ -267,33 +282,46 @@ func (b *LeaseBook) Find(leaseID string) (BorrowedLease, bool, error) {
 	return BorrowedLease{}, false, nil
 }
 
+// Active returns all non-expired borrowed leases matching the optional peerID
+// and agent filters, sorted newest first.
+func (b *LeaseBook) Active(peerID, agent string) ([]BorrowedLease, error) {
+	wantAgent := strings.ToLower(strings.TrimSpace(agent))
+	if wantAgent == "antigravity" {
+		wantAgent = "agy"
+	}
+	all, err := b.List()
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	var out []BorrowedLease
+	for _, l := range all {
+		if l.Expired(now) {
+			continue
+		}
+		if peerID != "" && l.PeerID != peerID {
+			continue
+		}
+		if wantAgent != "" && l.EffectiveAgent() != wantAgent {
+			continue
+		}
+		out = append(out, l)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].GrantedAt.After(out[j].GrantedAt)
+	})
+	return out, nil
+}
+
 // LatestForAgent returns the newest non-expired lease for peerID and agent.
 func (b *LeaseBook) LatestForAgent(peerID, agent string) (BorrowedLease, bool, error) {
 	wantAgent := strings.ToLower(strings.TrimSpace(agent))
 	if wantAgent == "" {
 		wantAgent = "claude"
 	}
-	if wantAgent == "antigravity" {
-		wantAgent = "agy"
-	}
-	all, err := b.List()
-	if err != nil {
+	active, err := b.Active(peerID, wantAgent)
+	if err != nil || len(active) == 0 {
 		return BorrowedLease{}, false, err
 	}
-	now := time.Now().UTC()
-	var best BorrowedLease
-	found := false
-	for _, l := range all {
-		if peerID != "" && l.PeerID != peerID {
-			continue
-		}
-		if l.EffectiveAgent() != wantAgent || l.Expired(now) {
-			continue
-		}
-		if !found || l.GrantedAt.After(best.GrantedAt) {
-			best = l
-			found = true
-		}
-	}
-	return best, found, nil
+	return active[0], true, nil
 }

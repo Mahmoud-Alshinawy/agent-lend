@@ -83,6 +83,7 @@ type DaemonStatus struct {
 type LeaseSummary struct {
 	ID            string     `json:"id"`
 	Peer          string     `json:"peer"`
+	Agent         string     `json:"agent,omitempty"`
 	State         string     `json:"state"`
 	PauseCause    string     `json:"pause_cause,omitempty"`
 	UsedWeeklyPct float64    `json:"used_weekly_pct"`

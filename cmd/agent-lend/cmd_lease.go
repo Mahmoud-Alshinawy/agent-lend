@@ -230,14 +230,26 @@ func cmdOpen(ctx context.Context, a *app, args []string) error {
 	}
 	id := *leaseID
 	if id == "" {
-		l, ok, err := env.book.Latest(env.peer.ID)
+		active, err := env.book.Active(env.peer.ID, "")
 		if err != nil {
 			return err
 		}
-		if !ok {
+		switch {
+		case len(active) == 0:
 			return fmt.Errorf("no active lease from %s; run `agent-lend use` first", env.peer.Name)
+		case len(active) == 1 || *sf.exec != "":
+			id = active[0].LeaseID
+		default:
+			opts := make([]string, len(active))
+			for i, l := range active {
+				opts[i] = formatBorrowedOption(l, false)
+			}
+			idx, err := a.pick("Active sessions:", "Pick a session", opts, 0)
+			if err != nil {
+				return err
+			}
+			id = active[idx].LeaseID
 		}
-		id = l.LeaseID
 	}
 	// Re-attach to the lease's last session so its conversation carries on.
 	if l, ok, err := env.book.Find(id); err == nil && ok {
@@ -262,7 +274,7 @@ type sessionEnv struct {
 	sessionID string
 }
 
-func (a *app) sessionEnv(sf *sessionFlags) (sessionEnv, error) {
+func (a *app) baseSessionEnv(sf *sessionFlags) (sessionEnv, error) {
 	var env sessionEnv
 	mode, err := gate.ParseMode(*sf.mode)
 	if err != nil {
@@ -281,10 +293,18 @@ func (a *app) sessionEnv(sf *sessionFlags) (sessionEnv, error) {
 	if env.bcfg, err = loadBorrower(env.paths); err != nil {
 		return env, err
 	}
-	if env.peer, err = client.FindLender(env.paths.PeersPath(), *sf.peer, env.bcfg.DefaultPeer); err != nil {
+	env.book = client.NewLeaseBook(env.paths.DataDir)
+	return env, nil
+}
+
+func (a *app) sessionEnv(sf *sessionFlags) (sessionEnv, error) {
+	env, err := a.baseSessionEnv(sf)
+	if err != nil {
 		return env, err
 	}
-	env.book = client.NewLeaseBook(env.paths.DataDir)
+	if env.peer, err = a.resolveOrPickLender(env.paths.PeersPath(), *sf.peer, env.bcfg.DefaultPeer, *sf.exec == ""); err != nil {
+		return env, err
+	}
 	return env, nil
 }
 
@@ -342,6 +362,26 @@ func untilText(t *time.Time) string {
 	return " until " + t.Local().Format("Mon 15:04")
 }
 
+func releaseBorrowedLease(ctx context.Context, a *app, paths config.Paths, bcfg config.BorrowerConfig, book *client.LeaseBook, lease client.BorrowedLease, summary bool) error {
+	peer, err := client.FindLender(paths.PeersPath(), lease.PeerID, "")
+	if err != nil {
+		return err
+	}
+	conn, err := client.Connect(ctx, peer, a.dialOptions(bcfg))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	if err := conn.ReleaseLease(ctx, lease.LeaseID, "released by borrower", summary); err != nil {
+		return err
+	}
+	if err := book.Remove(lease.LeaseID); err != nil {
+		return err
+	}
+	fmt.Fprintf(a.out, "Released lease %s.\n", lease.LeaseID)
+	return nil
+}
+
 func cmdRelease(ctx context.Context, a *app, args []string) error {
 	fs := a.flags("release", "[lease-id]")
 	peerName := fs.String("peer", "", "lender the lease is from")
@@ -364,37 +404,44 @@ func cmdRelease(ctx context.Context, a *app, args []string) error {
 	book := client.NewLeaseBook(paths.DataDir)
 
 	var lease client.BorrowedLease
-	var ok bool
 	if len(pos) == 1 {
+		var ok bool
 		lease, ok, err = book.Find(pos[0])
-	} else {
-		var peer config.Peer
-		if peer, err = client.FindLender(paths.PeersPath(), *peerName, bcfg.DefaultPeer); err != nil {
+		if err != nil {
 			return err
 		}
-		lease, ok, err = book.Latest(peer.ID)
+		if !ok {
+			return errors.New("no matching lease to release")
+		}
+	} else {
+		filterPeerID := ""
+		if *peerName != "" {
+			peer, err := client.FindLender(paths.PeersPath(), *peerName, "")
+			if err != nil {
+				return err
+			}
+			filterPeerID = peer.ID
+		}
+		active, err := book.Active(filterPeerID, "")
+		if err != nil {
+			return err
+		}
+		switch len(active) {
+		case 0:
+			return errors.New("no matching lease to release")
+		case 1:
+			lease = active[0]
+		default:
+			opts := make([]string, len(active))
+			for i, l := range active {
+				opts[i] = formatBorrowedOption(l, false)
+			}
+			idx, err := a.pick("Active borrowed leases:", "Pick a lease to release", opts, -1)
+			if err != nil {
+				return err
+			}
+			lease = active[idx]
+		}
 	}
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return errors.New("no matching lease to release")
-	}
-	peer, err := client.FindLender(paths.PeersPath(), lease.PeerID, "")
-	if err != nil {
-		return err
-	}
-	conn, err := client.Connect(ctx, peer, a.dialOptions(bcfg))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = conn.Close() }()
-	if err := conn.ReleaseLease(ctx, lease.LeaseID, "released by borrower", *summary); err != nil {
-		return err
-	}
-	if err := book.Remove(lease.LeaseID); err != nil {
-		return err
-	}
-	fmt.Fprintf(a.out, "Released lease %s.\n", lease.LeaseID)
-	return nil
+	return releaseBorrowedLease(ctx, a, paths, bcfg, book, lease, *summary)
 }

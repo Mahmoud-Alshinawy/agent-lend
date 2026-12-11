@@ -215,9 +215,14 @@ func summarize(rec lender.LeaseRecord, names map[string]string) LeaseSummary {
 	if peer == "" {
 		peer = rec.PeerID
 	}
+	agent := rec.Agent
+	if agent == "" {
+		agent = "claude"
+	}
 	return LeaseSummary{
 		ID:            rec.ID,
 		Peer:          peer,
+		Agent:         agent,
 		State:         string(rec.State),
 		PauseCause:    string(rec.PauseCause),
 		UsedWeeklyPct: rec.UsedWeeklyPct,

@@ -71,7 +71,7 @@ func TestRun_UsageAndExitCodes(t *testing.T) {
 		{name: "command help", args: []string{"request", "-h"}, wantCode: exitOK, wantErr: "-allow-rollover"},
 		{name: "version", args: []string{"--version"}, wantCode: exitOK, wantOut: "agent-lend dev"},
 		{name: "join needs pin", args: []string{"join", "ABCD-EFGH"}, wantCode: exitUsage, wantErr: "--pin"},
-		{name: "revoke needs lease", args: []string{"revoke"}, wantCode: exitUsage, wantErr: "exactly one lease id"},
+		{name: "revoke rejects extra args", args: []string{"revoke", "a", "b"}, wantCode: exitUsage, wantErr: "at most one lease id"},
 		{name: "request rejects other agents", args: []string{"request", "--agent", "bogus-agent"}, wantCode: exitUsage, wantErr: "unsupported agent"},
 		{name: "request bounds percentages", args: []string{"request", "--weekly", "150"}, wantCode: exitUsage, wantErr: "--weekly"},
 		{name: "request validates mode", args: []string{"request", "--mode", "yolo"}, wantCode: exitUsage},

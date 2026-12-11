@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"strings"
@@ -60,11 +61,13 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 
 	agentName := "claude"
+	agentSpecified := false
 	if explicit["agent"] {
 		if !isKnownAgent(*agentFlag) {
 			return usagef("unsupported agent %q (expected claude, codex, opencode, agy, or antigravity)", *agentFlag)
 		}
 		agentName = strings.ToLower(strings.TrimSpace(*agentFlag))
+		agentSpecified = true
 	}
 
 	switch len(pos) {
@@ -72,6 +75,7 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 	case 1:
 		if !explicit["agent"] && isKnownAgent(pos[0]) {
 			agentName = strings.ToLower(strings.TrimSpace(pos[0]))
+			agentSpecified = true
 		} else {
 			if explicit["exec"] {
 				return usagef("cannot pass both --exec and a positional prompt")
@@ -89,6 +93,7 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 			return usagef("cannot pass both --exec and a positional prompt")
 		}
 		agentName = strings.ToLower(strings.TrimSpace(pos[0]))
+		agentSpecified = true
 		*sf.exec = pos[1]
 	default:
 		return usagef("use takes at most [agent] [prompt]")
@@ -103,15 +108,10 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 		return usagef("--usd, --hours, --turns, and --tokens must not be negative")
 	}
 
-	env, err := a.sessionEnv(sf)
+	env, err := a.baseSessionEnv(sf)
 	if err != nil {
 		return err
 	}
-	conn, err := client.Connect(ctx, env.peer, a.dialOptions(env.bcfg))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = conn.Close() }()
 
 	wantsFresh := *forceNew
 	for _, f := range []string{"weekly", "5h", "usd", "turns", "tokens", "hours", "allow-rollover", "private", "provider"} {
@@ -122,16 +122,72 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 	}
 
 	if !wantsFresh {
-		if existing, ok, err := env.book.LatestForAgent(env.peer.ID, agentName); err == nil && ok {
-			st, stErr := conn.LeaseStatus(ctx, existing.LeaseID)
-			if stErr == nil && (st.State == protocol.LeaseActive || st.State == protocol.LeasePaused) {
-				env.sessionID = existing.SessionID
-				return a.runSession(ctx, conn, env, existing.LeaseID, sf)
+		filterPeerID := ""
+		if *sf.peer != "" {
+			peer, err := client.FindLender(env.paths.PeersPath(), *sf.peer, "")
+			if err != nil {
+				return err
 			}
-			// Stale lease on lender; remove from local book and request a fresh one.
-			_ = env.book.Remove(existing.LeaseID)
+			filterPeerID = peer.ID
+		}
+		filterAgent := ""
+		if agentSpecified {
+			filterAgent = agentName
+		}
+		if candidates, err := env.book.Active(filterPeerID, filterAgent); err == nil && len(candidates) > 0 {
+			var chosen *client.BorrowedLease
+			switch {
+			case len(candidates) == 1 || *sf.exec != "":
+				chosen = &candidates[0]
+			default:
+				opts := make([]string, len(candidates)+1)
+				for i, l := range candidates {
+					opts[i] = formatBorrowedOption(l, false)
+				}
+				opts[len(candidates)] = "Start a new session..."
+				idx, err := a.pick("Active sessions:", "Pick a session", opts, 0)
+				if err != nil {
+					return err
+				}
+				if idx < len(candidates) {
+					chosen = &candidates[idx]
+				}
+			}
+			if chosen != nil {
+				peer, pErr := client.FindLender(env.paths.PeersPath(), chosen.PeerID, "")
+				if pErr == nil {
+					conn, cErr := client.Connect(ctx, peer, a.dialOptions(env.bcfg))
+					if cErr != nil {
+						return cErr
+					}
+					st, stErr := conn.LeaseStatus(ctx, chosen.LeaseID)
+					if stErr == nil && (st.State == protocol.LeaseActive || st.State == protocol.LeasePaused) {
+						defer func() { _ = conn.Close() }()
+						env.peer = peer
+						env.sessionID = chosen.SessionID
+						return a.runSession(ctx, conn, env, chosen.LeaseID, sf)
+					}
+					_ = conn.Close()
+					// Stale lease on lender; remove from local book and request a fresh one.
+					_ = env.book.Remove(chosen.LeaseID)
+					if !agentSpecified {
+						agentName = chosen.EffectiveAgent()
+					}
+				}
+			}
 		}
 	}
+
+	peer, err := a.resolveOrPickLender(env.paths.PeersPath(), *sf.peer, env.bcfg.DefaultPeer, *sf.exec == "")
+	if err != nil {
+		return err
+	}
+	env.peer = peer
+	conn, err := client.Connect(ctx, env.peer, a.dialOptions(env.bcfg))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
 
 	fmt.Fprintf(a.err, "Waiting for %s to approve the %s lease...\n", env.peer.Name, canonicalAgent(agentName))
 	approval, err := conn.RequestLease(ctx, protocol.LeaseRequest{
@@ -189,14 +245,15 @@ func cmdLend(ctx context.Context, a *app, args []string) error {
 	return cmdDaemon(ctx, a, args)
 }
 
-// cmdStop ends a lease: with no ID it releases the latest borrowed lease;
-// with an ID it releases it as borrower if found in LeaseBook, otherwise
-// revokes it via the local lender daemon.
+// cmdStop ends a lease: with an ID it releases it as borrower if found in
+// LeaseBook or revokes it via the local lender daemon; with no ID it lists
+// active borrowed and lent leases and stops the only one or shows a quick
+// picker when multiple are active.
 func cmdStop(ctx context.Context, a *app, args []string) error {
 	fs := a.flags("stop", "[lease-id]")
-	_ = fs.String("peer", "", "lender the borrowed lease is from")
-	_ = fs.Bool("summary", false, "ask the lender for a written summary in the open session's handoff")
-	_ = fs.String("reason", "", "reason shown to the borrower when revoking as lender")
+	peerName := fs.String("peer", "", "lender the borrowed lease is from")
+	summary := fs.Bool("summary", false, "ask the lender for a written summary in the open session's handoff")
+	reason := fs.String("reason", "", "reason shown to the borrower when revoking as lender")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
@@ -209,20 +266,100 @@ func cmdStop(ctx context.Context, a *app, args []string) error {
 	if explicit["reason"] && (explicit["peer"] || explicit["summary"]) {
 		return usagef("--reason cannot be combined with --peer or --summary")
 	}
-	if explicit["reason"] {
-		return cmdRevoke(ctx, a, args)
-	}
-	if len(pos) == 0 || explicit["peer"] || explicit["summary"] {
-		return cmdRelease(ctx, a, args)
-	}
-	paths, err := a.resolvePaths()
-	if err == nil {
-		book := client.NewLeaseBook(paths.DataDir)
-		if _, ok, _ := book.Find(pos[0]); ok {
+	if len(pos) == 1 {
+		if explicit["reason"] {
+			return cmdRevoke(ctx, a, args)
+		}
+		if explicit["peer"] || explicit["summary"] {
 			return cmdRelease(ctx, a, args)
 		}
+		paths, err := a.resolvePaths()
+		if err == nil {
+			book := client.NewLeaseBook(paths.DataDir)
+			if _, ok, _ := book.Find(pos[0]); ok {
+				return cmdRelease(ctx, a, args)
+			}
+		}
+		return cmdRevoke(ctx, a, args)
 	}
-	return cmdRevoke(ctx, a, args)
+
+	paths, err := a.resolvePaths()
+	if err != nil {
+		return err
+	}
+	bcfg, err := loadBorrower(paths)
+	if err != nil {
+		return err
+	}
+	book := client.NewLeaseBook(paths.DataDir)
+
+	type stopItem struct {
+		borrowed *client.BorrowedLease
+		lent     *service.LeaseSummary
+	}
+	var items []stopItem
+	hasBorrowed, hasLent := false, false
+
+	if !explicit["reason"] {
+		filterPeerID := ""
+		if *peerName != "" {
+			peer, err := client.FindLender(paths.PeersPath(), *peerName, "")
+			if err != nil {
+				return err
+			}
+			filterPeerID = peer.ID
+		}
+		borrowed, err := book.Active(filterPeerID, "")
+		if err != nil {
+			return err
+		}
+		for i := range borrowed {
+			l := borrowed[i]
+			items = append(items, stopItem{borrowed: &l})
+			hasBorrowed = true
+		}
+	}
+
+	if !explicit["peer"] && !explicit["summary"] {
+		lent, err := activeLentLeases(ctx, paths)
+		switch {
+		case err == nil:
+			for i := range lent {
+				l := lent[i]
+				items = append(items, stopItem{lent: &l})
+				hasLent = true
+			}
+		case !errors.Is(err, service.ErrDaemonNotRunning):
+			return err
+		}
+	}
+
+	if len(items) == 0 {
+		return errors.New("no active leases to stop")
+	}
+
+	chosen := items[0]
+	if len(items) > 1 {
+		tag := hasBorrowed && hasLent
+		opts := make([]string, len(items))
+		for i, it := range items {
+			if it.borrowed != nil {
+				opts[i] = formatBorrowedOption(*it.borrowed, tag)
+			} else {
+				opts[i] = formatLentOption(*it.lent, tag)
+			}
+		}
+		idx, err := a.pick("Active leases:", "Pick a lease to stop", opts, -1)
+		if err != nil {
+			return err
+		}
+		chosen = items[idx]
+	}
+
+	if chosen.borrowed != nil {
+		return releaseBorrowedLease(ctx, a, paths, bcfg, book, *chosen.borrowed, *summary)
+	}
+	return revokeLease(ctx, a, paths, chosen.lent.ID, *reason)
 }
 
 // suggestCommand returns the closest command name or alias within Levenshtein

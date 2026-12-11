@@ -91,7 +91,7 @@ func commands() []command {
 		{name: "request", hidden: true, summary: "Request a new lease and open a chat", run: cmdRequest},
 		{name: "open", hidden: true, summary: "Open another chat on an active lease", run: cmdOpen},
 		{name: "release", hidden: true, args: "[lease-id]", summary: "Borrower: end a lease early", run: cmdRelease},
-		{name: "revoke", hidden: true, args: "<lease-id>", summary: "Lender: end a borrower's lease now", run: cmdRevoke},
+		{name: "revoke", hidden: true, args: "[lease-id]", summary: "Lender: end a borrower's lease now", run: cmdRevoke},
 
 		{name: "version", summary: "Print the version", run: cmdVersion},
 		{name: "_mcp-bridge", hidden: true, run: cmdMCPBridge},
@@ -181,6 +181,9 @@ func (a *app) exitCode(ctx context.Context, err error) int {
 	case err == nil:
 		return exitOK
 	case errors.Is(err, flag.ErrHelp):
+		return exitOK
+	case errors.Is(err, errPickCancelled):
+		fmt.Fprintln(a.err, "Cancelled.")
 		return exitOK
 	case errors.As(err, &es):
 		return es.code
