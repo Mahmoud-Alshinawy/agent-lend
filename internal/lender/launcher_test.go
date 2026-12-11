@@ -230,20 +230,30 @@ func TestLauncher_BuildProcessSpec_EnvFlagsAndConfigs(t *testing.T) {
 		t.Fatalf("read settings.json: %v", err)
 	}
 	var parsedSettings struct {
-		DisableAllHooks bool `json:"disableAllHooks"`
-		Permissions     struct {
+		Permissions struct {
 			Allow []string `json:"allow"`
 		} `json:"permissions"`
 		StatusLine struct {
-			RefreshInterval int `json:"refreshInterval"`
-			Padding         int `json:"padding"`
+			Type            string `json:"type"`
+			Command         string `json:"command"`
+			RefreshInterval int    `json:"refreshInterval"`
+			Padding         int    `json:"padding"`
 		} `json:"statusLine"`
 	}
 	if err := json.Unmarshal(rawSettings, &parsedSettings); err != nil {
 		t.Fatalf("unmarshal settings.json: %v", err)
 	}
-	if !parsedSettings.DisableAllHooks {
-		t.Errorf("disableAllHooks = false, want true")
+	// disableAllHooks also turns off the custom statusLine, which is the only
+	// quota telemetry interactive sessions produce.
+	var rawKeys map[string]json.RawMessage
+	if err := json.Unmarshal(rawSettings, &rawKeys); err != nil {
+		t.Fatalf("unmarshal settings.json keys: %v", err)
+	}
+	if _, ok := rawKeys["disableAllHooks"]; ok {
+		t.Errorf("settings.json must not set disableAllHooks: %s", rawSettings)
+	}
+	if parsedSettings.StatusLine.Type != "command" || !strings.HasSuffix(parsedSettings.StatusLine.Command, " _statusline") {
+		t.Errorf("statusLine = %+v, want command ending in _statusline", parsedSettings.StatusLine)
 	}
 	if !slices.Equal(parsedSettings.Permissions.Allow, protocol.PrefixedRemoteTools()) {
 		t.Errorf("permissions.allow = %v, want %v", parsedSettings.Permissions.Allow, protocol.PrefixedRemoteTools())
@@ -264,6 +274,41 @@ func TestLauncher_BuildProcessSpec_EnvFlagsAndConfigs(t *testing.T) {
 	}
 	if envSliceToMap(specPriv.Env)["CLAUDE_CODE_SKIP_PROMPT_HISTORY"] != "1" {
 		t.Errorf("expected CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 for private lease")
+	}
+}
+
+func TestLauncher_ExecRunsUseStreamJSON(t *testing.T) {
+	t.Parallel()
+
+	launcher := NewLauncher(config.DefaultLenderConfig(), &fakePlatform{baseDir: t.TempDir()}, WithLaunchStagger(0))
+	ws, err := launcher.PrepareLeaseWorkspace("lease-exec", false)
+	if err != nil {
+		t.Fatalf("PrepareLeaseWorkspace: %v", err)
+	}
+	defer func() { _ = ws.Cleanup() }()
+
+	spec, err := launcher.BuildProcessSpec(LaunchRequest{Workspace: ws, SessionID: "exec-1", ExecPrompt: "run tests"})
+	if err != nil {
+		t.Fatalf("BuildProcessSpec: %v", err)
+	}
+	if got := flagValue(spec.Args, "-p"); got != "run tests" {
+		t.Errorf("-p = %q, want %q", got, "run tests")
+	}
+	if got := flagValue(spec.Args, "--output-format"); got != "stream-json" {
+		t.Errorf("--output-format = %q, want stream-json", got)
+	}
+	if !slices.Contains(spec.Args, "--verbose") {
+		t.Errorf("exec args missing --verbose: %v", spec.Args)
+	}
+
+	interactive, err := launcher.BuildProcessSpec(LaunchRequest{Workspace: ws, SessionID: "term-1"})
+	if err != nil {
+		t.Fatalf("BuildProcessSpec interactive: %v", err)
+	}
+	for _, flag := range []string{"-p", "--output-format", "--verbose"} {
+		if slices.Contains(interactive.Args, flag) {
+			t.Errorf("interactive args must not contain %s: %v", flag, interactive.Args)
+		}
 	}
 }
 

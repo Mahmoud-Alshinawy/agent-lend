@@ -44,6 +44,12 @@ func TestDefaultPTYRunner_UnixRunAndTerminate(t *testing.T) {
 	if err != nil || code != 0 {
 		t.Fatalf("Wait() = (%d, %v), want (0, nil)", code, err)
 	}
+	// The parent holds the PTY slave open, so the reader never sees EOF by
+	// itself. Give it a moment to drain the child's output before closing.
+	select {
+	case <-readDone:
+	case <-time.After(300 * time.Millisecond):
+	}
 	_ = proc.Close()
 	<-readDone
 

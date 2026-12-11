@@ -330,7 +330,6 @@ func writeMCPConfig(path, selfExe string) error {
 func writeClaudeSettings(path, selfExe string) error {
 	statusCmd := formatStatusLineCommand(selfExe, runtime.GOOS)
 	settings := map[string]any{
-		"disableAllHooks": true,
 		"permissions": map[string]any{
 			"allow": protocol.PrefixedRemoteTools(),
 		},
@@ -430,7 +429,9 @@ func buildClaudeArgs(mcpPath, settingsPath string, req LaunchRequest) []string {
 		args = append(args, "--model", req.Model)
 	}
 	if req.ExecPrompt != "" {
-		args = append(args, "-p", req.ExecPrompt)
+		// `claude -p` never runs the statusLine command, so exec runs report
+		// rate limits and cost through stream-json instead (see pumpExecStream).
+		args = append(args, "-p", req.ExecPrompt, "--output-format", "stream-json", "--verbose")
 	}
 	return args
 }

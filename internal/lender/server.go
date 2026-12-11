@@ -717,7 +717,11 @@ func (pc *peerConn) launchPendingSession(ps *pendingSession) {
 		statusLine:  slSrv,
 		control:     pc.codec,
 		releaseSlot: releaseSlot,
-		doneCh:      make(chan struct{}),
+		exec:        ps.openReq.ExecPrompt != "",
+		telemetry: func(p StatusLinePayload) {
+			_, _ = pc.daemon.quota.IngestStatusLine(rec.ID, ps.openReq.SessionID, p)
+		},
+		doneCh: make(chan struct{}),
 		onExit: func(sid string) {
 			pc.daemon.mu.Lock()
 			delete(pc.daemon.sessions, sid)

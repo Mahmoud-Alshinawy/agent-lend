@@ -9,7 +9,15 @@ import (
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
 
-const gracefulShutdownTimeout = 3 * time.Second
+const (
+	gracefulShutdownTimeout = 3 * time.Second
+	// outputDrainTimeout bounds how long a finished session keeps forwarding
+	// output the process wrote just before exiting (an exec run's final
+	// answer). The PTY master never reports EOF on its own, so the drain
+	// normally ends once output has been quiet for outputQuietPeriod.
+	outputDrainTimeout = 2 * time.Second
+	outputQuietPeriod  = 100 * time.Millisecond
+)
 
 // activeSession coordinates a single running Claude Code PTY process, its Yamux PTY stream,
 // its MCP bridge, and its statusLine telemetry server.
@@ -24,7 +32,11 @@ type activeSession struct {
 	statusLine  *StatusLineServer
 	control     *protocol.ControlCodec
 	releaseSlot func()
-	onExit      func(sessionID string)
+	// exec marks a `claude -p` run whose stdout is stream-json; telemetry
+	// receives the rate limits and cost parsed from it.
+	exec      bool
+	telemetry func(StatusLinePayload)
+	onExit    func(sessionID string)
 
 	mu         sync.Mutex
 	stopped    bool
@@ -61,19 +73,25 @@ func (s *activeSession) run() {
 	}()
 
 	// Claude PTY stdout -> Borrower PTY stdout (with 401 auth failure scanning)
+	outputDone := make(chan struct{})
+	out := &outputTracker{r: s.proc}
 	go func() {
 		defer copyWG.Done()
+		defer close(outputDone)
+		if s.exec {
+			pumpExecStream(out, s.ptyStream, execStreamHandlers{
+				telemetry: s.telemetry,
+				auth401:   s.recordAuth401,
+			})
+			return
+		}
 		buf := make([]byte, 32*1024)
 		for {
-			n, err := s.proc.Read(buf)
+			n, err := out.Read(buf)
 			if n > 0 {
 				chunk := buf[:n]
 				if msg, ok := DetectAuth401(chunk); ok {
-					s.mu.Lock()
-					if s.auth401 == "" {
-						s.auth401 = msg
-					}
-					s.mu.Unlock()
+					s.recordAuth401(msg)
 				}
 				if _, wErr := s.ptyStream.Write(chunk); wErr != nil {
 					return
@@ -86,6 +104,8 @@ func (s *activeSession) run() {
 	}()
 
 	exitCode, waitErr := s.proc.Wait()
+
+	out.waitDrained(outputDone)
 
 	// Process has exited: tear down local IPC and streams.
 	// Unblock any blocked Read on a Yamux stream before waiting on copyWG.
@@ -120,6 +140,66 @@ func (s *activeSession) run() {
 			Reason:    reason,
 		})
 	}
+}
+
+// outputTracker wraps the process output so teardown can tell when the
+// forwarding goroutine has handled everything the process wrote: it is idle
+// while blocked in Read with nothing new for outputQuietPeriod.
+type outputTracker struct {
+	r io.Reader
+
+	mu      sync.Mutex
+	reading bool
+	last    time.Time
+}
+
+func (o *outputTracker) Read(p []byte) (int, error) {
+	o.mu.Lock()
+	o.reading = true
+	o.mu.Unlock()
+	n, err := o.r.Read(p)
+	o.mu.Lock()
+	o.reading = false
+	if n > 0 {
+		o.last = time.Now()
+	}
+	o.mu.Unlock()
+	return n, err
+}
+
+func (o *outputTracker) idle(now time.Time) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.reading && now.Sub(o.last) >= outputQuietPeriod
+}
+
+// waitDrained returns once done is closed, the output has gone idle, or
+// outputDrainTimeout passes.
+func (o *outputTracker) waitDrained(done <-chan struct{}) {
+	deadline := time.NewTimer(outputDrainTimeout)
+	defer deadline.Stop()
+	tick := time.NewTicker(outputQuietPeriod / 4)
+	defer tick.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-deadline.C:
+			return
+		case now := <-tick.C:
+			if o.idle(now) {
+				return
+			}
+		}
+	}
+}
+
+func (s *activeSession) recordAuth401(msg string) {
+	s.mu.Lock()
+	if s.auth401 == "" {
+		s.auth401 = msg
+	}
+	s.mu.Unlock()
 }
 
 func (s *activeSession) Resize(cols, rows uint16) error {

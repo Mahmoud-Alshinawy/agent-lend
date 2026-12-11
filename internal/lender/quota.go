@@ -60,6 +60,27 @@ type RateLimitWindow struct {
 	ResetsAt    FlexibleTime `json:"resets_at"`
 }
 
+// UnmarshalJSON reads Claude Code's documented `used_percentage` field and
+// falls back to `utilization`; both are percentages from 0 to 100.
+func (w *RateLimitWindow) UnmarshalJSON(b []byte) error {
+	var raw struct {
+		UsedPercentage *float64     `json:"used_percentage"`
+		Utilization    *float64     `json:"utilization"`
+		ResetsAt       FlexibleTime `json:"resets_at"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	*w = RateLimitWindow{ResetsAt: raw.ResetsAt}
+	switch {
+	case raw.UsedPercentage != nil:
+		w.Utilization = *raw.UsedPercentage
+	case raw.Utilization != nil:
+		w.Utilization = *raw.Utilization
+	}
+	return nil
+}
+
 // RateLimits mirrors Claude Code statusLine rate_limits payload (nil for API-key lenders).
 type RateLimits struct {
 	FiveHour *RateLimitWindow `json:"five_hour,omitempty"`

@@ -322,15 +322,17 @@ func (d *Daemon) handleQuotaTransition(tr QuotaTransition) {
 	switch tr.NewState {
 	case protocol.LeasePaused:
 		d.tripLeaseGate(tr.LeaseID, tr.Reason)
-		d.stopLeaseSessions(tr.LeaseID, tr.Reason)
-		d.notifyPeer(tr.PeerID, protocol.MsgLeasePause, protocol.LeasePause{
-			LeaseID:             tr.LeaseID,
-			Paused:              true,
-			ResetsAt:            tr.ResetsAt,
-			Reason:              tr.Reason,
-			UsedWeeklyPct:       tr.UsedWeeklyPct,
-			FiveHourUtilization: tr.FiveHourUtilization,
-			ReservePct:          tr.ReservePct,
+		d.goTeardown(func() {
+			d.stopLeaseSessions(tr.LeaseID, tr.Reason)
+			d.notifyPeer(tr.PeerID, protocol.MsgLeasePause, protocol.LeasePause{
+				LeaseID:             tr.LeaseID,
+				Paused:              true,
+				ResetsAt:            tr.ResetsAt,
+				Reason:              tr.Reason,
+				UsedWeeklyPct:       tr.UsedWeeklyPct,
+				FiveHourUtilization: tr.FiveHourUtilization,
+				ReservePct:          tr.ReservePct,
+			})
 		})
 	case protocol.LeaseActive:
 		// Resumed after 5h reset: install a fresh open CutoffGate for subsequent sessions.
@@ -346,17 +348,45 @@ func (d *Daemon) handleQuotaTransition(tr QuotaTransition) {
 		})
 	case protocol.LeaseRevoked, protocol.LeaseExpired, protocol.LeaseReleased:
 		d.tripLeaseGate(tr.LeaseID, tr.Reason)
-		d.stopLeaseSessions(tr.LeaseID, tr.Reason)
-		d.cleanupLeaseWorkspace(tr.LeaseID)
-		d.notifyPeer(tr.PeerID, protocol.MsgLeaseRevoke, protocol.LeaseRevoke{
-			LeaseID:             tr.LeaseID,
-			ResetsAt:            tr.ResetsAt,
-			Reason:              tr.Reason,
-			UsedWeeklyPct:       tr.UsedWeeklyPct,
-			FiveHourUtilization: tr.FiveHourUtilization,
-			ReservePct:          tr.ReservePct,
-		})
+		end := func() {
+			d.stopLeaseSessions(tr.LeaseID, tr.Reason)
+			d.cleanupLeaseWorkspace(tr.LeaseID)
+			d.notifyPeer(tr.PeerID, protocol.MsgLeaseRevoke, protocol.LeaseRevoke{
+				LeaseID:             tr.LeaseID,
+				ResetsAt:            tr.ResetsAt,
+				Reason:              tr.Reason,
+				UsedWeeklyPct:       tr.UsedWeeklyPct,
+				FiveHourUtilization: tr.FiveHourUtilization,
+				ReservePct:          tr.ReservePct,
+			})
+		}
+		if tr.NewState == protocol.LeaseExpired {
+			// Caps expire leases from inside telemetry ingestion, like pauses.
+			d.goTeardown(end)
+		} else {
+			end()
+		}
 	}
+}
+
+// goTeardown runs fn on its own goroutine. Quota pauses and expiries fire
+// inside a session's telemetry goroutines (the statusLine handler and the exec
+// stdout pump), and session.run waits for those goroutines, so stopping the
+// session on the calling goroutine would wait on itself. The cutoff gate is
+// tripped before this, so tool calls are already refused. Once the daemon is
+// stopping, Stop tears every session down itself.
+func (d *Daemon) goTeardown(fn func()) {
+	d.mu.Lock()
+	if d.stopped {
+		d.mu.Unlock()
+		return
+	}
+	d.wg.Add(1)
+	d.mu.Unlock()
+	go func() {
+		defer d.wg.Done()
+		fn()
+	}()
 }
 
 func (d *Daemon) isStopped() bool {
