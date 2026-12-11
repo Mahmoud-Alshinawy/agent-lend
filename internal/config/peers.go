@@ -71,9 +71,10 @@ func (p *AutoApprovePolicy) Validate() error {
 
 // Allows reports whether a lease request qualifies for automatic approval under
 // this policy. Experimental agents are never auto-approved unless explicitly
-// named in AllowedAgents.
-func (p *AutoApprovePolicy) Allows(agent string, experimental bool, dur time.Duration, fiveHourPct, weeklyPct, maxUSD float64, maxTurns int64) bool {
-	if p == nil || !p.Enabled {
+// named in AllowedAgents, and weekly rollover requests always require manual
+// lender approval.
+func (p *AutoApprovePolicy) Allows(agent string, experimental, allowRollover bool, dur time.Duration, fiveHourPct, weeklyPct, maxUSD float64, maxTurns int64) bool {
+	if p == nil || !p.Enabled || allowRollover {
 		return false
 	}
 	agent = strings.ToLower(strings.TrimSpace(agent))

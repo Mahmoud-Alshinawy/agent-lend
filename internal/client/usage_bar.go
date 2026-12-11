@@ -74,8 +74,10 @@ func mergeUsage(dst *protocol.TurnEvent, src protocol.TurnEvent) *protocol.TurnE
 	return dst
 }
 
+const borrowedBadge = "◈ BORROWED"
+
 // formatUsageBar builds a compact single-line usage bar clamped to maxCols-1 runes.
-// Example: "claude @ mahmoud · 5h 2.4%/10% · wk 0.8% · $0.14 · 3 turns · 48m left"
+// Example: "◈ BORROWED · claude @ mahmoud · 5h 2.4%/10% · wk 0.8% · $0.14 · 3 turns · 48m left"
 func formatUsageBar(agent, peerName string, ev *protocol.TurnEvent, now time.Time, maxCols int) string {
 	if agent == "" {
 		agent = "claude"
@@ -84,7 +86,7 @@ func formatUsageBar(agent, peerName string, ev *protocol.TurnEvent, now time.Tim
 	if peerName != "" {
 		header += " @ " + stripControls(peerName)
 	}
-	parts := []string{header}
+	parts := []string{borrowedBadge, header}
 
 	if ev != nil {
 		if ev.FiveHourCapPct != nil && *ev.FiveHourCapPct > 0 {

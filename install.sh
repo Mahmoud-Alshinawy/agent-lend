@@ -56,7 +56,7 @@ echo "Downloading agent-lend ${VERSION} (${OS}/${ARCH})..."
 curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMPDIR}/${ARCHIVE}"
 curl -fsSL "${BASE_URL}/checksums.txt" -o "${TMPDIR}/checksums.txt"
 
-EXPECTED="$(grep "  ${ARCHIVE}\$" "${TMPDIR}/checksums.txt" | awk '{print $1}')"
+EXPECTED="$(awk -v f="$ARCHIVE" '$2 == f { print $1; exit }' "${TMPDIR}/checksums.txt")"
 if [ -z "$EXPECTED" ]; then
   echo "error: checksum entry for ${ARCHIVE} not found" >&2
   exit 1
@@ -80,8 +80,12 @@ fi
 
 tar -xzf "${TMPDIR}/${ARCHIVE}" -C "${TMPDIR}"
 mkdir -p "${INSTALL_DIR}"
-mv -f "${TMPDIR}/agent-lend" "${INSTALL_DIR}/agent-lend"
-chmod 0755 "${INSTALL_DIR}/agent-lend"
+# Copy into the destination directory first and rename atomically so upgrading
+# while the lender daemon is running does not fail with ETXTBSY ("Text file busy").
+STAGE="${INSTALL_DIR}/.agent-lend.tmp.$$"
+cp "${TMPDIR}/agent-lend" "$STAGE"
+chmod 0755 "$STAGE"
+mv -f "$STAGE" "${INSTALL_DIR}/agent-lend"
 
 PATH_UPDATED=0
 case ":${PATH}:" in

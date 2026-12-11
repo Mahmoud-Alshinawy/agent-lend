@@ -89,6 +89,26 @@ func TestPickRaw_ArrowKeysAndEscape(t *testing.T) {
 			t.Fatalf("err = %v, want errPickCancelled", err)
 		}
 	})
+
+	t.Run("destructive picker defaults cursor to Cancel and digits only move cursor", func(t *testing.T) {
+		t.Parallel()
+		var out, errBuf bytes.Buffer
+		a := newApp(streams{in: strings.NewReader(""), out: &out, err: &errBuf})
+		// Immediate Enter on destructive picker cancels instead of deleting item 1.
+		term := &fakeRawTerm{chunks: [][]byte{[]byte("\r")}}
+		if _, err := a.pickRaw(term, "Stop:", []string{"lease-1", "lease-2"}, -1); !errors.Is(err, errPickCancelled) {
+			t.Fatalf("immediate Enter on destructive picker err = %v, want errPickCancelled", err)
+		}
+
+		// Digit '2' moves cursor to item 2 without executing until Enter.
+		out.Reset()
+		errBuf.Reset()
+		term2 := &fakeRawTerm{chunks: [][]byte{[]byte("2"), []byte("\r")}}
+		idx, err := a.pickRaw(term2, "Stop:", []string{"lease-1", "lease-2"}, -1)
+		if err != nil || idx != 1 {
+			t.Fatalf("destructive digit+Enter = (%d, %v), want (1, nil)", idx, err)
+		}
+	})
 }
 
 func TestAutoApprovePolicy_Allows(t *testing.T) {
@@ -99,23 +119,26 @@ func TestAutoApprovePolicy_Allows(t *testing.T) {
 		MaxHours:       2,
 		MaxFiveHourPct: 10,
 	}
-	if !p.Allows("claude", false, 90*time.Minute, 10, 0, 0, 0) {
+	if !p.Allows("claude", false, false, 90*time.Minute, 10, 0, 0, 0) {
 		t.Error("expected within-limit claude request to be allowed")
 	}
-	if p.Allows("claude", false, 3*time.Hour, 10, 0, 0, 0) {
+	if p.Allows("claude", false, true, 90*time.Minute, 10, 0, 0, 0) {
+		t.Error("allow-rollover must never auto-approve")
+	}
+	if p.Allows("claude", false, false, 3*time.Hour, 10, 0, 0, 0) {
 		t.Error("exceeding max hours must not auto-approve")
 	}
-	if p.Allows("claude", false, time.Hour, 0, 0, 0, 0) {
+	if p.Allows("claude", false, false, time.Hour, 0, 0, 0, 0) {
 		t.Error("uncapped 5h request must not auto-approve when MaxFiveHourPct > 0")
 	}
-	if p.Allows("claude", false, time.Hour, 20, 0, 0, 0) {
+	if p.Allows("claude", false, false, time.Hour, 20, 0, 0, 0) {
 		t.Error("exceeding 5h cap must not auto-approve")
 	}
-	if p.Allows("agy", true, time.Hour, 10, 0, 0, 0) {
+	if p.Allows("agy", true, false, time.Hour, 10, 0, 0, 0) {
 		t.Error("experimental agent must not auto-approve unless explicitly listed")
 	}
 	p.AllowedAgents = []string{"agy"}
-	if !p.Allows("agy", true, time.Hour, 10, 0, 0, 0) {
+	if !p.Allows("agy", true, false, time.Hour, 10, 0, 0, 0) {
 		t.Error("explicitly allowed experimental agent should auto-approve")
 	}
 }
@@ -215,12 +238,27 @@ func TestPeers_ListTrustUntrustAndRemove(t *testing.T) {
 	}
 	defer func() { _ = d.Stop() }()
 
-	// Watch --once renders quota meters and active lease.
+	// Watch --once renders plain text (no ANSI escapes) and shows active lease.
 	if code := h.run(t, "", "watch", "--once"); code != exitOK {
 		t.Fatalf("watch --once exit = %d: %s", code, h.stderr.String())
 	}
 	if !strings.Contains(h.stdout.String(), "agent-lend watch") || !strings.Contains(h.stdout.String(), "fedora-pc") {
 		t.Fatalf("watch output:\n%s", h.stdout.String())
+	}
+	if strings.Contains(h.stdout.String(), "\x1b") {
+		t.Fatalf("watch --once leaked ANSI escapes:\n%q", h.stdout.String())
+	}
+
+	// Untrusted ANSI escapes in peer/agent names are stripped by renderWatchScreen.
+	evilScreen := renderWatchScreen(&service.DaemonStatus{
+		Name: "host\x1b[31m",
+		Addr: ":7433",
+		Leases: []service.LeaseSummary{{
+			ID: "l-evil", Peer: "bad\x1b[2Jpeer", Agent: "claude\x1b[1m", State: "active",
+		}},
+	}, 0, "", "", false, now)
+	if strings.Contains(evilScreen, "\x1b") {
+		t.Fatalf("renderWatchScreen leaked ANSI escape from peer/agent: %q", evilScreen)
 	}
 
 	// Remove borrower via `peers remove fedora-pc` -> revokes peer & active lease on running daemon.

@@ -3,6 +3,7 @@ package lender
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -671,5 +672,64 @@ func TestReadSessionLog_SummarizesToolsAndDropsTheirResults(t *testing.T) {
 	}
 	if strings.Contains(md, "hunter2") {
 		t.Error("tool result content leaked into the transcript")
+	}
+}
+
+func TestChat_MidSessionModelSwitchAndValidation(t *testing.T) {
+	t.Parallel()
+	h := newChatHarness(t, harnessOpts{cfg: func(c *config.LenderConfig) {
+		c.AllowedModels = []string{"sonnet", "opus"}
+	}})
+	ack, cc := h.conn.openSession(protocol.SessionOpen{SessionID: "sess-model", Chat: true})
+	if !ack.Accepted || len(ack.AllowedModels) != 2 {
+		t.Fatalf("open ack = %+v", ack)
+	}
+
+	sendWithModel := func(turnID, prompt, model string) []protocol.TurnEvent {
+		_ = cc.codec.WriteMessage(protocol.MsgTurnRequest, "", protocol.TurnRequest{
+			SessionID: cc.id,
+			TurnID:    turnID,
+			Prompt:    prompt,
+			Model:     model,
+		})
+		st, err := protocol.OpenTypedStream(cc.bc.mux, protocol.StreamHeader{Type: protocol.StreamMCP, SessionID: cc.id + "/" + turnID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() { _, _ = io.Copy(io.Discard, st) }()
+		cc.mcp = append(cc.mcp, st)
+		return cc.untilKind(protocol.TurnEnd)
+	}
+
+	// Switch to allowed model "opus" -> passes --model opus.
+	evs := sendWithModel("t1", "hi", "opus")
+	if evs[len(evs)-1].IsError {
+		t.Fatalf("allowed model turn failed: %+v", evs)
+	}
+	recs := h.fc.records()
+	if got := flagValue(recs[len(recs)-1].Args, "--model"); got != "opus" {
+		t.Fatalf("turn 1 --model = %q, want opus", got)
+	}
+
+	// Disallowed model fails closed without launching Claude.
+	evs = sendWithModel("t2", "hi", "haiku")
+	if !evs[len(evs)-1].IsError {
+		t.Fatalf("expected error for disallowed model haiku: %+v", evs)
+	}
+
+	// Flag-injection model name (leading '-') is rejected even on open allowlist.
+	evs = sendWithModel("t3", "hi", "--dangerously-skip-permissions")
+	if !evs[len(evs)-1].IsError {
+		t.Fatalf("expected error for leading-dash model: %+v", evs)
+	}
+
+	// Reset to "default" clears --model.
+	evs = sendWithModel("t4", "hi", "default")
+	if evs[len(evs)-1].IsError {
+		t.Fatalf("default reset turn failed: %+v", evs)
+	}
+	recs = h.fc.records()
+	if got := flagValue(recs[len(recs)-1].Args, "--model"); got != "" {
+		t.Fatalf("turn 4 --model = %q, want empty", got)
 	}
 }

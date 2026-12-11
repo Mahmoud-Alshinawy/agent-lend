@@ -319,12 +319,34 @@ func (l *Launcher) waitStagger(ctx context.Context) error {
 	return nil
 }
 
+// isSafeModelName rejects leading dashes, whitespace, control characters, or
+// unexpected punctuation so an untrusted borrower cannot inject CLI flags via
+// `--model`.
+func isSafeModelName(model string) bool {
+	if model == "" || len(model) > 128 || strings.HasPrefix(model, "-") {
+		return false
+	}
+	for _, r := range model {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '.', r == '_', r == '-', r == ':', r == '/', r == '@':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func (l *Launcher) isModelAllowed(model string) bool {
+	model = strings.TrimSpace(model)
+	if !isSafeModelName(model) {
+		return false
+	}
 	if len(l.cfg.AllowedModels) == 0 {
 		return true
 	}
 	for _, allowed := range l.cfg.AllowedModels {
-		if strings.EqualFold(strings.TrimSpace(allowed), strings.TrimSpace(model)) {
+		if strings.EqualFold(strings.TrimSpace(allowed), model) {
 			return true
 		}
 	}

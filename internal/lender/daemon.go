@@ -347,8 +347,7 @@ func (d *Daemon) RevokePeer(peerID, reason string) error {
 // when available so CLI changes like `peers trust` take effect immediately).
 func (d *Daemon) lookupLivePeer(peerID string) (config.Peer, bool) {
 	d.peersMu.RLock()
-	fallback, ok := d.peers.GetByID(peerID)
-	d.peersMu.RUnlock()
+	defer d.peersMu.RUnlock()
 	if d.paths.PeersPath() != "" {
 		if fresh, err := config.LoadPeers(d.paths.PeersPath()); err == nil {
 			if p, fok := fresh.GetByID(peerID); fok {
@@ -356,7 +355,7 @@ func (d *Daemon) lookupLivePeer(peerID string) (config.Peer, bool) {
 			}
 		}
 	}
-	return fallback, ok
+	return d.peers.GetByID(peerID)
 }
 
 // Stop shuts the daemon down. Sessions stop their running turns without a

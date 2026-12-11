@@ -390,7 +390,7 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 				})
 				return
 			}
-			if livePeer.AutoApprove.Allows(agent, ad != nil && ad.Experimental(), dur, req.FiveHourPct, req.WeeklyPct, req.MaxUSD, req.MaxTurns) {
+			if livePeer.AutoApprove.Allows(agent, ad != nil && ad.Experimental(), req.AllowRollover, dur, req.FiveHourPct, req.WeeklyPct, req.MaxUSD, req.MaxTurns) {
 				approved = true
 				autoApprovedByPolicy = true
 			}

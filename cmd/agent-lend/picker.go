@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/agent-lend/agent-lend/internal/client"
 	"github.com/agent-lend/agent-lend/internal/config"
@@ -47,12 +48,17 @@ func (a *app) pickRaw(t client.Terminal, header string, options []string, defaul
 	}
 	defer func() { _ = restore() }()
 
+	destructive := defaultIdx < 0
 	clean := make([]string, len(options))
 	for i, opt := range options {
 		clean[i] = sanitizeMenuText(opt)
 	}
+	display := append([]string(nil), clean...)
 	cursor := 0
-	if defaultIdx >= 0 && defaultIdx < len(clean) {
+	if destructive {
+		display = append(display, "Cancel")
+		cursor = len(display) - 1
+	} else if defaultIdx >= 0 && defaultIdx < len(clean) {
 		cursor = defaultIdx
 	}
 
@@ -62,22 +68,34 @@ func (a *app) pickRaw(t client.Terminal, header string, options []string, defaul
 		title = "Select"
 	}
 
+	cols, _ := t.Size()
+	maxWidth := int(cols)
+	if maxWidth <= 0 {
+		maxWidth = 80
+	}
+
 	rowsDrawn := 0
 	render := func() {
 		var b strings.Builder
 		if rowsDrawn > 0 {
 			fmt.Fprintf(&b, "\r\x1b[%dA\x1b[J", rowsDrawn)
 		}
-		fmt.Fprintf(&b, "\x1b[1m%s\x1b[0m \x1b[2m(%s)\x1b[0m\r\n", title, hint)
-		for i, opt := range clean {
+		headerLine := truncateMenuRunes(fmt.Sprintf("%s (%s)", title, hint), maxWidth-1)
+		fmt.Fprintf(&b, "\x1b[1m%s\x1b[0m\r\n", headerLine)
+		for i, opt := range display {
+			prefix := fmt.Sprintf("%d) ", i+1)
+			if destructive && i == len(clean) {
+				prefix = "q) "
+			}
+			label := truncateMenuRunes(opt, maxWidth-len(prefix)-6)
 			if i == cursor {
-				fmt.Fprintf(&b, "  \x1b[1;36m› %d) %s\x1b[0m\r\n", i+1, opt)
+				fmt.Fprintf(&b, "  \x1b[1;36m› %s%s\x1b[0m\r\n", prefix, label)
 			} else {
-				fmt.Fprintf(&b, "    \x1b[2m%d)\x1b[0m %s\r\n", i+1, opt)
+				fmt.Fprintf(&b, "    \x1b[2m%s\x1b[0m%s\r\n", prefix, label)
 			}
 		}
 		_, _ = fmt.Fprint(a.err, b.String())
-		rowsDrawn = len(clean) + 1
+		rowsDrawn = len(display) + 1
 	}
 	clearMenu := func(chosen string) {
 		if rowsDrawn > 0 {
@@ -99,6 +117,10 @@ func (a *app) pickRaw(t client.Terminal, header string, options []string, defaul
 		data := buf[:n]
 		switch {
 		case data[0] == '\r' || data[0] == '\n':
+			if destructive && cursor == len(clean) {
+				clearMenu("")
+				return -1, errPickCancelled
+			}
 			clearMenu(clean[cursor])
 			return cursor, nil
 		case data[0] == 0x03 || data[0] == 0x04 || data[0] == 'q' || data[0] == 'Q':
@@ -112,27 +134,52 @@ func (a *app) pickRaw(t client.Terminal, header string, options []string, defaul
 			if n >= 3 && (data[1] == '[' || data[1] == 'O') {
 				switch data[2] {
 				case 'A': // Up
-					cursor = (cursor - 1 + len(clean)) % len(clean)
+					cursor = (cursor - 1 + len(display)) % len(display)
 					render()
 				case 'B': // Down
-					cursor = (cursor + 1) % len(clean)
+					cursor = (cursor + 1) % len(display)
 					render()
 				}
 			}
 		case data[0] == 'k' || data[0] == 'K':
-			cursor = (cursor - 1 + len(clean)) % len(clean)
+			cursor = (cursor - 1 + len(display)) % len(display)
 			render()
 		case data[0] == 'j' || data[0] == 'J':
-			cursor = (cursor + 1) % len(clean)
+			cursor = (cursor + 1) % len(display)
 			render()
 		case data[0] >= '1' && data[0] <= '9':
 			idx := int(data[0] - '1')
 			if idx < len(clean) {
-				clearMenu(clean[idx])
-				return idx, nil
+				if destructive {
+					cursor = idx
+					render()
+				} else {
+					clearMenu(clean[idx])
+					return idx, nil
+				}
 			}
 		}
 	}
+}
+
+func truncateMenuRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	if maxRunes == 1 {
+		return "…"
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range s {
+		if count >= maxRunes-1 {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	b.WriteRune('…')
+	return b.String()
 }
 
 func (a *app) pickLine(header, promptText string, options []string, defaultIdx int) (int, error) {
@@ -202,11 +249,12 @@ func sanitizeMenuText(s string) string {
 }
 
 func formatBorrowedOption(l client.BorrowedLease, tag bool) string {
-	agent := l.EffectiveAgent()
+	agent := sanitizeMenuText(l.EffectiveAgent())
 	peer := l.PeerName
 	if peer == "" {
 		peer = l.PeerID
 	}
+	peer = sanitizeMenuText(peer)
 	prefix := ""
 	if tag {
 		prefix = "[borrowed] "
@@ -222,18 +270,19 @@ func formatBorrowedOption(l client.BorrowedLease, tag bool) string {
 }
 
 func formatLentOption(l service.LeaseSummary, tag bool) string {
-	agent := l.Agent
+	agent := sanitizeMenuText(l.Agent)
 	if agent == "" {
 		agent = "claude"
 	}
+	peer := sanitizeMenuText(l.Peer)
 	prefix := ""
 	if tag {
 		prefix = "[lent]     "
 	}
 	var details []string
-	state := l.State
+	state := sanitizeMenuText(l.State)
 	if l.PauseCause != "" {
-		state += " - " + l.PauseCause
+		state += " - " + sanitizeMenuText(l.PauseCause)
 	}
 	if state != "" {
 		details = append(details, state)
@@ -252,20 +301,22 @@ func formatLentOption(l service.LeaseSummary, tag bool) string {
 		details = append(details, until)
 	}
 	if len(details) > 0 {
-		return fmt.Sprintf("%s%s -> %s (%s)", prefix, agent, l.Peer, strings.Join(details, ", "))
+		return fmt.Sprintf("%s%s -> %s (%s)", prefix, agent, peer, strings.Join(details, ", "))
 	}
-	return fmt.Sprintf("%s%s -> %s", prefix, agent, l.Peer)
+	return fmt.Sprintf("%s%s -> %s", prefix, agent, peer)
 }
 
 func formatLenderOption(p config.Peer) string {
+	name := sanitizeMenuText(p.Name)
 	addr := p.Endpoints.Tailscale
 	if addr == "" {
 		addr = p.Endpoints.LAN
 	}
+	addr = sanitizeMenuText(addr)
 	if addr != "" {
-		return fmt.Sprintf("%s (%s)", p.Name, addr)
+		return fmt.Sprintf("%s (%s)", name, addr)
 	}
-	return p.Name
+	return name
 }
 
 // resolveOrPickLender resolves a lender by explicit name or default; when

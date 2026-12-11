@@ -331,3 +331,106 @@ func TestDaemon_AsyncApprovalDoesNotBlockHeartbeatAndCancelsOnStop(t *testing.T)
 		t.Fatalf("Daemon.Stop() hung waiting for approval dialog")
 	}
 }
+
+func TestDaemon_PerPeerAutoApproveAndRevokePeer(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	paths := config.Paths{
+		ConfigDir: filepath.Join(tmp, "cfg"),
+		DataDir:   filepath.Join(tmp, "data"),
+	}
+	plat := &fakePlatform{baseDir: filepath.Join(tmp, "eph"), outcome: platform.Denied} // popup denies if reached
+
+	cfg := config.DefaultLenderConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.AutoApproveTrusted = false
+
+	d, err := NewDaemon(DaemonOptions{
+		Config:   cfg,
+		Paths:    paths,
+		Platform: plat,
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = d.Stop() }()
+
+	// Pair borrower.
+	code, _, _ := d.GeneratePairingCode()
+	_, pairCodec := dialTestClient(t, d.Addr(), d.SPKIPin())
+	_ = pairCodec.WriteMessage(protocol.MsgPairRequest, "1", protocol.PairRequest{Code: code, PeerName: "brother"})
+	pairEnv, _ := pairCodec.ReadEnvelope()
+	pairResp, _ := protocol.DecodePayload[protocol.PairResponse](pairEnv)
+
+	// Enable per-peer auto-approve directly in peers.json (<=2h, 5h<=10%).
+	store, err := config.LoadPeers(paths.PeersPath())
+	if err != nil {
+		t.Fatalf("LoadPeers: %v", err)
+	}
+	peer, _ := store.GetByID(pairResp.PeerID)
+	peer.AutoApprove = &config.AutoApprovePolicy{
+		Enabled:        true,
+		MaxHours:       2,
+		MaxFiveHourPct: 10,
+	}
+	_ = store.Upsert(peer)
+	if err := config.SavePeers(paths.PeersPath(), store); err != nil {
+		t.Fatalf("SavePeers: %v", err)
+	}
+
+	_, ctrl := dialTestClient(t, d.Addr(), d.SPKIPin())
+	_ = ctrl.WriteMessage(protocol.MsgAuthRequest, "2", protocol.AuthRequest{PeerID: pairResp.PeerID, Token: pairResp.Token})
+	_, _ = ctrl.ReadEnvelope()
+
+	// 1) Within policy -> auto-approved without popup (popup would deny!).
+	_ = ctrl.WriteMessage(protocol.MsgLeaseRequest, "3", protocol.LeaseRequest{
+		RequestID:   "ok-req",
+		MaxHours:    1,
+		FiveHourPct: 10,
+	})
+	env, err := ctrl.ReadEnvelope()
+	if err != nil {
+		t.Fatalf("read approval 1: %v", err)
+	}
+	resp, _ := protocol.DecodePayload[protocol.LeaseApproval](env)
+	if !resp.Approved {
+		t.Fatalf("expected auto-approval within policy, got denied: %q", resp.Reason)
+	}
+
+	// 2) AllowRollover -> falls back to popup (which denies).
+	_ = ctrl.WriteMessage(protocol.MsgLeaseRequest, "4", protocol.LeaseRequest{
+		RequestID:     "rollover-req",
+		MaxHours:      1,
+		FiveHourPct:   10,
+		AllowRollover: true,
+	})
+	env, _ = ctrl.ReadEnvelope()
+	resp2, _ := protocol.DecodePayload[protocol.LeaseApproval](env)
+	if resp2.Approved {
+		t.Fatal("allow_rollover request must not auto-approve")
+	}
+
+	// 3) RevokePeer revokes the active lease and rejects future auth with the old token.
+	if err := d.RevokePeer(pairResp.PeerID, "unpaired"); err != nil {
+		t.Fatalf("RevokePeer: %v", err)
+	}
+	if rec, ok := d.Quota().GetLease(resp.LeaseID); !ok || rec.State != protocol.LeaseRevoked {
+		t.Fatalf("expected lease revoked, got %+v", rec)
+	}
+	_, ctrl2 := dialTestClient(t, d.Addr(), d.SPKIPin())
+	_ = ctrl2.WriteMessage(protocol.MsgAuthRequest, "5", protocol.AuthRequest{PeerID: pairResp.PeerID, Token: pairResp.Token})
+	authEnv, err := ctrl2.ReadEnvelope()
+	if err != nil {
+		t.Fatalf("read auth after revoke: %v", err)
+	}
+	authResp, _ := protocol.DecodePayload[protocol.AuthResponse](authEnv)
+	if authResp.Authenticated {
+		t.Fatal("revoked peer was still able to authenticate")
+	}
+}

@@ -118,7 +118,7 @@ func cmdPeersList(a *app, args []string) error {
 		if !p.LastSeenAt.IsZero() {
 			seen = p.LastSeenAt.Local().Format("Mon 15:04")
 		}
-		fmt.Fprintf(w, "  %s\t%s\tlast seen %s\n", p.Name, formatAutoApprove(p.AutoApprove), seen)
+		fmt.Fprintf(w, "  %s\t%s\tlast seen %s\n", sanitizeMenuText(p.Name), formatAutoApprove(p.AutoApprove), seen)
 	}
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Paired Lenders (you can borrow from):")
@@ -130,7 +130,7 @@ func cmdPeersList(a *app, args []string) error {
 		if addr == "" {
 			addr = p.Endpoints.LAN
 		}
-		fmt.Fprintf(w, "  %s\t%s\n", p.Name, addr)
+		fmt.Fprintf(w, "  %s\t%s\n", sanitizeMenuText(p.Name), sanitizeMenuText(addr))
 	}
 	return w.Flush()
 }

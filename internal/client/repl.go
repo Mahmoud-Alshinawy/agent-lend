@@ -344,7 +344,12 @@ func (u *replUI) area() (string, int) {
 	}
 	u.usageLine = formatUsageBar(u.s.ack.Agent, u.s.opts.PeerName, u.s.usage, u.s.opts.Now(), cols)
 	if u.usageLine != "" {
-		addLine(u.usageLine, "2")
+		if rest, ok := strings.CutPrefix(u.usageLine, borrowedBadge); ok {
+			b.WriteString("\x1b[1;36m" + borrowedBadge + "\x1b[0m\x1b[2m" + rest + "\x1b[0m\r\n")
+			rows += rowsFor(u.usageLine, cols)
+		} else {
+			addLine(u.usageLine, "2")
+		}
 	}
 	lines := strings.Split(string(u.ed.buf), "\n")
 	for i, l := range lines {
@@ -605,6 +610,10 @@ func (s *session) handleModelCommand(arg string) {
 	if strings.EqualFold(arg, "default") {
 		s.ch.setModel("default")
 		s.r.good("Model reset to lender default for the next turn.")
+		return
+	}
+	if strings.HasPrefix(arg, "-") || strings.ContainsAny(arg, " \t\r\n") {
+		s.r.errorLine("Invalid model name: must be a single token without spaces or a leading '-'.")
 		return
 	}
 	if len(s.ack.AllowedModels) > 0 {

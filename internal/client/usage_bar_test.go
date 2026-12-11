@@ -37,7 +37,7 @@ func TestFormatUsageBar_AgentsAndTruncation(t *testing.T) {
 				ExpiresAt:       &exp,
 			},
 			cols:  120,
-			wants: []string{"claude @ mahmoud", "5h 2.4%/10%", "wk 0.8%", "$0.14", "3 turns", "48m left"},
+			wants: []string{"◈ BORROWED", "claude @ mahmoud", "5h 2.4%/10%", "wk 0.8%", "$0.14", "3 turns", "48m left"},
 		},
 		{
 			name:  "codex with tokens and weekly cap",

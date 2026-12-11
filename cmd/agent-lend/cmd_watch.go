@@ -162,6 +162,9 @@ func cmdWatch(ctx context.Context, a *app, args []string) error {
 				if len(active) == 0 {
 					notice = "No active lease to revoke."
 				} else {
+					if cursor >= len(active) {
+						cursor = len(active) - 1
+					}
 					sel := active[cursor]
 					confirmRevokeID = sel.ID
 					confirmLabel = formatLentOption(sel, false)
@@ -175,9 +178,14 @@ func cmdWatch(ctx context.Context, a *app, args []string) error {
 				if ierr != nil {
 					notice = "Invite failed: " + ierr.Error()
 				} else if resp.Pair != nil {
-					tok := encodeInviteToken(resp.Pair)
-					notice = fmt.Sprintf("Invite ready (until %s) — Code: %s  |  Run: agent-lend join %s",
-						resp.Pair.ExpiresAt.Local().Format("15:04"), resp.Pair.Code, tok)
+					if resp.Pair.LAN != "" || resp.Pair.Tailscale != "" {
+						tok := encodeInviteToken(resp.Pair)
+						notice = fmt.Sprintf("Invite ready (until %s) — Code: %s  |  Run: agent-lend join %s",
+							resp.Pair.ExpiresAt.Local().Format("15:04"), resp.Pair.Code, tok)
+					} else {
+						notice = fmt.Sprintf("Invite code: %s (until %s) — no LAN/Tailscale IP detected; pass --lan and --pin %s",
+							resp.Pair.Code, resp.Pair.ExpiresAt.Local().Format("15:04"), resp.Pair.SPKIPin)
+					}
 				}
 				redraw()
 			}
@@ -204,8 +212,15 @@ func renderWatchScreen(st *service.DaemonStatus, cursor int, notice, confirmLabe
 		b.WriteString("Lender daemon status unavailable.\n")
 		return b.String()
 	}
-	fmt.Fprintf(&b, "\x1b[1magent-lend watch\x1b[0m  —  %s (%s)   \x1b[2m%s\x1b[0m\n\n",
-		sanitizeMenuText(st.Name), sanitizeMenuText(st.Addr), now.Format("15:04:05"))
+	style := func(code, text string) string {
+		if !interactive {
+			return text
+		}
+		return "\x1b[" + code + "m" + text + "\x1b[0m"
+	}
+
+	fmt.Fprintf(&b, "%s  —  %s (%s)   %s\n\n",
+		style("1", "agent-lend watch"), sanitizeMenuText(st.Name), sanitizeMenuText(st.Addr), style("2", now.Format("15:04:05")))
 
 	fhReset := ""
 	if st.FiveHourResetsAt != nil {
@@ -224,14 +239,14 @@ func renderWatchScreen(st *service.DaemonStatus, cursor int, notice, confirmLabe
 		}
 	}
 
-	b.WriteString("\x1b[1mActive Leases:\x1b[0m\n")
+	b.WriteString(style("1", "Active Leases:") + "\n")
 	if len(active) == 0 {
-		b.WriteString("  \x1b[2mNo active leases right now.\x1b[0m\n")
+		b.WriteString("  " + style("2", "No active leases right now.") + "\n")
 	} else {
 		for i, l := range active {
 			line := formatLentOption(l, false)
 			if interactive && i == cursor {
-				fmt.Fprintf(&b, "  \x1b[1;36m› %s\x1b[0m\n", line)
+				fmt.Fprintf(&b, "  %s\n", style("1;36", "› "+line))
 			} else {
 				fmt.Fprintf(&b, "    %s\n", line)
 			}
@@ -239,24 +254,24 @@ func renderWatchScreen(st *service.DaemonStatus, cursor int, notice, confirmLabe
 	}
 
 	if len(ended) > 0 {
-		b.WriteString("\n\x1b[2mRecent Ended Leases:\x1b[0m\n")
+		b.WriteString("\n" + style("2", "Recent Ended Leases:") + "\n")
 		start := 0
 		if len(ended) > 5 {
 			start = len(ended) - 5
 		}
 		for _, l := range ended[start:] {
-			fmt.Fprintf(&b, "  \x1b[2m  %s\x1b[0m\n", formatLentOption(l, false))
+			fmt.Fprintf(&b, "  %s\n", style("2", "  "+formatLentOption(l, false)))
 		}
 	}
 
 	if confirmLabel != "" {
-		fmt.Fprintf(&b, "\n\x1b[1;33mRevoke %s? Press [y] to confirm, any other key to cancel.\x1b[0m\n", confirmLabel)
+		fmt.Fprintf(&b, "\n%s\n", style("1;33", fmt.Sprintf("Revoke %s? Press [y] to confirm, any other key to cancel.", sanitizeMenuText(confirmLabel))))
 	} else if notice != "" {
-		fmt.Fprintf(&b, "\n\x1b[36m%s\x1b[0m\n", sanitizeMenuText(notice))
+		fmt.Fprintf(&b, "\n%s\n", style("36", sanitizeMenuText(notice)))
 	}
 
 	if interactive {
-		b.WriteString("\n\x1b[2m[↑/↓] select   [r] revoke selected   [i] new invite   [q] quit\x1b[0m\n")
+		b.WriteString("\n" + style("2", "[↑/↓] select   [r] revoke selected   [i] new invite   [q] quit") + "\n")
 	}
 	return b.String()
 }

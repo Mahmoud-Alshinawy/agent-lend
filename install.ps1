@@ -1,4 +1,5 @@
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $Repo = if ($env:AGENT_LEND_REPO) { $env:AGENT_LEND_REPO } else { "Mahmoud-Alshinawy/agent-lend" }
 $InstallDir = if ($env:AGENT_LEND_INSTALL_DIR) { $env:AGENT_LEND_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "agent-lend\bin" }
@@ -35,7 +36,7 @@ try {
     Invoke-WebRequest -Uri "$BaseUrl/$Archive" -OutFile $ArchivePath
     Invoke-WebRequest -Uri "$BaseUrl/checksums.txt" -OutFile $ChecksumsPath
 
-    $ExpectedLine = Get-Content $ChecksumsPath | Where-Object { $_ -match ("  " + [regex]::Escape($Archive) + "$") } | Select-Object -First 1
+    $ExpectedLine = Get-Content $ChecksumsPath | Where-Object { $_ -match ("^\s*[0-9a-fA-F]{64}\s+" + [regex]::Escape($Archive) + "$") } | Select-Object -First 1
     if (-not $ExpectedLine) {
         throw "Checksum entry for $Archive not found in checksums.txt"
     }
