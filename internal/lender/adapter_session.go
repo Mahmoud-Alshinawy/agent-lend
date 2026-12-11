@@ -225,6 +225,7 @@ func (s *chatSession) runAdapterTurn(t *chatTurn, req protocol.TurnRequest) {
 	var failed string
 	var interrupted bool
 	defer func() {
+		s.clearTurn(t)
 		if failed != "" {
 			s.send(protocol.TurnEvent{TurnID: t.id, Kind: protocol.TurnError, Text: failed, IsError: true})
 		}

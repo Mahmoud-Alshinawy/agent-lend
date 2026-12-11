@@ -70,6 +70,7 @@ type chatSession struct {
 type chatTurn struct {
 	id          string
 	done        chan struct{}
+	doneOnce    sync.Once
 	mu          sync.Mutex
 	proc        Process
 	interrupted bool
@@ -236,17 +237,24 @@ func (s *chatSession) startTurn(req protocol.TurnRequest) {
 
 	go func() {
 		defer s.turnWG.Done()
-		defer func() {
-			s.mu.Lock()
-			if s.turn == t {
-				s.turn = nil
-			}
-			delete(s.mcp, t.id)
-			s.mu.Unlock()
-			close(t.done)
-		}()
+		defer s.clearTurn(t)
 		s.runTurn(t, req)
 	}()
+}
+
+// clearTurn releases the active-turn slot and closes t.done. Calling it before
+// sending TurnEnd guarantees that a client reacting immediately to TurnEnd can
+// start the next turn without racing against turn teardown.
+func (s *chatSession) clearTurn(t *chatTurn) {
+	t.doneOnce.Do(func() {
+		s.mu.Lock()
+		if s.turn == t {
+			s.turn = nil
+		}
+		delete(s.mcp, t.id)
+		s.mu.Unlock()
+		close(t.done)
+	})
 }
 
 // mcpSlot returns the channel that hands a turn its MCP stream.
@@ -286,6 +294,7 @@ func (s *chatSession) runTurn(t *chatTurn, req protocol.TurnRequest) {
 	interrupted := false
 	failed := ""
 	defer func() {
+		s.clearTurn(t)
 		if failed != "" {
 			s.send(protocol.TurnEvent{TurnID: t.id, Kind: protocol.TurnError, Text: failed, IsError: true})
 		}
