@@ -155,6 +155,10 @@ func RunSession(ctx context.Context, c *Conn, opts SessionOptions) (SessionResul
 		res:   SessionResult{Resumed: ack.Resumed},
 		panic: make(chan any, 4),
 	}
+	if ack.ExpiresAt != nil {
+		t := *ack.ExpiresAt
+		s.usage = &protocol.TurnEvent{Kind: protocol.TurnUsage, ExpiresAt: &t}
+	}
 	if ack.Paused != nil {
 		ev := protocol.TurnEvent{Kind: protocol.TurnPaused, Text: ack.Paused.Reason, ResetsAt: ack.Paused.ResetsAt}
 		s.paused = &ev
@@ -290,6 +294,7 @@ type session struct {
 	ack   protocol.SessionOpenAck
 	res   SessionResult
 	panic chan any
+	usage *protocol.TurnEvent
 
 	r      *renderer
 	paused *protocol.TurnEvent
@@ -455,6 +460,9 @@ func (s *session) renderTurnEvent(ev protocol.TurnEvent) (ended bool) {
 		if ev.IsError {
 			r.errorLine("  ✗ " + ev.Text)
 		}
+	case protocol.TurnUsage:
+		s.usage = mergeUsage(s.usage, ev)
+		return false
 	case protocol.TurnError:
 		r.errorLine(ev.Text)
 		s.turnFailed = true

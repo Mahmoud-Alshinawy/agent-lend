@@ -64,8 +64,8 @@ func TestRun_UsageAndExitCodes(t *testing.T) {
 		wantOut  string
 		wantErr  string
 	}{
-		{name: "no args prints help", wantCode: exitOK, wantOut: "Commands:"},
-		{name: "help hides internal commands", args: []string{"help"}, wantCode: exitOK, wantOut: "request"},
+		{name: "no args prints help", wantCode: exitOK, wantOut: "Setup:"},
+		{name: "help hides internal commands", args: []string{"help"}, wantCode: exitOK, wantOut: "Borrow:"},
 		{name: "unknown command", args: []string{"frobnicate"}, wantCode: exitUsage, wantErr: `unknown command "frobnicate"`},
 		{name: "bad flag", args: []string{"status", "--bogus"}, wantCode: exitUsage, wantErr: "flag provided but not defined"},
 		{name: "command help", args: []string{"request", "-h"}, wantCode: exitOK, wantErr: "-allow-rollover"},

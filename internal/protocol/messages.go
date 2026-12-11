@@ -142,6 +142,15 @@ type LeaseStatus struct {
 	ActiveSessions      int        `json:"active_sessions,omitempty"`
 	Reason              string     `json:"reason,omitempty"`
 	UsedWeeklyPct       float64    `json:"used_weekly_pct,omitempty"`
+	WeeklyCapPct        float64    `json:"weekly_cap_pct,omitempty"`
+	UsedFiveHourPct     float64    `json:"used_five_hour_pct,omitempty"`
+	FiveHourCapPct      float64    `json:"five_hour_cap_pct,omitempty"`
+	UsedUSD             float64    `json:"used_usd,omitempty"`
+	MaxUSD              float64    `json:"max_usd,omitempty"`
+	UsedTurns           int64      `json:"used_turns,omitempty"`
+	MaxTurns            int64      `json:"max_turns,omitempty"`
+	UsedTokens          int64      `json:"used_tokens,omitempty"`
+	MaxTokens           int64      `json:"max_tokens,omitempty"`
 	FiveHourUtilization float64    `json:"five_hour_utilization,omitempty"`
 	ReservePct          int        `json:"reserve_pct,omitempty"`
 }
@@ -153,6 +162,15 @@ type LeasePause struct {
 	ResetsAt            *time.Time `json:"resets_at,omitempty"`
 	Reason              string     `json:"reason,omitempty"`
 	UsedWeeklyPct       float64    `json:"used_weekly_pct,omitempty"`
+	WeeklyCapPct        float64    `json:"weekly_cap_pct,omitempty"`
+	UsedFiveHourPct     float64    `json:"used_five_hour_pct,omitempty"`
+	FiveHourCapPct      float64    `json:"five_hour_cap_pct,omitempty"`
+	UsedUSD             float64    `json:"used_usd,omitempty"`
+	MaxUSD              float64    `json:"max_usd,omitempty"`
+	UsedTurns           int64      `json:"used_turns,omitempty"`
+	MaxTurns            int64      `json:"max_turns,omitempty"`
+	UsedTokens          int64      `json:"used_tokens,omitempty"`
+	MaxTokens           int64      `json:"max_tokens,omitempty"`
 	FiveHourUtilization float64    `json:"five_hour_utilization,omitempty"`
 	ReservePct          int        `json:"reserve_pct,omitempty"`
 }
@@ -163,6 +181,15 @@ type LeaseRevoke struct {
 	ResetsAt            *time.Time `json:"resets_at,omitempty"`
 	Reason              string     `json:"reason,omitempty"`
 	UsedWeeklyPct       float64    `json:"used_weekly_pct,omitempty"`
+	WeeklyCapPct        float64    `json:"weekly_cap_pct,omitempty"`
+	UsedFiveHourPct     float64    `json:"used_five_hour_pct,omitempty"`
+	FiveHourCapPct      float64    `json:"five_hour_cap_pct,omitempty"`
+	UsedUSD             float64    `json:"used_usd,omitempty"`
+	MaxUSD              float64    `json:"max_usd,omitempty"`
+	UsedTurns           int64      `json:"used_turns,omitempty"`
+	MaxTurns            int64      `json:"max_turns,omitempty"`
+	UsedTokens          int64      `json:"used_tokens,omitempty"`
+	MaxTokens           int64      `json:"max_tokens,omitempty"`
 	FiveHourUtilization float64    `json:"five_hour_utilization,omitempty"`
 	ReservePct          int        `json:"reserve_pct,omitempty"`
 }
@@ -202,6 +229,8 @@ type SessionOpenAck struct {
 	ConversationLost string `json:"conversation_lost,omitempty"`
 	// Paused is set when the lease is paused right now.
 	Paused *LeasePause `json:"paused,omitempty"`
+	// ExpiresAt is the lease's wall-clock expiry, if any.
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 }
 
 // SessionClose signals that a session has ended or should be closed.
@@ -259,11 +288,22 @@ type TurnEvent struct {
 	Tool    string `json:"tool,omitempty"`
 	IsError bool   `json:"is_error,omitempty"`
 	// Interrupted marks a turn_end that did not finish normally.
-	Interrupted bool       `json:"interrupted,omitempty"`
-	FiveHourPct *float64   `json:"five_hour_pct,omitempty"`
-	WeeklyPct   *float64   `json:"weekly_pct,omitempty"`
-	CostUSD     *float64   `json:"cost_usd,omitempty"`
-	ResetsAt    *time.Time `json:"resets_at,omitempty"`
+	Interrupted     bool       `json:"interrupted,omitempty"`
+	FiveHourPct     *float64   `json:"five_hour_pct,omitempty"`
+	WeeklyPct       *float64   `json:"weekly_pct,omitempty"`
+	CostUSD         *float64   `json:"cost_usd,omitempty"`
+	UsedFiveHourPct *float64   `json:"used_five_hour_pct,omitempty"`
+	FiveHourCapPct  *float64   `json:"five_hour_cap_pct,omitempty"`
+	UsedWeeklyPct   *float64   `json:"used_weekly_pct,omitempty"`
+	WeeklyCapPct    *float64   `json:"weekly_cap_pct,omitempty"`
+	UsedUSD         *float64   `json:"used_usd,omitempty"`
+	MaxUSD          *float64   `json:"max_usd,omitempty"`
+	UsedTurns       int64      `json:"used_turns,omitempty"`
+	MaxTurns        int64      `json:"max_turns,omitempty"`
+	UsedTokens      int64      `json:"used_tokens,omitempty"`
+	MaxTokens       int64      `json:"max_tokens,omitempty"`
+	ExpiresAt       *time.Time `json:"expires_at,omitempty"`
+	ResetsAt        *time.Time `json:"resets_at,omitempty"`
 }
 
 // SessionHandoff carries the record of a session that ended for good, sent

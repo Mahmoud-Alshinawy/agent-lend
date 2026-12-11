@@ -158,23 +158,51 @@ func (s *chatSession) ensureAdapterPrepared(ctx context.Context) error {
 	return nil
 }
 
-func (s *chatSession) emitSampleUsage(turnID string, sample adapters.TelemetrySample) {
-	if sample.FiveHourUsedPct == nil && sample.SevenDayUsedPct == nil && sample.TotalCostUSD == nil {
-		return
+func (s *chatSession) leaseUsageEvent(turnID string) protocol.TurnEvent {
+	ev := protocol.TurnEvent{
+		TurnID: turnID,
+		Kind:   protocol.TurnUsage,
 	}
-	var resetsAt *time.Time
+	rec, ok := s.d.quota.GetLease(s.leaseID)
+	if !ok {
+		return ev
+	}
+	fh := rec.UsedFiveHourPct
+	wk := rec.UsedWeeklyPct
+	usd := rec.UsedUSD
+	ev.UsedFiveHourPct = &fh
+	ev.UsedWeeklyPct = &wk
+	ev.UsedUSD = &usd
+	if rec.FiveHourCapPct > 0 {
+		v := rec.FiveHourCapPct
+		ev.FiveHourCapPct = &v
+	}
+	if rec.WeeklyCapPct > 0 {
+		v := rec.WeeklyCapPct
+		ev.WeeklyCapPct = &v
+	}
+	if rec.MaxUSD > 0 {
+		v := rec.MaxUSD
+		ev.MaxUSD = &v
+	}
+	ev.UsedTurns = rec.UsedTurns
+	ev.MaxTurns = rec.MaxTurns
+	ev.UsedTokens = rec.UsedInputTokens + rec.UsedOutputTokens
+	ev.MaxTokens = rec.MaxTokens
+	ev.ExpiresAt = rec.ExpiresAt
+	return ev
+}
+
+func (s *chatSession) emitSampleUsage(turnID string, sample adapters.TelemetrySample) {
+	ev := s.leaseUsageEvent(turnID)
+	ev.FiveHourPct = sample.FiveHourUsedPct
+	ev.WeeklyPct = sample.SevenDayUsedPct
+	ev.CostUSD = sample.TotalCostUSD
 	if sample.FiveHourResetsAt != nil && *sample.FiveHourResetsAt > 0 {
 		t := time.Unix(*sample.FiveHourResetsAt, 0).UTC()
-		resetsAt = &t
+		ev.ResetsAt = &t
 	}
-	s.send(protocol.TurnEvent{
-		TurnID:      turnID,
-		Kind:        protocol.TurnUsage,
-		FiveHourPct: sample.FiveHourUsedPct,
-		WeeklyPct:   sample.SevenDayUsedPct,
-		CostUSD:     sample.TotalCostUSD,
-		ResetsAt:    resetsAt,
-	})
+	s.send(ev)
 }
 
 func (s *chatSession) runAdapterTurn(t *chatTurn, req protocol.TurnRequest) {
@@ -184,6 +212,7 @@ func (s *chatSession) runAdapterTurn(t *chatTurn, req protocol.TurnRequest) {
 		if failed != "" {
 			s.send(protocol.TurnEvent{TurnID: t.id, Kind: protocol.TurnError, Text: failed, IsError: true})
 		}
+		s.send(s.leaseUsageEvent(t.id))
 		s.send(protocol.TurnEvent{TurnID: t.id, Kind: protocol.TurnEnd, Interrupted: interrupted, IsError: failed != ""})
 	}()
 

@@ -300,14 +300,15 @@ func (s *session) title() string {
 // replUI draws the input area: the pause banner (while paused) and the
 // prompt with the line being typed. It is hidden while a turn streams.
 type replUI struct {
-	s       *session
-	ed      lineEditor
-	shown   bool
-	rows    int    // screen rows the drawn area spans
-	banner  string // banner text as drawn
-	hint    string // one-off notice above the prompt (the exit hint)
-	ctrlC   bool   // Ctrl+C was pressed once at an empty prompt
-	lastCol int
+	s         *session
+	ed        lineEditor
+	shown     bool
+	rows      int    // screen rows the drawn area spans
+	banner    string // banner text as drawn
+	usageLine string // usage bar text as drawn
+	hint      string // one-off notice above the prompt (the exit hint)
+	ctrlC     bool   // Ctrl+C was pressed once at an empty prompt
+	lastCol   int
 }
 
 func (u *replUI) cols() int {
@@ -337,6 +338,10 @@ func (u *replUI) area() (string, int) {
 	}
 	if u.hint != "" {
 		addLine(u.hint, "2")
+	}
+	u.usageLine = formatUsageBar(u.s.ack.Agent, u.s.opts.PeerName, u.s.usage, u.s.opts.Now(), cols)
+	if u.usageLine != "" {
+		addLine(u.usageLine, "2")
 	}
 	lines := strings.Split(string(u.ed.buf), "\n")
 	for i, l := range lines {
@@ -396,10 +401,18 @@ func (u *replUI) redraw() {
 }
 
 func (u *replUI) refreshBanner() {
-	if !u.shown || u.s.paused == nil {
+	if !u.shown {
 		return
 	}
-	if pauseLine(u.s.paused, u.s.opts.Now()) != u.banner {
+	now := u.s.opts.Now()
+	changed := false
+	if u.s.paused != nil && pauseLine(u.s.paused, now) != u.banner {
+		changed = true
+	}
+	if formatUsageBar(u.s.ack.Agent, u.s.opts.PeerName, u.s.usage, now, u.cols()) != u.usageLine {
+		changed = true
+	}
+	if changed {
 		u.redraw()
 	}
 }
@@ -557,7 +570,31 @@ func (s *session) showStatus(ctx context.Context) {
 		s.r.line(fmt.Sprintf("  Time left: %s (until %s)", strings.TrimPrefix(countdown(st.ExpiresAt.Sub(now)), "in "), st.ExpiresAt.Local().Format("Mon 15:04")))
 	}
 	s.r.line(fmt.Sprintf("  Lender 5-hour usage: %.0f%% (the lender keeps %d%% in reserve)", st.FiveHourUtilization, st.ReservePct))
-	s.r.line(fmt.Sprintf("  Weekly quota used by this lease: %.1f%%", st.UsedWeeklyPct))
+	if st.FiveHourCapPct > 0 {
+		s.r.line(fmt.Sprintf("  5-hour quota used by this lease: %.1f%% / %.0f%%", st.UsedFiveHourPct, st.FiveHourCapPct))
+	} else if st.UsedFiveHourPct > 0 {
+		s.r.line(fmt.Sprintf("  5-hour quota used by this lease: %.1f%%", st.UsedFiveHourPct))
+	}
+	if st.WeeklyCapPct > 0 {
+		s.r.line(fmt.Sprintf("  Weekly quota used by this lease: %.1f%% / %.0f%%", st.UsedWeeklyPct, st.WeeklyCapPct))
+	} else {
+		s.r.line(fmt.Sprintf("  Weekly quota used by this lease: %.1f%%", st.UsedWeeklyPct))
+	}
+	if st.MaxUSD > 0 {
+		s.r.line(fmt.Sprintf("  Cost used by this lease: $%.2f / $%.2f", st.UsedUSD, st.MaxUSD))
+	} else if st.UsedUSD > 0 {
+		s.r.line(fmt.Sprintf("  Cost used by this lease: $%.2f", st.UsedUSD))
+	}
+	if st.MaxTokens > 0 {
+		s.r.line(fmt.Sprintf("  Tokens used: %s / %s", formatCompactTokens(st.UsedTokens), formatCompactTokens(st.MaxTokens)))
+	} else if st.UsedTokens > 0 {
+		s.r.line(fmt.Sprintf("  Tokens used: %s", formatCompactTokens(st.UsedTokens)))
+	}
+	if st.MaxTurns > 0 {
+		s.r.line(fmt.Sprintf("  Turns used: %d / %d", st.UsedTurns, st.MaxTurns))
+	} else if st.UsedTurns > 0 {
+		s.r.line(fmt.Sprintf("  Turns used: %d", st.UsedTurns))
+	}
 	if s.paused != nil {
 		s.r.notice("  " + pauseLine(s.paused, now))
 	}

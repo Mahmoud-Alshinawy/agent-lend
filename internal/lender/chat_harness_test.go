@@ -408,7 +408,7 @@ func (cc *chatClient) runTurn(prompt string) (string, protocol.TurnEvent, []prot
 	evs := cc.untilKind(protocol.TurnEnd)
 	var text strings.Builder
 	for _, ev := range evs {
-		if ev.TurnID != id && ev.Kind != protocol.TurnPaused && ev.Kind != protocol.TurnResumed {
+		if ev.TurnID != id && ev.Kind != protocol.TurnPaused && ev.Kind != protocol.TurnResumed && ev.Kind != protocol.TurnUsage {
 			cc.bc.h.t.Fatalf("event for turn %q during %q: %+v", ev.TurnID, id, ev)
 		}
 		if ev.Kind == protocol.TurnTextDelta {

@@ -207,6 +207,7 @@ func cmdRequest(ctx context.Context, a *app, args []string) error {
 		LeaseID:   approval.LeaseID,
 		PeerID:    env.peer.ID,
 		PeerName:  env.peer.Name,
+		Agent:     canonicalAgent(approval.Agent),
 		GrantedAt: time.Now().UTC(),
 		ExpiresAt: approval.ExpiresAt,
 	}); err != nil {

@@ -614,6 +614,7 @@ func (pc *peerConn) handleSessionOpen(env protocol.Envelope) {
 		Chat:             true,
 		Resumed:          resumed,
 		ConversationLost: lost,
+		ExpiresAt:        rec.ExpiresAt,
 	}
 	if rec.State == protocol.LeasePaused {
 		ack.Paused = &protocol.LeasePause{

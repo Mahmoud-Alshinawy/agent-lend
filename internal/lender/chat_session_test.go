@@ -102,7 +102,13 @@ func TestChat_RejectsOversizedAndOverlappingTurns(t *testing.T) {
 
 	_ = cc.codec.WriteMessage(protocol.MsgTurnRequest, "", protocol.TurnRequest{SessionID: "sess-a", TurnID: "big", Prompt: strings.Repeat("x", protocol.MaxPromptBytes+1)})
 	evs := cc.untilKind(protocol.TurnEnd)
-	if evs[0].Kind != protocol.TurnError || !strings.Contains(evs[0].Text, "too long") {
+	hasTooLong := false
+	for _, ev := range evs {
+		if ev.Kind == protocol.TurnError && strings.Contains(ev.Text, "too long") {
+			hasTooLong = true
+		}
+	}
+	if !hasTooLong {
 		t.Errorf("oversized turn events = %+v", evs)
 	}
 

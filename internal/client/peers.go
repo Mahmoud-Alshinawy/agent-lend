@@ -138,11 +138,24 @@ type BorrowedLease struct {
 	LeaseID   string     `json:"lease_id"`
 	PeerID    string     `json:"peer_id"`
 	PeerName  string     `json:"peer_name"`
+	Agent     string     `json:"agent,omitempty"`
 	GrantedAt time.Time  `json:"granted_at"`
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 	// SessionID is the session `agent-lend open` re-attaches to, so the
 	// conversation carries on after a disconnect or a lender restart.
 	SessionID string `json:"session_id,omitempty"`
+}
+
+// EffectiveAgent returns the canonical agent name for this lease (defaulting to "claude").
+func (l BorrowedLease) EffectiveAgent() string {
+	a := strings.ToLower(strings.TrimSpace(l.Agent))
+	if a == "" {
+		return "claude"
+	}
+	if a == "antigravity" {
+		return "agy"
+	}
+	return a
 }
 
 // Expired reports whether the lease's wall-clock deadline has passed.
@@ -252,4 +265,35 @@ func (b *LeaseBook) Find(leaseID string) (BorrowedLease, bool, error) {
 		}
 	}
 	return BorrowedLease{}, false, nil
+}
+
+// LatestForAgent returns the newest non-expired lease for peerID and agent.
+func (b *LeaseBook) LatestForAgent(peerID, agent string) (BorrowedLease, bool, error) {
+	wantAgent := strings.ToLower(strings.TrimSpace(agent))
+	if wantAgent == "" {
+		wantAgent = "claude"
+	}
+	if wantAgent == "antigravity" {
+		wantAgent = "agy"
+	}
+	all, err := b.List()
+	if err != nil {
+		return BorrowedLease{}, false, err
+	}
+	now := time.Now().UTC()
+	var best BorrowedLease
+	found := false
+	for _, l := range all {
+		if peerID != "" && l.PeerID != peerID {
+			continue
+		}
+		if l.EffectiveAgent() != wantAgent || l.Expired(now) {
+			continue
+		}
+		if !found || l.GrantedAt.After(best.GrantedAt) {
+			best = l
+			found = true
+		}
+	}
+	return best, found, nil
 }

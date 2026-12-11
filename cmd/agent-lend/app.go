@@ -63,6 +63,8 @@ func newApp(s streams) *app {
 
 type command struct {
 	name    string
+	aliases []string
+	group   string
 	args    string
 	summary string
 	hidden  bool
@@ -71,18 +73,26 @@ type command struct {
 
 func commands() []command {
 	return []command{
-		{name: "init", summary: "Set up this machine (4 questions)", run: cmdInit},
-		{name: "pair", summary: "Lender: create a one-time code for a borrower to join", run: cmdPair},
-		{name: "join", args: "[code]", summary: "Borrower: pair with a lender", run: cmdJoin},
-		{name: "request", summary: "Borrower: request a lease and open an agent chat", run: cmdRequest},
-		{name: "open", summary: "Borrower: open another terminal on an active lease", run: cmdOpen},
-		{name: "release", args: "[lease-id]", summary: "Borrower: end a lease early", run: cmdRelease},
-		{name: "revoke", args: "<lease-id>", summary: "Lender: end a borrower's lease now", run: cmdRevoke},
-		{name: "status", summary: "Show leases you hold and lend", run: cmdStatus},
-		{name: "config", args: "get|set <key> [value]", summary: "Read or change a setting", run: cmdConfig},
-		{name: "service", args: "install|uninstall|status", summary: "Manage the auto-start lender daemon", run: cmdService},
-		{name: "doctor", summary: "Check this machine for problems", run: cmdDoctor},
-		{name: "daemon", summary: "Run the lender daemon in the foreground", run: cmdDaemon},
+		{name: "init", group: "Setup", summary: "Set up this machine (4 questions)", run: cmdInit},
+		{name: "config", group: "Setup", args: "get|set <key> [value]", summary: "Read or change a setting", run: cmdConfig},
+		{name: "doctor", group: "Setup", summary: "Check this machine for problems", run: cmdDoctor},
+		{name: "service", group: "Setup", args: "install|uninstall|status", summary: "Manage the auto-start lender daemon", run: cmdService},
+
+		{name: "lend", group: "Lend", summary: "Start the lender daemon in the foreground", run: cmdLend},
+		{name: "invite", aliases: []string{"pair"}, group: "Lend", summary: "Create a one-time code for a borrower to join", run: cmdPair},
+		{name: "stop", group: "Lend", args: "[lease-id]", summary: "End a borrowed or lent lease", run: cmdStop},
+		{name: "status", group: "Lend", summary: "Show leases you hold and lend", run: cmdStatus},
+
+		{name: "join", group: "Borrow", args: "[code]", summary: "Pair with a lender", run: cmdJoin},
+		{name: "use", aliases: []string{"borrow"}, group: "Borrow", args: "[agent] [prompt]", summary: "Start or resume a borrowed agent chat", run: cmdUse},
+
+		// Backward-compatible aliases (hidden from grouped help, still runnable).
+		{name: "daemon", hidden: true, summary: "Run the lender daemon in the foreground", run: cmdDaemon},
+		{name: "request", hidden: true, summary: "Request a new lease and open a chat", run: cmdRequest},
+		{name: "open", hidden: true, summary: "Open another chat on an active lease", run: cmdOpen},
+		{name: "release", hidden: true, args: "[lease-id]", summary: "Borrower: end a lease early", run: cmdRelease},
+		{name: "revoke", hidden: true, args: "<lease-id>", summary: "Lender: end a borrower's lease now", run: cmdRevoke},
+
 		{name: "version", summary: "Print the version", run: cmdVersion},
 		{name: "_mcp-bridge", hidden: true, run: cmdMCPBridge},
 		{name: "_agy-hook", hidden: true, run: cmdAgyHook},
@@ -104,13 +114,26 @@ func (a *app) run(ctx context.Context, args []string) int {
 		args[0] = "version"
 	}
 	for _, c := range commands() {
-		if c.name != args[0] {
+		matched := c.name == args[0]
+		if !matched {
+			for _, alias := range c.aliases {
+				if alias == args[0] {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
 			continue
 		}
 		err := c.run(ctx, a, args[1:])
 		return a.exitCode(ctx, err)
 	}
-	fmt.Fprintf(a.err, "agent-lend: unknown command %q\n\n", args[0])
+	fmt.Fprintf(a.err, "agent-lend: unknown command %q\n", args[0])
+	if sug := suggestCommand(args[0]); sug != "" {
+		fmt.Fprintf(a.err, "\nDid you mean '%s'?\n", sug)
+	}
+	fmt.Fprintln(a.err)
 	a.usage(a.err)
 	return exitUsage
 }
@@ -118,13 +141,23 @@ func (a *app) run(ctx context.Context, args []string) int {
 func (a *app) usage(w io.Writer) {
 	fmt.Fprintln(w, "Usage: agent-lend <command> [flags]")
 	fmt.Fprintln(w)
-	fmt.Fprintln(w, "Commands:")
-	for _, c := range commands() {
-		if c.hidden {
-			continue
-		}
-		fmt.Fprintf(w, "  %-9s %s\n", c.name, c.summary)
-	}
+	fmt.Fprintln(w, "Setup:")
+	fmt.Fprintln(w, "  init       Set up this machine (4 questions)")
+	fmt.Fprintln(w, "  config     Read or change a setting")
+	fmt.Fprintln(w, "  doctor     Check this machine for problems")
+	fmt.Fprintln(w, "  service    Manage the auto-start lender daemon")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Lend:")
+	fmt.Fprintln(w, "  lend       Start the lender daemon in the foreground")
+	fmt.Fprintln(w, "  invite     Create a one-time code for a borrower to join")
+	fmt.Fprintln(w, "  stop       End a borrowed or lent lease")
+	fmt.Fprintln(w, "  status     Show leases you hold and lend")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Borrow:")
+	fmt.Fprintln(w, "  join       Pair with a lender")
+	fmt.Fprintln(w, "  use        Start or resume a borrowed agent chat")
+	fmt.Fprintln(w, "  stop       End a borrowed or lent lease")
+	fmt.Fprintln(w, "  status     Show leases you hold and lend")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Run `agent-lend <command> -h` for a command's flags.")
 }

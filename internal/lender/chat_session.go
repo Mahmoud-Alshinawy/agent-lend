@@ -133,8 +133,11 @@ func (s *chatSession) attach(stream io.ReadWriteCloser) bool {
 	s.mu.Unlock()
 	close(s.attached)
 
-	if rec, ok := s.d.quota.GetLease(s.leaseID); ok && rec.State == protocol.LeasePaused {
-		s.setPaused(pauseEvent(s.id, rec.PauseCause, timeOrNil(rec.FiveHourResetsAt)))
+	if rec, ok := s.d.quota.GetLease(s.leaseID); ok {
+		if rec.State == protocol.LeasePaused {
+			s.setPaused(pauseEvent(s.id, rec.PauseCause, timeOrNil(rec.FiveHourResetsAt)))
+		}
+		s.send(s.leaseUsageEvent(""))
 	}
 	s.d.wg.Add(1)
 	go func() {
@@ -283,6 +286,7 @@ func (s *chatSession) runTurn(t *chatTurn, req protocol.TurnRequest) {
 		if failed != "" {
 			s.send(protocol.TurnEvent{TurnID: t.id, Kind: protocol.TurnError, Text: failed, IsError: true})
 		}
+		s.send(s.leaseUsageEvent(t.id))
 		s.send(protocol.TurnEvent{TurnID: t.id, Kind: protocol.TurnEnd, Interrupted: interrupted, IsError: failed != ""})
 	}()
 
