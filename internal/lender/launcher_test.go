@@ -52,7 +52,8 @@ func (f *fakePlatform) CreateEphemeralDir(prefix string) (*platform.EphemeralDir
 		return nil, err
 	}
 	_ = os.Chmod(dir, 0o700)
-	return &platform.EphemeralDir{Path: dir, InRAM: true}, nil
+	// InRAM false keeps the stale-workspace sweep out of the real temp dir.
+	return &platform.EphemeralDir{Path: dir}, nil
 }
 
 type mockPTYProcess struct {

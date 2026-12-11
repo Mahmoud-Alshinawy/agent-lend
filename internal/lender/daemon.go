@@ -62,6 +62,8 @@ type Daemon struct {
 	started     bool
 	stopped     bool
 	stopCh      chan struct{}
+	stopDone    chan struct{} // closed once the first Stop finishes
+	stopErr     error
 	workspaces  map[string]*LeaseWorkspace
 	leaseGates  map[string]*CutoffGate
 	sessions    map[string]*activeSession
@@ -179,6 +181,7 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 		unauthSem:        make(chan struct{}, maxUnauth),
 		peers:            peers,
 		stopCh:           make(chan struct{}),
+		stopDone:         make(chan struct{}),
 		workspaces:       make(map[string]*LeaseWorkspace),
 		leaseGates:       make(map[string]*CutoffGate),
 		sessions:         make(map[string]*activeSession),
@@ -203,6 +206,9 @@ func (d *Daemon) Start(ctx context.Context) error {
 		d.mu.Unlock()
 		return errors.New("daemon already started")
 	}
+	// Wipe workspaces (and their credential links) left by a daemon that was
+	// killed. Ones whose owning daemon is still running are left alone.
+	sweepStaleWorkspaces(ephemeralBaseDirs(d.plat), time.Now())
 	rawLn, err := net.Listen("tcp", d.cfg.ListenAddr)
 	if err != nil {
 		d.mu.Unlock()
@@ -265,7 +271,10 @@ func (d *Daemon) Stop() error {
 	d.mu.Lock()
 	if d.stopped {
 		d.mu.Unlock()
-		return nil
+		// Start's context watcher and the caller can both call Stop; wait for
+		// the first so the process does not exit before workspaces are wiped.
+		<-d.stopDone
+		return d.stopErr
 	}
 	d.stopped = true
 	close(d.stopCh)
@@ -274,11 +283,6 @@ func (d *Daemon) Stop() error {
 	sessions := make([]*activeSession, 0, len(d.sessions))
 	for _, s := range d.sessions {
 		sessions = append(sessions, s)
-	}
-	workspaces := make([]*LeaseWorkspace, 0, len(d.workspaces))
-	for id, ws := range d.workspaces {
-		workspaces = append(workspaces, ws)
-		delete(d.workspaces, id)
 	}
 	var clients []*peerConn
 	for _, list := range d.peerClients {
@@ -298,9 +302,19 @@ func (d *Daemon) Stop() error {
 	}
 	d.wg.Wait()
 
-	for _, ws := range workspaces {
-		_ = ws.Cleanup()
+	// Leases outlive the daemon in leases.json, but their workspaces must not.
+	d.mu.Lock()
+	leaseIDs := make([]string, 0, len(d.workspaces))
+	for id := range d.workspaces {
+		leaseIDs = append(leaseIDs, id)
 	}
+	d.mu.Unlock()
+	for _, id := range leaseIDs {
+		d.cleanupLeaseWorkspace(id)
+	}
+
+	d.stopErr = lnErr
+	close(d.stopDone)
 	return lnErr
 }
 
@@ -435,6 +449,12 @@ func (d *Daemon) getOrCreateLeaseWorkspace(lease LeaseRecord) (*LeaseWorkspace, 
 	}
 
 	d.mu.Lock()
+	if d.stopped {
+		// Stop may already have swept d.workspaces; do not leave this one behind.
+		d.mu.Unlock()
+		_ = ws.Cleanup()
+		return nil, errors.New("lender daemon is shutting down")
+	}
 	if existing, ok := d.workspaces[lease.ID]; ok {
 		d.mu.Unlock()
 		_ = ws.Cleanup()

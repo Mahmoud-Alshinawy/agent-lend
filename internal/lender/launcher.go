@@ -152,6 +152,10 @@ func (l *Launcher) PrepareLeaseWorkspace(leaseID string, private bool) (*LeaseWo
 	if err != nil {
 		return nil, fmt.Errorf("create ephemeral lease dir: %w", err)
 	}
+	if err := writeWorkspaceOwner(dir.Path); err != nil {
+		_ = dir.Cleanup()
+		return nil, fmt.Errorf("mark lease dir owner: %w", err)
+	}
 	if l.credentialsDir != "" {
 		src := filepath.Join(l.credentialsDir, ".credentials.json")
 		if info, err := os.Stat(src); err == nil && !info.IsDir() {
