@@ -1,0 +1,128 @@
+package config
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestDuration_JSON(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		input   string
+		want    time.Duration
+		wantErr bool
+	}{
+		{name: "string minutes", input: `"30m"`, want: 30 * time.Minute},
+		{name: "string hours", input: `"2h15m"`, want: 2*time.Hour + 15*time.Minute},
+		{name: "integer nanoseconds", input: `5000000000`, want: 5 * time.Second},
+		{name: "null", input: `null`, want: 0},
+		{name: "invalid string", input: `"not-a-duration"`, wantErr: true},
+		{name: "invalid type", input: `{"a":1}`, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var d Duration
+			err := json.Unmarshal([]byte(tt.input), &d)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("Unmarshal(%s) error = %v, wantErr %v", tt.input, err, tt.wantErr)
+			}
+			if !tt.wantErr && d.Std() != tt.want {
+				t.Errorf("got %v, want %v", d.Std(), tt.want)
+			}
+		})
+	}
+
+	raw, err := json.Marshal(DurationOf(45 * time.Minute))
+	if err != nil {
+		t.Fatalf("Marshal() error = %v", err)
+	}
+	if string(raw) != `"45m0s"` {
+		t.Errorf("Marshal() = %s, want %q", raw, `"45m0s"`)
+	}
+}
+
+func TestLenderConfig_ValidateAndPersist(t *testing.T) {
+	t.Parallel()
+
+	def := DefaultLenderConfig()
+	if def.ListenAddr != DefaultListenAddr {
+		t.Errorf("ListenAddr = %q, want %q", def.ListenAddr, DefaultListenAddr)
+	}
+	if def.ReservePct != 25 {
+		t.Errorf("ReservePct = %d, want 25", def.ReservePct)
+	}
+	if def.MaxConcurrentSessions != 2 {
+		t.Errorf("MaxConcurrentSessions = %d, want 2", def.MaxConcurrentSessions)
+	}
+
+	path := filepath.Join(t.TempDir(), "lender.json")
+	def.AllowedModels = []string{"claude-sonnet-4-6"}
+	if err := SaveLenderConfig(path, def); err != nil {
+		t.Fatalf("SaveLenderConfig() error = %v", err)
+	}
+
+	loaded, err := LoadLenderConfig(path)
+	if err != nil {
+		t.Fatalf("LoadLenderConfig() error = %v", err)
+	}
+	if loaded.ListenAddr != def.ListenAddr || loaded.ReservePct != def.ReservePct || loaded.MaxConcurrentSessions != def.MaxConcurrentSessions {
+		t.Errorf("loaded = %+v, want %+v", loaded, def)
+	}
+
+	invalidCases := []struct {
+		name   string
+		mutate func(*LenderConfig)
+	}{
+		{"empty listen addr", func(c *LenderConfig) { c.ListenAddr = "" }},
+		{"negative reserve pct", func(c *LenderConfig) { c.ReservePct = -1 }},
+		{"over 100 reserve pct", func(c *LenderConfig) { c.ReservePct = 101 }},
+		{"zero sessions", func(c *LenderConfig) { c.MaxConcurrentSessions = 0 }},
+		{"max lease less than default", func(c *LenderConfig) { c.MaxLeaseDuration = DurationOf(time.Minute) }},
+		{"zero approval timeout", func(c *LenderConfig) { c.ApprovalTimeout = DurationOf(0) }},
+		{"empty claude binary", func(c *LenderConfig) { c.ClaudeBinary = "" }},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := DefaultLenderConfig()
+			tc.mutate(&cfg)
+			if err := cfg.Validate(); err == nil {
+				t.Errorf("Validate() succeeded for %s, want error", tc.name)
+			}
+		})
+	}
+}
+
+func TestBorrowerConfig_ValidateAndPersist(t *testing.T) {
+	t.Parallel()
+
+	def := DefaultBorrowerConfig()
+	def.DefaultPeer = "home-desktop"
+	def.PreferTailscale = true
+
+	path := filepath.Join(t.TempDir(), "borrower.json")
+	if err := SaveBorrowerConfig(path, def); err != nil {
+		t.Fatalf("SaveBorrowerConfig() error = %v", err)
+	}
+
+	loaded, err := LoadBorrowerConfig(path)
+	if err != nil {
+		t.Fatalf("LoadBorrowerConfig() error = %v", err)
+	}
+	if loaded.DefaultPeer != def.DefaultPeer || loaded.PreferTailscale != def.PreferTailscale {
+		t.Errorf("loaded = %+v, want %+v", loaded, def)
+	}
+
+	bad := DefaultBorrowerConfig()
+	bad.ConnectTimeout = DurationOf(0)
+	if err := bad.Validate(); err == nil {
+		t.Error("Validate() succeeded with zero ConnectTimeout, want error")
+	}
+}

@@ -1,0 +1,186 @@
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"time"
+)
+
+const (
+	DefaultListenAddr            = ":7433"
+	DefaultReservePct            = 25
+	DefaultMaxConcurrentSessions = 2
+	DefaultClaudeBinary          = "claude"
+)
+
+// Duration wraps time.Duration for human-readable JSON encoding (e.g. "30m0s").
+type Duration struct {
+	time.Duration
+}
+
+// DurationOf constructs a Duration from a standard time.Duration.
+func DurationOf(d time.Duration) Duration {
+	return Duration{Duration: d}
+}
+
+// Std returns the underlying time.Duration.
+func (d Duration) Std() time.Duration {
+	return d.Duration
+}
+
+// MarshalJSON encodes Duration as a Go duration string.
+func (d Duration) MarshalJSON() ([]byte, error) {
+	return json.Marshal(d.Duration.String())
+}
+
+// UnmarshalJSON decodes either a Go duration string (e.g. "30m") or integer nanoseconds.
+func (d *Duration) UnmarshalJSON(b []byte) error {
+	if string(b) == "null" {
+		d.Duration = 0
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(b, &s); err == nil {
+		parsed, err := time.ParseDuration(s)
+		if err != nil {
+			return fmt.Errorf("invalid duration %q: %w", s, err)
+		}
+		d.Duration = parsed
+		return nil
+	}
+	var ns int64
+	if err := json.Unmarshal(b, &ns); err == nil {
+		d.Duration = time.Duration(ns)
+		return nil
+	}
+	return fmt.Errorf("duration must be a string or integer nanoseconds, got %s", string(b))
+}
+
+// LenderConfig configures the lender daemon.
+type LenderConfig struct {
+	ListenAddr            string   `json:"listen_addr"`
+	DisplayName           string   `json:"display_name,omitempty"`
+	ReservePct            int      `json:"reserve_pct"`
+	MaxConcurrentSessions int      `json:"max_concurrent_sessions"`
+	DefaultLeaseDuration  Duration `json:"default_lease_duration"`
+	MaxLeaseDuration      Duration `json:"max_lease_duration"`
+	ApprovalTimeout       Duration `json:"approval_timeout"`
+	ClaudeBinary          string   `json:"claude_binary"`
+	AutoApproveTrusted    bool     `json:"auto_approve_trusted"`
+	AllowedModels         []string `json:"allowed_models,omitempty"`
+}
+
+// DefaultLenderConfig returns a LenderConfig populated with safe defaults.
+func DefaultLenderConfig() LenderConfig {
+	host, _ := os.Hostname()
+	return LenderConfig{
+		ListenAddr:            DefaultListenAddr,
+		DisplayName:           host,
+		ReservePct:            DefaultReservePct,
+		MaxConcurrentSessions: DefaultMaxConcurrentSessions,
+		DefaultLeaseDuration:  DurationOf(2 * time.Hour),
+		MaxLeaseDuration:      DurationOf(24 * time.Hour),
+		ApprovalTimeout:       DurationOf(60 * time.Second),
+		ClaudeBinary:          DefaultClaudeBinary,
+		AutoApproveTrusted:    false,
+	}
+}
+
+// Validate checks LenderConfig invariants.
+func (c LenderConfig) Validate() error {
+	if c.ListenAddr == "" {
+		return errors.New("listen_addr must not be empty")
+	}
+	if c.ReservePct < 0 || c.ReservePct > 100 {
+		return fmt.Errorf("reserve_pct must be between 0 and 100, got %d", c.ReservePct)
+	}
+	if c.MaxConcurrentSessions < 1 {
+		return fmt.Errorf("max_concurrent_sessions must be >= 1, got %d", c.MaxConcurrentSessions)
+	}
+	if c.DefaultLeaseDuration.Duration <= 0 {
+		return errors.New("default_lease_duration must be > 0")
+	}
+	if c.MaxLeaseDuration.Duration < c.DefaultLeaseDuration.Duration {
+		return errors.New("max_lease_duration must be >= default_lease_duration")
+	}
+	if c.ApprovalTimeout.Duration <= 0 {
+		return errors.New("approval_timeout must be > 0")
+	}
+	if c.ClaudeBinary == "" {
+		return errors.New("claude_binary must not be empty")
+	}
+	return nil
+}
+
+// LoadLenderConfig loads LenderConfig from path, applying defaults for omitted fields.
+func LoadLenderConfig(path string) (LenderConfig, error) {
+	cfg := DefaultLenderConfig()
+	if err := ReadJSON(path, &cfg); err != nil {
+		return LenderConfig{}, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return LenderConfig{}, fmt.Errorf("invalid lender config: %w", err)
+	}
+	return cfg, nil
+}
+
+// SaveLenderConfig validates and atomically writes LenderConfig with 0600 permissions.
+func SaveLenderConfig(path string, cfg LenderConfig) error {
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("invalid lender config: %w", err)
+	}
+	return WriteJSONAtomic(path, cfg)
+}
+
+// BorrowerConfig configures the borrower CLI/client.
+type BorrowerConfig struct {
+	DisplayName          string   `json:"display_name,omitempty"`
+	DefaultPeer          string   `json:"default_peer,omitempty"`
+	ConnectTimeout       Duration `json:"connect_timeout"`
+	DefaultLeaseDuration Duration `json:"default_lease_duration"`
+	PreferTailscale      bool     `json:"prefer_tailscale"`
+}
+
+// DefaultBorrowerConfig returns a BorrowerConfig populated with safe defaults.
+func DefaultBorrowerConfig() BorrowerConfig {
+	host, _ := os.Hostname()
+	return BorrowerConfig{
+		DisplayName:          host,
+		ConnectTimeout:       DurationOf(10 * time.Second),
+		DefaultLeaseDuration: DurationOf(1 * time.Hour),
+		PreferTailscale:      false,
+	}
+}
+
+// Validate checks BorrowerConfig invariants.
+func (c BorrowerConfig) Validate() error {
+	if c.ConnectTimeout.Duration <= 0 {
+		return errors.New("connect_timeout must be > 0")
+	}
+	if c.DefaultLeaseDuration.Duration <= 0 {
+		return errors.New("default_lease_duration must be > 0")
+	}
+	return nil
+}
+
+// LoadBorrowerConfig loads BorrowerConfig from path, applying defaults for omitted fields.
+func LoadBorrowerConfig(path string) (BorrowerConfig, error) {
+	cfg := DefaultBorrowerConfig()
+	if err := ReadJSON(path, &cfg); err != nil {
+		return BorrowerConfig{}, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return BorrowerConfig{}, fmt.Errorf("invalid borrower config: %w", err)
+	}
+	return cfg, nil
+}
+
+// SaveBorrowerConfig validates and atomically writes BorrowerConfig with 0600 permissions.
+func SaveBorrowerConfig(path string, cfg BorrowerConfig) error {
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("invalid borrower config: %w", err)
+	}
+	return WriteJSONAtomic(path, cfg)
+}

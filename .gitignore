@@ -1,0 +1,20 @@
+# Documentation (keep only README.md)
+*.md
+!README.md
+
+# Go build & test artifacts
+/agent-lend
+/agent-lend.exe
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# OS / editor noise
+.DS_Store
+Thumbs.db

@@ -1,0 +1,186 @@
+//go:build linux
+
+package platform
+
+import (
+	"context"
+	"errors"
+	"os"
+	"slices"
+	"testing"
+	"time"
+)
+
+func TestLinuxPlatform_RequestApprovalFallbackAndThreeButtons(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		available   []string
+		req         ApprovalRequest
+		run         linuxCmdRunner
+		wantOutcome ApprovalOutcome
+		wantBackend string
+		wantErr     error
+	}{
+		{
+			name:      "notify-send approve once",
+			available: []string{"notify-send"},
+			req:       ApprovalRequest{Title: "Run command", Body: "git status"},
+			run: func(_ context.Context, name string, args ...string) linuxCmdResult {
+				return linuxCmdResult{stdout: "approve", exitCode: 0}
+			},
+			wantOutcome: ApprovedOnce,
+			wantBackend: "notify-send",
+		},
+		{
+			name:      "notify-send allow always 3-button",
+			available: []string{"notify-send"},
+			req: ApprovalRequest{
+				Title:            "Run command",
+				Body:             "go test ./...",
+				ApproveLabel:     "Allow Once",
+				AllowAlwaysLabel: "Always Allow go test",
+				DenyLabel:        "Deny",
+			},
+			run: func(_ context.Context, name string, args ...string) linuxCmdResult {
+				if !slices.Contains(args, "--action=allow_always=Always Allow go test") {
+					t.Errorf("missing allow_always action in args: %v", args)
+				}
+				return linuxCmdResult{stdout: "allow_always", exitCode: 0}
+			},
+			wantOutcome: ApprovedAlways,
+			wantBackend: "notify-send",
+		},
+		{
+			name:      "notify-send unsupported falls back to kdialog 3-button always",
+			available: []string{"notify-send", "kdialog"},
+			req: ApprovalRequest{
+				Title:            "Run command",
+				Body:             "npm test",
+				AllowAlwaysLabel: "Always Allow npm",
+			},
+			run: func(_ context.Context, name string, args ...string) linuxCmdResult {
+				if name == "/bin/notify-send" {
+					return linuxCmdResult{exitCode: 1, err: errors.New("unknown option --action")}
+				}
+				if !slices.Contains(args, "--yesnocancel") {
+					t.Errorf("expected --yesnocancel for 3-button kdialog, got %v", args)
+				}
+				return linuxCmdResult{exitCode: 1}
+			},
+			wantOutcome: ApprovedAlways,
+			wantBackend: "kdialog",
+		},
+		{
+			name:      "kdialog 2-button deny",
+			available: []string{"kdialog"},
+			req:       ApprovalRequest{Title: "Approve lease", Body: "1h"},
+			run: func(_ context.Context, name string, args ...string) linuxCmdResult {
+				return linuxCmdResult{exitCode: 1}
+			},
+			wantOutcome: Denied,
+			wantBackend: "kdialog",
+		},
+		{
+			name:      "zenity 3-button extra button returns ApprovedAlways",
+			available: []string{"zenity"},
+			req: ApprovalRequest{
+				Title:            "Run command",
+				Body:             "cargo test",
+				AllowAlwaysLabel: "Always Allow cargo",
+			},
+			run: func(_ context.Context, name string, args ...string) linuxCmdResult {
+				return linuxCmdResult{stdout: "Always Allow cargo", exitCode: 1}
+			},
+			wantOutcome: ApprovedAlways,
+			wantBackend: "zenity",
+		},
+		{
+			name:      "zenity exit code 5 returns TimedOut",
+			available: []string{"zenity"},
+			req:       ApprovalRequest{Title: "Approve lease", Body: "1h", Timeout: 5 * time.Second},
+			run: func(_ context.Context, name string, args ...string) linuxCmdResult {
+				return linuxCmdResult{exitCode: 5}
+			},
+			wantOutcome: TimedOut,
+			wantBackend: "zenity",
+		},
+		{
+			name:      "no backend returns ErrNoApprovalBackend",
+			available: nil,
+			req:       ApprovalRequest{Title: "Approve lease", Body: "1h"},
+			run:       func(_ context.Context, _ string, _ ...string) linuxCmdResult { return linuxCmdResult{} },
+			wantErr:   ErrNoApprovalBackend,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			p := &linuxPlatform{
+				lookPath: func(bin string) (string, error) {
+					if slices.Contains(tt.available, bin) {
+						return "/bin/" + bin, nil
+					}
+					return "", errors.New("not found")
+				},
+				run:    tt.run,
+				shmDir: t.TempDir(),
+			}
+
+			got, err := p.RequestApproval(context.Background(), tt.req)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("RequestApproval() error = %v, want %v", err, tt.wantErr)
+			}
+			if tt.wantErr != nil {
+				return
+			}
+			if got.Outcome != tt.wantOutcome || got.Backend != tt.wantBackend {
+				t.Errorf("got %+v, want {Outcome:%s Backend:%s}", got, tt.wantOutcome, tt.wantBackend)
+			}
+		})
+	}
+}
+
+func TestLinuxPlatform_NotifyAndEphemeralFallback(t *testing.T) {
+	t.Parallel()
+
+	var gotArgs []string
+	p := &linuxPlatform{
+		lookPath: func(bin string) (string, error) {
+			if bin == "notify-send" {
+				return "/usr/bin/notify-send", nil
+			}
+			return "", errors.New("not found")
+		},
+		run: func(_ context.Context, _ string, args ...string) linuxCmdResult {
+			gotArgs = args
+			return linuxCmdResult{exitCode: 0}
+		},
+		shmDir: "/nonexistent-shm-dir-for-test",
+	}
+
+	if err := p.Notify(context.Background(), Notification{
+		Title:   "Lease paused",
+		Body:    "Reserve limit reached",
+		Urgency: UrgencyCritical,
+	}); err != nil {
+		t.Fatalf("Notify() error = %v", err)
+	}
+	if !slices.Contains(gotArgs, "--urgency=critical") {
+		t.Errorf("Notify args = %v, expected --urgency=critical", gotArgs)
+	}
+
+	dir, err := p.CreateEphemeralDir("fallback")
+	if err != nil {
+		t.Fatalf("CreateEphemeralDir() error = %v", err)
+	}
+	defer dir.Cleanup()
+	if dir.InRAM {
+		t.Error("expected InRAM = false when shmDir is unavailable")
+	}
+	if _, err := os.Stat(dir.Path); err != nil {
+		t.Fatalf("stat fallback dir: %v", err)
+	}
+}
