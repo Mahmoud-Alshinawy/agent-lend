@@ -108,6 +108,12 @@ func TestFormatUsageBar_AgentsAndTruncation(t *testing.T) {
 	if !strings.HasSuffix(narrow, "…") {
 		t.Fatalf("narrow bar %q should end with ellipsis", narrow)
 	}
+
+	// Control characters / ANSI sequences in agent or peerName must be stripped.
+	sanitized := formatUsageBar("claude\x1b[31m", "peer\x1b[2Jname", nil, now, 80)
+	if strings.Contains(sanitized, "\x1b") {
+		t.Fatalf("usage bar leaked ANSI escape: %q", sanitized)
+	}
 }
 
 func TestLeaseBook_LatestForAgent(t *testing.T) {

@@ -24,7 +24,7 @@ const (
 )
 
 const helpText = `Local commands (never sent to the lender):
-  /exit     leave; the lease stays and ` + "`agent-lend open`" + ` picks the conversation up again
+  /exit     leave; the lease stays and ` + "`agent-lend use`" + ` picks the conversation up again
   /status   show the lease, its time left and the lender's quota
   /new      start a new conversation
   /help     show this help
@@ -237,7 +237,7 @@ func (s *session) runREPL(ctx context.Context) error {
 			s.res.Disconnected = true
 			return ctx.Err()
 		case <-tick.C:
-			if s.paused != nil && s.turnID == "" {
+			if s.turnID == "" {
 				ui.refreshBanner()
 			}
 		case chunk, ok := <-keys:

@@ -125,6 +125,7 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 		if existing, ok, err := env.book.LatestForAgent(env.peer.ID, agentName); err == nil && ok {
 			st, stErr := conn.LeaseStatus(ctx, existing.LeaseID)
 			if stErr == nil && (st.State == protocol.LeaseActive || st.State == protocol.LeasePaused) {
+				env.sessionID = existing.SessionID
 				return a.runSession(ctx, conn, env, existing.LeaseID, sf)
 			}
 			// Stale lease on lender; remove from local book and request a fresh one.
@@ -167,6 +168,14 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 // cmdLend starts the lender daemon in the foreground, or reports cleanly if
 // it is already running.
 func cmdLend(ctx context.Context, a *app, args []string) error {
+	for _, arg := range args {
+		if arg == "-h" || arg == "--help" || arg == "-help" {
+			return cmdDaemon(ctx, a, args)
+		}
+		if arg == "--" {
+			break
+		}
+	}
 	paths, err := a.paths()
 	if err == nil {
 		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -184,22 +193,32 @@ func cmdLend(ctx context.Context, a *app, args []string) error {
 // with an ID it releases it as borrower if found in LeaseBook, otherwise
 // revokes it via the local lender daemon.
 func cmdStop(ctx context.Context, a *app, args []string) error {
-	// Peek at positional args without consuming flags that belong to release/revoke.
-	var leaseID string
-	for _, arg := range args {
-		if strings.HasPrefix(arg, "-") {
-			continue
-		}
-		leaseID = arg
-		break
+	fs := a.flags("stop", "[lease-id]")
+	_ = fs.String("peer", "", "lender the borrowed lease is from")
+	_ = fs.Bool("summary", false, "ask the lender for a written summary in the open session's handoff")
+	_ = fs.String("reason", "", "reason shown to the borrower when revoking as lender")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
 	}
-	if leaseID == "" {
+	if len(pos) > 1 {
+		return usagef("stop takes at most one lease id")
+	}
+	explicit := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+	if explicit["reason"] && (explicit["peer"] || explicit["summary"]) {
+		return usagef("--reason cannot be combined with --peer or --summary")
+	}
+	if explicit["reason"] {
+		return cmdRevoke(ctx, a, args)
+	}
+	if len(pos) == 0 || explicit["peer"] || explicit["summary"] {
 		return cmdRelease(ctx, a, args)
 	}
 	paths, err := a.resolvePaths()
 	if err == nil {
 		book := client.NewLeaseBook(paths.DataDir)
-		if _, ok, _ := book.Find(leaseID); ok {
+		if _, ok, _ := book.Find(pos[0]); ok {
 			return cmdRelease(ctx, a, args)
 		}
 	}

@@ -374,3 +374,36 @@ func TestQuotaEngine_OmittedResetsAtStillAttributesDeltas(t *testing.T) {
 		t.Fatalf("UsedFiveHourPct = %.2f, want 6.0", rec.UsedFiveHourPct)
 	}
 }
+
+func TestQuotaEngine_RecordTurn(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	eng, err := NewQuotaEngine(nil, 25, WithQuotaClock(func() time.Time { return now }))
+	if err != nil {
+		t.Fatalf("NewQuotaEngine: %v", err)
+	}
+	if _, err := eng.CreateLease(LeaseCreateParams{ID: "lease-claude-turns", PeerID: "p1", Agent: "claude", MaxTurns: 2}); err != nil {
+		t.Fatalf("CreateLease: %v", err)
+	}
+	trs, err := eng.RecordTurn("lease-claude-turns")
+	if err != nil {
+		t.Fatalf("RecordTurn 1: %v", err)
+	}
+	if len(trs) != 0 {
+		t.Fatalf("turn 1 transitions = %+v, want none", trs)
+	}
+	rec, _ := eng.GetLease("lease-claude-turns")
+	if rec.UsedTurns != 1 || rec.State != protocol.LeaseActive {
+		t.Fatalf("after turn 1: UsedTurns=%d State=%s", rec.UsedTurns, rec.State)
+	}
+	trs, err = eng.RecordTurn("lease-claude-turns")
+	if err != nil {
+		t.Fatalf("RecordTurn 2: %v", err)
+	}
+	if len(trs) != 1 || trs[0].NewState != protocol.LeaseExpired {
+		t.Fatalf("turn 2 transitions = %+v, want expired", trs)
+	}
+	rec, _ = eng.GetLease("lease-claude-turns")
+	if rec.UsedTurns != 2 || rec.State != protocol.LeaseExpired {
+		t.Fatalf("after turn 2: UsedTurns=%d State=%s", rec.UsedTurns, rec.State)
+	}
+}

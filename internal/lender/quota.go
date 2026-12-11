@@ -555,6 +555,38 @@ func (e *QuotaEngine) IngestStatusLine(leaseID, sessionID string, payload Status
 	return transitions, err
 }
 
+// RecordTurn increments the completed turn counter for leaseID and expires the
+// lease if MaxTurns has been reached.
+func (e *QuotaEngine) RecordTurn(leaseID string) ([]QuotaTransition, error) {
+	e.mu.Lock()
+	rec, ok := e.leases[leaseID]
+	if !ok {
+		e.mu.Unlock()
+		return nil, ErrLeaseNotFound
+	}
+	now := e.now().UTC()
+	rec.UsedTurns++
+	rec.UpdatedAt = now
+	var transitions []QuotaTransition
+	if !rec.IsTerminal() && rec.MaxTurns > 0 && rec.UsedTurns >= rec.MaxTurns {
+		rec.State = protocol.LeaseExpired
+		rec.PauseCause = PauseNone
+		ended := now
+		rec.EndedAt = &ended
+		transitions = append(transitions, e.makeTransitionLocked(rec, fmt.Sprintf("turn cap reached (%d/%d turns)", rec.UsedTurns, rec.MaxTurns)))
+	}
+	err := e.persistLocked()
+	cb := e.onChange
+	e.mu.Unlock()
+
+	if cb != nil {
+		for _, tr := range transitions {
+			cb(tr)
+		}
+	}
+	return transitions, err
+}
+
 func (e *QuotaEngine) applySevenDayLocked(sd *RateLimitWindow, now time.Time) []QuotaTransition {
 	var transitions []QuotaTransition
 	resetsAt := sd.ResetsAt.Time

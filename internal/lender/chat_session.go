@@ -409,7 +409,7 @@ func (s *chatSession) runTurn(t *chatTurn, req protocol.TurnRequest) {
 		},
 		telemetry: func(p StatusLinePayload) {
 			_, _ = s.d.quota.IngestStatusLine(s.leaseID, costKey, p)
-			s.send(usageEvent(t.id, p))
+			s.send(s.claudeUsageEvent(t.id, p))
 		},
 		result: func(r streamResult) {
 			rr := r
@@ -431,6 +431,9 @@ func (s *chatSession) runTurn(t *chatTurn, req protocol.TurnRequest) {
 	t.mu.Lock()
 	interrupted = t.interrupted
 	t.mu.Unlock()
+	if auth == "" && !interrupted && result != nil {
+		_, _ = s.d.quota.RecordTurn(s.leaseID)
+	}
 	switch {
 	case auth != "":
 		if !resume {
@@ -628,6 +631,16 @@ func (d *Daemon) summarize(leaseID, sessionID, transcript string) string {
 		return ""
 	}
 	return out.Text
+}
+
+func (s *chatSession) claudeUsageEvent(turnID string, p StatusLinePayload) protocol.TurnEvent {
+	ev := s.leaseUsageEvent(turnID)
+	raw := usageEvent(turnID, p)
+	ev.FiveHourPct = raw.FiveHourPct
+	ev.WeeklyPct = raw.WeeklyPct
+	ev.CostUSD = raw.CostUSD
+	ev.ResetsAt = raw.ResetsAt
+	return ev
 }
 
 func usageEvent(turnID string, p StatusLinePayload) protocol.TurnEvent {

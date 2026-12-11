@@ -80,7 +80,7 @@ func formatUsageBar(agent, peerName string, ev *protocol.TurnEvent, now time.Tim
 	if agent == "" {
 		agent = "claude"
 	}
-	header := agent
+	header := stripControls(agent)
 	if peerName != "" {
 		header += " @ " + stripControls(peerName)
 	}

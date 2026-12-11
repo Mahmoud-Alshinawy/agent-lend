@@ -109,7 +109,7 @@ func cmdJoin(ctx context.Context, a *app, args []string) error {
 			return err
 		}
 	}
-	fmt.Fprintf(a.out, "Paired with %s. Request a lease with `agent-lend request`.\n", peer.Name)
+	fmt.Fprintf(a.out, "Paired with %s. Start a session with `agent-lend use`.\n", peer.Name)
 	return nil
 }
 
@@ -235,7 +235,7 @@ func cmdOpen(ctx context.Context, a *app, args []string) error {
 			return err
 		}
 		if !ok {
-			return fmt.Errorf("no active lease from %s; run `agent-lend request` first", env.peer.Name)
+			return fmt.Errorf("no active lease from %s; run `agent-lend use` first", env.peer.Name)
 		}
 		id = l.LeaseID
 	}
@@ -323,7 +323,7 @@ func (a *app) runSession(ctx context.Context, conn *client.Conn, env sessionEnv,
 	}
 	switch {
 	case res.Disconnected && *sf.exec == "":
-		fmt.Fprintf(a.err, "Left the session. Lease %s is still active; `agent-lend open` continues the conversation.\n", leaseID)
+		fmt.Fprintf(a.err, "Left the session. Lease %s is still active; `agent-lend use` continues the conversation.\n", leaseID)
 	case res.Handoff != "":
 		// The handoff notice already said why the session ended.
 	case res.Reason != "":
