@@ -60,16 +60,21 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 
 // LenderConfig configures the lender daemon.
 type LenderConfig struct {
-	ListenAddr            string   `json:"listen_addr"`
-	DisplayName           string   `json:"display_name,omitempty"`
-	ReservePct            int      `json:"reserve_pct"`
-	MaxConcurrentSessions int      `json:"max_concurrent_sessions"`
-	DefaultLeaseDuration  Duration `json:"default_lease_duration"`
-	MaxLeaseDuration      Duration `json:"max_lease_duration"`
-	ApprovalTimeout       Duration `json:"approval_timeout"`
-	ClaudeBinary          string   `json:"claude_binary"`
-	AutoApproveTrusted    bool     `json:"auto_approve_trusted"`
-	AllowedModels         []string `json:"allowed_models,omitempty"`
+	ListenAddr               string   `json:"listen_addr"`
+	DisplayName              string   `json:"display_name,omitempty"`
+	ReservePct               int      `json:"reserve_pct"`
+	MaxConcurrentSessions    int      `json:"max_concurrent_sessions"`
+	DefaultLeaseDuration     Duration `json:"default_lease_duration"`
+	MaxLeaseDuration         Duration `json:"max_lease_duration"`
+	ApprovalTimeout          Duration `json:"approval_timeout"`
+	ClaudeBinary             string   `json:"claude_binary"`
+	CodexBinary              string   `json:"codex_binary,omitempty"`
+	OpenCodeBinary           string   `json:"opencode_binary,omitempty"`
+	AntigravityBinary        string   `json:"antigravity_binary,omitempty"`
+	AllowExperimentalAgents  bool     `json:"allow_experimental_agents"`
+	AllowedOpenCodeProviders []string `json:"allowed_opencode_providers,omitempty"`
+	AutoApproveTrusted       bool     `json:"auto_approve_trusted"`
+	AllowedModels            []string `json:"allowed_models,omitempty"`
 	// SummaryOnCutoff adds a short model-written summary to the handoff a
 	// borrower receives when a session ends for good. It costs one small
 	// Haiku call, charged to the lease.

@@ -74,7 +74,7 @@ func commands() []command {
 		{name: "init", summary: "Set up this machine (4 questions)", run: cmdInit},
 		{name: "pair", summary: "Lender: create a one-time code for a borrower to join", run: cmdPair},
 		{name: "join", args: "[code]", summary: "Borrower: pair with a lender", run: cmdJoin},
-		{name: "request", summary: "Borrower: request a lease and open a Claude terminal", run: cmdRequest},
+		{name: "request", summary: "Borrower: request a lease and open an agent chat", run: cmdRequest},
 		{name: "open", summary: "Borrower: open another terminal on an active lease", run: cmdOpen},
 		{name: "release", args: "[lease-id]", summary: "Borrower: end a lease early", run: cmdRelease},
 		{name: "revoke", args: "<lease-id>", summary: "Lender: end a borrower's lease now", run: cmdRevoke},
@@ -85,6 +85,7 @@ func commands() []command {
 		{name: "daemon", summary: "Run the lender daemon in the foreground", run: cmdDaemon},
 		{name: "version", summary: "Print the version", run: cmdVersion},
 		{name: "_mcp-bridge", hidden: true, run: cmdMCPBridge},
+		{name: "_agy-hook", hidden: true, run: cmdAgyHook},
 	}
 }
 

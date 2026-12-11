@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/agent-lend/agent-lend/internal/adapters"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/platform"
 	"github.com/agent-lend/agent-lend/internal/protocol"
@@ -342,23 +343,46 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		dur = pc.daemon.cfg.MaxLeaseDuration.Duration
 	}
 
-	// Refuse, without a popup, a lease that would start inside the reserve.
-	reading := pc.daemon.currentUsage(pc.closeCh)
-	if reason, resetsAt := pc.daemon.quota.noQuotaReason(reading); reason != "" {
-		_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
-			RequestID: req.RequestID,
-			Approved:  false,
-			Reason:    reason,
-			ResetsAt:  resetsAt,
-		})
-		return
+	agent := strings.ToLower(strings.TrimSpace(req.Agent))
+	if agent == "" {
+		agent = "claude"
+	}
+
+	var ad adapters.Adapter
+	var reading UsageReading
+	if agent == "claude" {
+		// Refuse, without a popup, a lease that would start inside the reserve.
+		reading = pc.daemon.currentUsage(pc.closeCh)
+		if reason, resetsAt := pc.daemon.quota.noQuotaReason(reading); reason != "" {
+			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
+				RequestID: req.RequestID,
+				Agent:     agent,
+				Approved:  false,
+				Reason:    reason,
+				ResetsAt:  resetsAt,
+			})
+			return
+		}
+	} else {
+		var err error
+		ad, err = validateAdapterLeaseRequest(context.Background(), pc.daemon.adapters, pc.daemon.cfg, req)
+		if err != nil {
+			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
+				RequestID: req.RequestID,
+				Agent:     agent,
+				Approved:  false,
+				Reason:    err.Error(),
+			})
+			return
+		}
+		agent = ad.Name()
 	}
 
 	approved := pc.daemon.cfg.AutoApproveTrusted
 	denyReason := ""
 
 	if !approved {
-		popupReq := buildApprovalPopup(pc.peer.Name, req, snap, reading, dur, pc.daemon.cfg.ApprovalTimeout.Duration)
+		popupReq := buildApprovalPopup(pc.peer.Name, agent, ad != nil && ad.Experimental(), req, snap, reading, dur, pc.daemon.cfg.ApprovalTimeout.Duration)
 		ctx, cancel := context.WithTimeout(context.Background(), pc.daemon.cfg.ApprovalTimeout.Duration)
 		watchDone := make(chan struct{})
 		go func() {
@@ -409,9 +433,13 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 	rec, err := pc.daemon.quota.CreateLease(LeaseCreateParams{
 		ID:             leaseID,
 		PeerID:         pc.peer.ID,
+		Agent:          agent,
+		Provider:       req.Provider,
 		WeeklyCapPct:   req.WeeklyPct,
 		FiveHourCapPct: req.FiveHourPct,
 		MaxUSD:         req.MaxUSD,
+		MaxTurns:       req.MaxTurns,
+		MaxTokens:      req.MaxTokens,
 		AllowRollover:  req.AllowRollover,
 		Private:        req.Private,
 		ExpiresAt:      &expiresAt,
@@ -444,6 +472,7 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 	_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
 		RequestID:              req.RequestID,
 		LeaseID:                rec.ID,
+		Agent:                  rec.Agent,
 		Approved:               true,
 		GrantedDurationSeconds: int64(dur.Seconds()),
 		ExpiresAt:              rec.ExpiresAt,
@@ -558,7 +587,19 @@ func (pc *peerConn) handleSessionOpen(env protocol.Envelope) {
 		return
 	}
 
+	var ad adapters.Adapter
+	if rec.Agent != "" && rec.Agent != "claude" {
+		var err error
+		ad, err = pc.daemon.adapters.Resolve(rec.Agent, pc.daemon.cfg.AllowExperimentalAgents)
+		if err != nil {
+			releaseSlot()
+			pc.rejectOpen(env, req.SessionID, err.Error())
+			return
+		}
+	}
+
 	s := newChatSession(pc.daemon, pc, req, rec, ws, releaseSlot)
+	s.adapter = ad
 	resumed, lost := s.restoreConversation()
 	if err := pc.registerSession(s); err != nil {
 		releaseSlot()
@@ -568,6 +609,7 @@ func (pc *peerConn) handleSessionOpen(env protocol.Envelope) {
 
 	ack := protocol.SessionOpenAck{
 		SessionID:        req.SessionID,
+		Agent:            rec.Agent,
 		Accepted:         true,
 		Chat:             true,
 		Resumed:          resumed,
@@ -664,9 +706,20 @@ func (pc *peerConn) handleSessionClose(env protocol.Envelope) {
 	}
 }
 
-func buildApprovalPopup(peerName string, req protocol.LeaseRequest, snap QuotaSnapshot, reading UsageReading, dur, timeout time.Duration) platform.ApprovalRequest {
+func buildApprovalPopup(peerName, agent string, experimental bool, req protocol.LeaseRequest, snap QuotaSnapshot, reading UsageReading, dur, timeout time.Duration) platform.ApprovalRequest {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Borrower: %s\n", peerName)
+	if agent == "" {
+		agent = "claude"
+	}
+	if req.Provider != "" {
+		fmt.Fprintf(&b, "Agent: %s (provider: %s)\n", agent, req.Provider)
+	} else {
+		fmt.Fprintf(&b, "Agent: %s\n", agent)
+	}
+	if experimental {
+		b.WriteString("WARNING: EXPERIMENTAL agent — tool lockdown is hook-enforced, not flag-verified.\n")
+	}
 	if req.WeeklyPct > 0 {
 		fmt.Fprintf(&b, "Requested Weekly Cap: %.1f%%\n", req.WeeklyPct)
 	}
@@ -675,6 +728,12 @@ func buildApprovalPopup(peerName string, req protocol.LeaseRequest, snap QuotaSn
 	}
 	if req.MaxUSD > 0 {
 		fmt.Fprintf(&b, "Requested USD Cap: $%.2f\n", req.MaxUSD)
+	}
+	if req.MaxTurns > 0 {
+		fmt.Fprintf(&b, "Requested Turn Cap: %d\n", req.MaxTurns)
+	}
+	if req.MaxTokens > 0 {
+		fmt.Fprintf(&b, "Requested Token Cap: %d\n", req.MaxTokens)
 	}
 	fmt.Fprintf(&b, "Duration: %s\n", dur.Round(time.Minute))
 	if reading.FiveHour != nil {

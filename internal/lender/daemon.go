@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/agent-lend/agent-lend/internal/adapters"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/crypto"
 	"github.com/agent-lend/agent-lend/internal/platform"
@@ -37,6 +38,7 @@ type DaemonOptions struct {
 	TLSConfig        *tls.Config
 	LauncherOpts     []LauncherOption
 	QuotaOpts        []QuotaOption
+	Adapters         *adapters.Registry
 	HandshakeTimeout time.Duration
 	MaxUnauthConns   int
 	TimerInterval    time.Duration
@@ -55,6 +57,7 @@ type Daemon struct {
 	spkiPin          string
 	quota            *QuotaEngine
 	launcher         *Launcher
+	adapters         *adapters.Registry
 	handshakeTimeout time.Duration
 	timerInterval    time.Duration
 	unauthSem        chan struct{}
@@ -179,6 +182,10 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 		timerInt = defaultTimerInterval
 	}
 
+	reg := opts.Adapters
+	if reg == nil {
+		reg = buildAdapterRegistry(cfg)
+	}
 	d := &Daemon{
 		cfg:              cfg,
 		paths:            paths,
@@ -187,6 +194,7 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 		tlsConfig:        tlsCfg,
 		spkiPin:          spkiPin,
 		launcher:         NewLauncher(cfg, plat, opts.LauncherOpts...),
+		adapters:         reg,
 		handshakeTimeout: hsTimeout,
 		timerInterval:    timerInt,
 		unauthSem:        make(chan struct{}, maxUnauth),
@@ -684,6 +692,7 @@ func (d *Daemon) leaseStatus(rec LeaseRecord) protocol.LeaseStatus {
 	snap := d.quota.Snapshot()
 	st := protocol.LeaseStatus{
 		LeaseID:             rec.ID,
+		Agent:               rec.Agent,
 		State:               rec.State,
 		ExpiresAt:           rec.ExpiresAt,
 		UsedWeeklyPct:       rec.UsedWeeklyPct,

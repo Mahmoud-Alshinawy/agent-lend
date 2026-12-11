@@ -104,9 +104,12 @@ type AuthResponse struct {
 type LeaseRequest struct {
 	RequestID      string  `json:"request_id"`
 	Agent          string  `json:"agent,omitempty"`
+	Provider       string  `json:"provider,omitempty"`
 	WeeklyPct      float64 `json:"weekly_pct,omitempty"`
 	FiveHourPct    float64 `json:"five_hour_pct,omitempty"`
 	MaxUSD         float64 `json:"max_usd,omitempty"`
+	MaxTurns       int64   `json:"max_turns,omitempty"`
+	MaxTokens      int64   `json:"max_tokens,omitempty"`
 	MaxHours       float64 `json:"max_hours,omitempty"`
 	AllowRollover  bool    `json:"allow_rollover,omitempty"`
 	Private        bool    `json:"private,omitempty"`
@@ -119,6 +122,7 @@ type LeaseRequest struct {
 type LeaseApproval struct {
 	RequestID              string     `json:"request_id"`
 	LeaseID                string     `json:"lease_id,omitempty"`
+	Agent                  string     `json:"agent,omitempty"`
 	Approved               bool       `json:"approved"`
 	Reason                 string     `json:"reason,omitempty"`
 	GrantedDurationSeconds int64      `json:"granted_duration_seconds,omitempty"`
@@ -130,6 +134,7 @@ type LeaseApproval struct {
 // LeaseStatus reports current lease state and quota utilization.
 type LeaseStatus struct {
 	LeaseID             string     `json:"lease_id"`
+	Agent               string     `json:"agent,omitempty"`
 	State               LeaseState `json:"state"`
 	ExpiresAt           *time.Time `json:"expires_at,omitempty"`
 	ResetsAt            *time.Time `json:"resets_at,omitempty"`
@@ -186,6 +191,7 @@ type SessionOpen struct {
 // SessionOpenAck acknowledges a SessionOpen request.
 type SessionOpenAck struct {
 	SessionID string `json:"session_id"`
+	Agent     string `json:"agent,omitempty"`
 	Accepted  bool   `json:"accepted"`
 	Reason    string `json:"reason,omitempty"`
 	// Chat is set by lenders that speak the turn protocol.

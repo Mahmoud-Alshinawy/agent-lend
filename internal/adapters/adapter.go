@@ -134,8 +134,9 @@ func (s *LaunchSpec) TurnArgs(prompt, resumeID string) ([]string, error) {
 const zeroWidthSpace = "\u200b"
 
 func neutralizePrompt(prompt string) string {
+	trimmed := strings.TrimLeft(prompt, " \t\r\n")
 	switch {
-	case strings.HasPrefix(prompt, "/"), strings.HasPrefix(prompt, "!"), strings.HasPrefix(prompt, "#"):
+	case strings.HasPrefix(trimmed, "/"), strings.HasPrefix(trimmed, "!"), strings.HasPrefix(trimmed, "#"):
 		return zeroWidthSpace + prompt
 	}
 	return prompt

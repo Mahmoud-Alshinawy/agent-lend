@@ -27,6 +27,8 @@ const (
 type LeaseRecord struct {
 	ID                string              `json:"id"`
 	PeerID            string              `json:"peer_id"`
+	Agent             string              `json:"agent,omitempty"`
+	Provider          string              `json:"provider,omitempty"`
 	State             protocol.LeaseState `json:"state"`
 	PauseCause        PauseCause          `json:"pause_cause,omitempty"`
 	Private           bool                `json:"private,omitempty"`
@@ -36,6 +38,8 @@ type LeaseRecord struct {
 	WeeklyCapPct   float64 `json:"weekly_cap_pct,omitempty"`
 	FiveHourCapPct float64 `json:"five_hour_cap_pct,omitempty"`
 	MaxUSD         float64 `json:"max_usd,omitempty"`
+	MaxTurns       int64   `json:"max_turns,omitempty"`
+	MaxTokens      int64   `json:"max_tokens,omitempty"`
 
 	// Monotonic cumulative usage and epoch tracking.
 	UsedWeeklyPct    float64   `json:"used_weekly_pct"`
@@ -44,6 +48,9 @@ type LeaseRecord struct {
 	UsedFiveHourPct  float64   `json:"used_five_hour_pct"`
 	FiveHourResetsAt time.Time `json:"five_hour_resets_at,omitempty"`
 	UsedUSD          float64   `json:"used_usd"`
+	UsedTurns        int64     `json:"used_turns,omitempty"`
+	UsedInputTokens  int64     `json:"used_input_tokens,omitempty"`
+	UsedOutputTokens int64     `json:"used_output_tokens,omitempty"`
 
 	// Unattributed borrower cost accumulated across telemetry ticks until the next
 	// utilization delta arrives (prevents 1-tick lag from granting free quota).

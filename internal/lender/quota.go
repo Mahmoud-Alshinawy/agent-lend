@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/agent-lend/agent-lend/internal/adapters"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
@@ -125,9 +126,13 @@ type QuotaSnapshot struct {
 type LeaseCreateParams struct {
 	ID             string
 	PeerID         string
+	Agent          string
+	Provider       string
 	WeeklyCapPct   float64
 	FiveHourCapPct float64
 	MaxUSD         float64
+	MaxTurns       int64
+	MaxTokens      int64
 	AllowRollover  bool
 	Private        bool
 	ExpiresAt      *time.Time
@@ -142,8 +147,11 @@ type QuotaEngine struct {
 	now        func() time.Time
 	onChange   func(QuotaTransition)
 
-	leases          map[string]*LeaseRecord
-	sessionLastCost map[string]float64
+	leases           map[string]*LeaseRecord
+	sessionLastCost  map[string]float64
+	sessionMaxTurns  map[string]int64
+	sessionMaxInTok  map[string]int64
+	sessionMaxOutTok map[string]int64
 
 	hasFiveHourBaseline  bool
 	lastFiveHourPct      float64
@@ -213,11 +221,14 @@ func NewQuotaEngine(store *LeaseStore, reservePct int, opts ...QuotaOption) (*Qu
 		return nil, err
 	}
 	e := &QuotaEngine{
-		store:           store,
-		reservePct:      reservePct,
-		now:             time.Now,
-		leases:          make(map[string]*LeaseRecord),
-		sessionLastCost: make(map[string]float64),
+		store:            store,
+		reservePct:       reservePct,
+		now:              time.Now,
+		leases:           make(map[string]*LeaseRecord),
+		sessionLastCost:  make(map[string]float64),
+		sessionMaxTurns:  make(map[string]int64),
+		sessionMaxInTok:  make(map[string]int64),
+		sessionMaxOutTok: make(map[string]int64),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -278,15 +289,23 @@ func (e *QuotaEngine) CreateLease(p LeaseCreateParams) (LeaseRecord, error) {
 
 	e.mu.Lock()
 	now := e.now().UTC()
+	agent := p.Agent
+	if agent == "" {
+		agent = "claude"
+	}
 	rec := &LeaseRecord{
 		ID:                p.ID,
 		PeerID:            p.PeerID,
+		Agent:             agent,
+		Provider:          p.Provider,
 		State:             protocol.LeaseActive,
 		Private:           p.Private,
 		StopAtWeeklyReset: !p.AllowRollover,
 		WeeklyCapPct:      p.WeeklyCapPct,
 		FiveHourCapPct:    p.FiveHourCapPct,
 		MaxUSD:            p.MaxUSD,
+		MaxTurns:          p.MaxTurns,
+		MaxTokens:         p.MaxTokens,
 		LastPct:           e.lastSevenDayPct,
 		LastResetsAt:      e.lastSevenDayResetsAt,
 		FiveHourResetsAt:  e.lastFiveHourResetsAt,
@@ -860,4 +879,117 @@ func formatCountdown(d time.Duration) string {
 	default:
 		return fmt.Sprintf("%dm", mins)
 	}
+}
+
+// IngestAdapterSample feeds a third-party adapter TelemetrySample into the QuotaEngine,
+// updating rate-limit windows, USD cost, monotonic turns, and token counters, and enforcing
+// all configured caps (reserve, 5h burst, weekly %, USD, turns, and tokens).
+func (e *QuotaEngine) IngestAdapterSample(leaseID string, sample adapters.TelemetrySample) ([]QuotaTransition, error) {
+	return e.ingestAdapterSampleForSession(leaseID, leaseID, sample)
+}
+
+func (e *QuotaEngine) ingestAdapterSampleForSession(leaseID, sessionID string, sample adapters.TelemetrySample) ([]QuotaTransition, error) {
+	var transitions []QuotaTransition
+
+	// 1. Feed any reported percent windows or USD cost through the shared status-line path.
+	if sample.FiveHourUsedPct != nil || sample.SevenDayUsedPct != nil || sample.TotalCostUSD != nil {
+		payload := StatusLinePayload{SessionID: sessionID}
+		if sample.TotalCostUSD != nil {
+			payload.Cost = &StatusLineCost{TotalCostUSD: *sample.TotalCostUSD}
+		}
+		if sample.FiveHourUsedPct != nil || sample.SevenDayUsedPct != nil {
+			rl := &RateLimits{}
+			if sample.FiveHourUsedPct != nil {
+				w := &RateLimitWindow{Utilization: *sample.FiveHourUsedPct}
+				if sample.FiveHourResetsAt != nil && *sample.FiveHourResetsAt > 0 {
+					w.ResetsAt = FlexibleTime{time.Unix(*sample.FiveHourResetsAt, 0).UTC()}
+				}
+				rl.FiveHour = w
+			}
+			if sample.SevenDayUsedPct != nil {
+				w := &RateLimitWindow{Utilization: *sample.SevenDayUsedPct}
+				if sample.SevenDayResetsAt != nil && *sample.SevenDayResetsAt > 0 {
+					w.ResetsAt = FlexibleTime{time.Unix(*sample.SevenDayResetsAt, 0).UTC()}
+				}
+				rl.SevenDay = w
+			}
+			payload.RateLimits = rl
+		}
+		trs, err := e.IngestStatusLine(leaseID, sessionID, payload)
+		if err != nil {
+			return nil, err
+		}
+		transitions = append(transitions, trs...)
+	}
+
+	// 2. Update monotonic per-session turns and token counters, and enforce MaxTurns / MaxTokens.
+	e.mu.Lock()
+	rec, ok := e.leases[leaseID]
+	if !ok {
+		e.mu.Unlock()
+		return transitions, ErrLeaseNotFound
+	}
+	now := e.now().UTC()
+	key := sessionID
+	if key == "" {
+		key = leaseID
+	}
+	dirty := false
+	if sample.Turns > e.sessionMaxTurns[key] {
+		delta := sample.Turns - e.sessionMaxTurns[key]
+		e.sessionMaxTurns[key] = sample.Turns
+		rec.UsedTurns += delta
+		rec.UpdatedAt = now
+		dirty = true
+	}
+	if sample.InputTokens > e.sessionMaxInTok[key] {
+		delta := sample.InputTokens - e.sessionMaxInTok[key]
+		e.sessionMaxInTok[key] = sample.InputTokens
+		rec.UsedInputTokens += delta
+		rec.UpdatedAt = now
+		dirty = true
+	}
+	if sample.OutputTokens > e.sessionMaxOutTok[key] {
+		delta := sample.OutputTokens - e.sessionMaxOutTok[key]
+		e.sessionMaxOutTok[key] = sample.OutputTokens
+		rec.UsedOutputTokens += delta
+		rec.UpdatedAt = now
+		dirty = true
+	}
+
+	var extraTransitions []QuotaTransition
+	if !rec.IsTerminal() {
+		if rec.MaxTurns > 0 && rec.UsedTurns >= rec.MaxTurns {
+			rec.State = protocol.LeaseExpired
+			rec.PauseCause = PauseNone
+			rec.UpdatedAt = now
+			ended := now
+			rec.EndedAt = &ended
+			extraTransitions = append(extraTransitions, e.makeTransitionLocked(rec, fmt.Sprintf("turn cap reached (%d/%d turns)", rec.UsedTurns, rec.MaxTurns)))
+			dirty = true
+		} else if rec.MaxTokens > 0 && (rec.UsedInputTokens+rec.UsedOutputTokens) >= rec.MaxTokens {
+			rec.State = protocol.LeaseExpired
+			rec.PauseCause = PauseNone
+			rec.UpdatedAt = now
+			ended := now
+			rec.EndedAt = &ended
+			extraTransitions = append(extraTransitions, e.makeTransitionLocked(rec, fmt.Sprintf("token cap reached (%d/%d tokens)", rec.UsedInputTokens+rec.UsedOutputTokens, rec.MaxTokens)))
+			dirty = true
+		}
+	}
+
+	var saveErr error
+	if dirty {
+		saveErr = e.persistLocked()
+	}
+	cb := e.onChange
+	e.mu.Unlock()
+
+	if cb != nil {
+		for _, tr := range extraTransitions {
+			cb(tr)
+		}
+	}
+	transitions = append(transitions, extraTransitions...)
+	return transitions, saveErr
 }

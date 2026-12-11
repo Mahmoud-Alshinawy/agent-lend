@@ -166,7 +166,7 @@ func TestTurnArgsNeutralizesCommandPrefixes(t *testing.T) {
 		{"#remember this", "\u200b#remember this"},
 		{"fix the bug in /src", "fix the bug in /src"},
 		{"--help", "--help"},
-		{" /init", " /init"},
+		{" /init", "\u200b /init"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.prompt, func(t *testing.T) {
@@ -371,5 +371,22 @@ func TestPollLoopFinalPoll(t *testing.T) {
 	stop()
 	if n != 2 {
 		t.Fatalf("poll ran %d times, want an initial and a final poll", n)
+	}
+}
+
+func TestNeutralizePrompt_LeadingWhitespace(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"   !cmd", zeroWidthSpace + "   !cmd"},
+		{"\t/logout", zeroWidthSpace + "\t/logout"},
+		{"\n #note", zeroWidthSpace + "\n #note"},
+		{"  hello world", "  hello world"},
+	}
+	for _, tt := range tests {
+		if got := neutralizePrompt(tt.in); got != tt.want {
+			t.Errorf("neutralizePrompt(%q) = %q, want %q", tt.in, got, tt.want)
+		}
 	}
 }

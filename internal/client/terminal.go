@@ -86,10 +86,13 @@ const (
 	titlePop  = "\x1b[23;0t"
 )
 
-// sessionTitle builds "[BORROWED: <peer>/claude] <dir>" with control
+// sessionTitle builds "[BORROWED: <peer>/<agent>] <dir>" with control
 // characters removed, since the peer name originates from the lender.
-func sessionTitle(peer, dir string) string {
-	return "\x1b]2;" + stripControls("[BORROWED: "+peer+"/claude] "+dir) + "\x07"
+func sessionTitle(peer, agent, dir string) string {
+	if agent == "" {
+		agent = "claude"
+	}
+	return "\x1b]2;" + stripControls("[BORROWED: "+peer+"/"+agent+"] "+dir) + "\x07"
 }
 
 func stripControls(s string) string {

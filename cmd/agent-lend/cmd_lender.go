@@ -12,6 +12,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/agent-lend/agent-lend/internal/adapters"
 	"github.com/agent-lend/agent-lend/internal/client"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/mcp"
@@ -183,10 +184,37 @@ func cmdDoctor(ctx context.Context, a *app, args []string) error {
 		}
 		failed = failed || c.Severity == service.Fail
 	}
+	for _, ad := range adapters.DefaultRegistry().All() {
+		res := ad.Detect(ctx)
+		label := "agent:" + ad.Name()
+		if ad.Experimental() {
+			label += " (exp)"
+		}
+		if res.Usable() {
+			detail := res.Binary
+			if res.Version != "" {
+				detail += " (" + res.Version + ")"
+			}
+			if ad.Experimental() {
+				detail += " [experimental; requires allow_experimental_agents=true]"
+			}
+			fmt.Fprintf(a.out, "[ok  ] %-19s %s\n", label, detail)
+		} else {
+			detail := res.Problem
+			if detail == "" {
+				detail = "not installed or not signed in"
+			}
+			fmt.Fprintf(a.out, "[info] %-19s %s\n", label, detail)
+		}
+	}
 	if failed {
 		return errors.New("doctor found problems")
 	}
 	return nil
+}
+
+func cmdAgyHook(ctx context.Context, a *app, _ []string) error {
+	return lender.HandleAgyHookCommand(ctx, a.in, a.out)
 }
 
 func cmdDaemon(ctx context.Context, a *app, args []string) error {

@@ -147,26 +147,32 @@ func addSessionFlags(fs *flag.FlagSet) *sessionFlags {
 func cmdRequest(ctx context.Context, a *app, args []string) error {
 	fs := a.flags("request", "")
 	sf := addSessionFlags(fs)
-	agent := fs.String("agent", "claude", "agent to run (only claude is supported)")
+	agent := fs.String("agent", "claude", "agent to run: claude, codex, opencode, agy (experimental)")
+	provider := fs.String("provider", "", "provider for opencode (must be in lender's allowed_opencode_providers)")
 	weekly := fs.Float64("weekly", 0, "cap on the lender's weekly quota, in percent")
 	fiveHour := fs.Float64("5h", 0, "cap on the lender's 5-hour quota, in percent")
-	usd := fs.Float64("usd", 0, "cap in US dollars (API-key lenders)")
+	usd := fs.Float64("usd", 0, "cap in US dollars (API-key lenders or OpenCode)")
+	turns := fs.Int64("turns", 0, "cap on total turns")
+	tokens := fs.Int64("tokens", 0, "cap on total input+output tokens")
 	hours := fs.Float64("hours", 0, "lease length in hours (default: the lender's default)")
 	rollover := fs.Bool("allow-rollover", false, "keep the lease across the lender's weekly reset")
 	private := fs.Bool("private", false, "ask the lender to keep the conversation only in the lease workspace")
 	if _, err := parse(fs, args); err != nil {
 		return err
 	}
-	if *agent != "claude" {
-		return usagef("unsupported agent %q (only claude)", *agent)
+	agentName := strings.ToLower(strings.TrimSpace(*agent))
+	switch agentName {
+	case "claude", "codex", "opencode", "agy", "antigravity":
+	default:
+		return usagef("unsupported agent %q (expected claude, codex, opencode, agy, or antigravity)", *agent)
 	}
 	for name, v := range map[string]float64{"--weekly": *weekly, "--5h": *fiveHour} {
 		if v < 0 || v > 100 {
 			return usagef("%s must be between 0 and 100", name)
 		}
 	}
-	if *usd < 0 || *hours < 0 {
-		return usagef("--usd and --hours must not be negative")
+	if *usd < 0 || *hours < 0 || *turns < 0 || *tokens < 0 {
+		return usagef("--usd, --hours, --turns, and --tokens must not be negative")
 	}
 
 	env, err := a.sessionEnv(sf)
@@ -181,10 +187,13 @@ func cmdRequest(ctx context.Context, a *app, args []string) error {
 
 	fmt.Fprintf(a.err, "Waiting for %s to approve the lease...\n", env.peer.Name)
 	approval, err := conn.RequestLease(ctx, protocol.LeaseRequest{
-		Agent:          *agent,
+		Agent:          agentName,
+		Provider:       strings.TrimSpace(*provider),
 		WeeklyPct:      *weekly,
 		FiveHourPct:    *fiveHour,
 		MaxUSD:         *usd,
+		MaxTurns:       *turns,
+		MaxTokens:      *tokens,
 		MaxHours:       *hours,
 		AllowRollover:  *rollover,
 		Private:        *private,
@@ -289,9 +298,9 @@ func (a *app) runSession(ctx context.Context, conn *client.Conn, env sessionEnv,
 		sessionID = ""
 	}
 	res, err := client.RunSession(ctx, conn, client.SessionOptions{
-		LeaseID:      leaseID,
-		PeerName:     env.peer.Name,
-		SessionID:    sessionID,
+		LeaseID:   leaseID,
+		PeerName:  env.peer.Name,
+		SessionID: sessionID,
 		OnSession: func(id string) {
 			if *sf.exec == "" {
 				_ = env.book.SetSession(leaseID, id)

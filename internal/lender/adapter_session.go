@@ -1,0 +1,351 @@
+package lender
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/agent-lend/agent-lend/internal/adapters"
+	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/protocol"
+)
+
+func buildAdapterRegistry(cfg config.LenderConfig) *adapters.Registry {
+	codex := adapters.NewCodex()
+	if cfg.CodexBinary != "" {
+		codex.Binary = cfg.CodexBinary
+	}
+	oc := adapters.NewOpenCode()
+	if cfg.OpenCodeBinary != "" {
+		oc.Binary = cfg.OpenCodeBinary
+	}
+	agy := adapters.NewAntigravity()
+	if cfg.AntigravityBinary != "" {
+		agy.Binary = cfg.AntigravityBinary
+	}
+	reg, err := adapters.NewRegistry(codex, oc, agy)
+	if err != nil {
+		return adapters.DefaultRegistry()
+	}
+	return reg
+}
+
+func isOpenCodeProviderAllowed(allowed []string, provider string) bool {
+	p := strings.TrimSpace(provider)
+	if p == "" {
+		return false
+	}
+	for _, entry := range allowed {
+		if strings.EqualFold(strings.TrimSpace(entry), p) {
+			return true
+		}
+	}
+	return false
+}
+
+// validateAdapterLeaseRequest resolves a non-Claude agent, enforces OpenCode's
+// fail-closed provider allowlist, checks requested caps against adapter.Limits(),
+// and runs adapter.Detect(ctx) so an unusable agent fails before the approval popup.
+func validateAdapterLeaseRequest(ctx context.Context, reg *adapters.Registry, cfg config.LenderConfig, req protocol.LeaseRequest) (adapters.Adapter, error) {
+	ad, err := reg.Resolve(req.Agent, cfg.AllowExperimentalAgents)
+	if err != nil {
+		return nil, err
+	}
+	if ad.Name() == "opencode" {
+		if !isOpenCodeProviderAllowed(cfg.AllowedOpenCodeProviders, req.Provider) {
+			if len(cfg.AllowedOpenCodeProviders) == 0 {
+				return nil, errors.New("opencode is disabled: lender has no allowed_opencode_providers configured")
+			}
+			return nil, fmt.Errorf("opencode provider %q is not in lender's allowed_opencode_providers (%s)", req.Provider, strings.Join(cfg.AllowedOpenCodeProviders, ", "))
+		}
+	}
+	limits := ad.Limits()
+	if req.WeeklyPct > 0 && !limits.WeeklyPct {
+		return nil, fmt.Errorf("agent %q does not support --weekly percentage caps", ad.Name())
+	}
+	if req.FiveHourPct > 0 && !limits.FiveHourPct {
+		return nil, fmt.Errorf("agent %q does not support --5h percentage caps", ad.Name())
+	}
+	if req.MaxUSD > 0 && !limits.USD {
+		return nil, fmt.Errorf("agent %q does not support --usd budget caps", ad.Name())
+	}
+	if req.MaxTurns > 0 && !limits.Turns {
+		return nil, fmt.Errorf("agent %q does not support --turns caps", ad.Name())
+	}
+	if req.MaxTokens > 0 && !limits.Tokens {
+		return nil, fmt.Errorf("agent %q does not support --tokens caps", ad.Name())
+	}
+
+	detectCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	res := ad.Detect(detectCtx)
+	if !res.Usable() {
+		reason := res.Problem
+		if reason == "" {
+			reason = "not installed or not signed in"
+		}
+		return nil, fmt.Errorf("agent %q is not usable on lender: %s", ad.Name(), reason)
+	}
+	return ad, nil
+}
+
+func (s *chatSession) ensureAdapterPrepared(ctx context.Context) error {
+	s.mu.Lock()
+	if s.adapterSpec != nil {
+		s.mu.Unlock()
+		return nil
+	}
+	s.mu.Unlock()
+
+	secret, err := generateIPCSecret()
+	if err != nil {
+		return err
+	}
+
+	ipcEnv := []string{EnvIPCSecret + "=" + secret}
+	var agySrv *AgyHookServer
+	if s.adapter.Name() == "agy" {
+		leaseGate := s.d.getOrCreateLeaseGate(s.leaseID)
+		agySrv, err = StartAgyHookServer(s.ws.Dir.Path, s.leaseID, s.id, secret, s.d.quota, leaseGate, s.gate)
+		if err != nil {
+			return fmt.Errorf("start agy hook IPC: %w", err)
+		}
+		ipcEnv = append(ipcEnv, EnvAgyHookAddr+"="+agySrv.Addr())
+	}
+
+	rec, _ := s.d.quota.GetLease(s.leaseID)
+	spec, err := s.adapter.Prepare(ctx, adapters.PrepareOpts{
+		SessionID:           s.id,
+		SelfExe:             s.d.launcher.selfExe,
+		Model:               s.open.Model,
+		Provider:            rec.Provider,
+		BorrowerWorkdir:     s.open.Workdir,
+		SystemPromptContext: s.open.SystemPromptContext,
+		Private:             rec.Private,
+		IPCEnv:              ipcEnv,
+		BaseEnv:             os.Environ(),
+		Dirs:                s.d.plat,
+	})
+	if err != nil {
+		if agySrv != nil {
+			_ = agySrv.Close()
+		}
+		return err
+	}
+
+	parser := spec.NewParser()
+	stopTel, telErr := s.adapter.StartTelemetry(ctx, spec, func(sample adapters.TelemetrySample) {
+		_, _ = s.d.quota.ingestAdapterSampleForSession(s.leaseID, s.id, sample)
+		s.emitSampleUsage("", sample)
+	})
+	if telErr != nil {
+		s.d.logf("lease %s session %s: adapter telemetry error: %v", s.leaseID, s.id, telErr)
+	}
+
+	s.mu.Lock()
+	s.adapterSecret = secret
+	s.adapterSpec = spec
+	s.adapterParser = parser
+	s.agyHook = agySrv
+	s.stopTelemetry = stopTel
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *chatSession) emitSampleUsage(turnID string, sample adapters.TelemetrySample) {
+	if sample.FiveHourUsedPct == nil && sample.SevenDayUsedPct == nil && sample.TotalCostUSD == nil {
+		return
+	}
+	var resetsAt *time.Time
+	if sample.FiveHourResetsAt != nil && *sample.FiveHourResetsAt > 0 {
+		t := time.Unix(*sample.FiveHourResetsAt, 0).UTC()
+		resetsAt = &t
+	}
+	s.send(protocol.TurnEvent{
+		TurnID:      turnID,
+		Kind:        protocol.TurnUsage,
+		FiveHourPct: sample.FiveHourUsedPct,
+		WeeklyPct:   sample.SevenDayUsedPct,
+		CostUSD:     sample.TotalCostUSD,
+		ResetsAt:    resetsAt,
+	})
+}
+
+func (s *chatSession) runAdapterTurn(t *chatTurn, req protocol.TurnRequest) {
+	var failed string
+	var interrupted bool
+	defer func() {
+		s.mu.Lock()
+		if s.turn == t {
+			s.turn = nil
+		}
+		s.mu.Unlock()
+		close(t.done)
+		if failed != "" {
+			s.send(protocol.TurnEvent{TurnID: t.id, Kind: protocol.TurnError, Text: failed, IsError: true})
+		}
+		s.send(protocol.TurnEvent{TurnID: t.id, Kind: protocol.TurnEnd, Interrupted: interrupted, IsError: failed != ""})
+	}()
+
+	if err := s.ensureAdapterPrepared(context.Background()); err != nil {
+		failed = fmt.Sprintf("could not prepare %s on the lender: %v", s.adapter.Name(), err)
+		return
+	}
+
+	if req.NewConversation {
+		s.mu.Lock()
+		s.claudeID, s.resumable = "", false
+		s.relay = transcriptLog{}
+		s.mu.Unlock()
+	}
+	s.mu.Lock()
+	resumeID := ""
+	if s.resumable {
+		resumeID = s.claudeID
+	}
+	spec := s.adapterSpec
+	parser := s.adapterParser
+	secret := s.adapterSecret
+	s.mu.Unlock()
+
+	var mcpStream io.ReadWriteCloser
+	timer := time.NewTimer(turnMCPTimeout)
+	select {
+	case mcpStream = <-s.mcpSlot(t.id):
+		timer.Stop()
+	case <-timer.C:
+		s.mu.Lock()
+		delete(s.mcp, t.id)
+		s.mu.Unlock()
+		failed = "timed out waiting for the borrower's tool stream"
+		return
+	case <-s.done:
+		timer.Stop()
+		return
+	}
+	defer func() { _ = mcpStream.Close() }()
+
+	leaseGate := s.d.getOrCreateLeaseGate(s.leaseID)
+	bridge, err := StartMCPBridgeServer(s.ws.Dir.Path, s.id+"-"+t.id, secret, mcpStream, leaseGate, s.gate)
+	if err != nil {
+		failed = "could not start MCP bridge: " + err.Error()
+		return
+	}
+	defer func() { _ = bridge.Close() }()
+
+	argv, err := spec.TurnArgs(req.Prompt, resumeID)
+	if err != nil {
+		failed = err.Error()
+		return
+	}
+	turnEnv := setEnvVar(spec.Env, EnvMCPBridgeAddr, bridge.Addr())
+
+	if err := s.d.launcher.waitStagger(context.Background()); err != nil {
+		failed = err.Error()
+		return
+	}
+
+	proc, err := s.d.launcher.runner.Start(context.Background(), ProcessSpec{
+		Path: spec.Command,
+		Args: argv,
+		Env:  turnEnv,
+		Dir:  spec.Dir,
+	})
+	if err != nil {
+		failed = fmt.Sprintf("could not start %s on the lender: %v", s.adapter.Name(), err)
+		return
+	}
+	_ = proc.Stdin().Close()
+
+	t.mu.Lock()
+	t.proc = proc
+	alreadyInterrupted := t.interrupted
+	t.mu.Unlock()
+	if alreadyInterrupted {
+		_ = proc.Kill()
+	}
+
+	var stderr bytes.Buffer
+	stderrDone := make(chan struct{})
+	go func() {
+		defer close(stderrDone)
+		_, _ = io.Copy(&stderr, io.LimitReader(proc.Stderr(), 16*1024))
+	}()
+
+	handleEvents := func(evs []adapters.ExecEvent) {
+		for _, ev := range evs {
+			switch ev.Kind {
+			case adapters.EventTextDelta:
+				s.mu.Lock()
+				s.relay.add("assistant", ev.Text)
+				s.mu.Unlock()
+				s.send(protocol.TurnEvent{TurnID: t.id, Kind: protocol.TurnTextDelta, Text: ev.Text})
+			case adapters.EventToolCall:
+				s.mu.Lock()
+				s.relay.add("assistant", fmt.Sprintf("\n- → %s %s\n", ev.ToolName, ev.ToolBrief))
+				s.mu.Unlock()
+				s.send(protocol.TurnEvent{TurnID: t.id, Kind: protocol.TurnToolCall, Tool: ev.ToolName, Text: ev.ToolBrief})
+			case adapters.EventToolResult:
+				s.send(protocol.TurnEvent{TurnID: t.id, Kind: protocol.TurnToolResult, Tool: ev.ToolName, Text: ev.ToolBrief, IsError: ev.IsError})
+			case adapters.EventUsage:
+				if ev.Sample != nil {
+					_, _ = s.d.quota.ingestAdapterSampleForSession(s.leaseID, s.id, *ev.Sample)
+					s.emitSampleUsage(t.id, *ev.Sample)
+				}
+			case adapters.EventError:
+				if ev.Text != "" {
+					failed = ev.Text
+				}
+			case adapters.EventTurnEnd:
+				if ev.SessionID != "" {
+					s.mu.Lock()
+					s.claudeID = ev.SessionID
+					s.resumable = true
+					s.mu.Unlock()
+				}
+			}
+		}
+	}
+
+	sc := bufio.NewScanner(proc.Stdout())
+	sc.Buffer(make([]byte, 64*1024), 4<<20)
+	for sc.Scan() {
+		if parser != nil {
+			handleEvents(parser.Parse(sc.Bytes()))
+		}
+	}
+
+	_, _ = proc.Wait()
+	<-stderrDone
+	if parser != nil {
+		handleEvents(parser.Finish())
+	}
+
+	t.mu.Lock()
+	interrupted = t.interrupted
+	t.mu.Unlock()
+}
+
+func setEnvVar(env []string, key, val string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	replaced := false
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			out = append(out, prefix+val)
+			replaced = true
+			continue
+		}
+		out = append(out, kv)
+	}
+	if !replaced {
+		out = append(out, prefix+val)
+	}
+	return out
+}

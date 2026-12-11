@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/agent-lend/agent-lend/internal/adapters"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
 
@@ -42,17 +43,23 @@ type chatSession struct {
 	attached chan struct{}
 	done     chan struct{}
 
-	mu        sync.Mutex
-	codec     *protocol.ControlCodec
-	stream    io.ReadWriteCloser
-	claudeID  string
-	resumable bool // claudeID names a conversation that exists
-	turn      *chatTurn
-	paused    *protocol.TurnEvent
-	closing   bool
-	relay     transcriptLog
-	mcp       map[string]chan io.ReadWriteCloser
-	authNoted bool
+	mu            sync.Mutex
+	codec         *protocol.ControlCodec
+	stream        io.ReadWriteCloser
+	claudeID      string
+	resumable     bool // claudeID names a conversation that exists
+	turn          *chatTurn
+	paused        *protocol.TurnEvent
+	closing       bool
+	relay         transcriptLog
+	mcp           map[string]chan io.ReadWriteCloser
+	authNoted     bool
+	adapter       adapters.Adapter
+	adapterSpec   *adapters.LaunchSpec
+	adapterParser adapters.ExecStreamParser
+	adapterSecret string
+	agyHook       *AgyHookServer
+	stopTelemetry func()
 
 	closeOnce sync.Once
 	turnWG    sync.WaitGroup
@@ -266,6 +273,10 @@ func (s *chatSession) deliverMCP(turnID string, stream io.ReadWriteCloser) bool 
 }
 
 func (s *chatSession) runTurn(t *chatTurn, req protocol.TurnRequest) {
+	if s.adapter != nil {
+		s.runAdapterTurn(t, req)
+		return
+	}
 	interrupted := false
 	failed := ""
 	defer func() {
@@ -470,6 +481,10 @@ func (s *chatSession) interruptTurn() {
 	if already || proc == nil {
 		return
 	}
+	if s.adapter != nil {
+		_ = proc.Kill()
+		return
+	}
 	t.stdinMu.Lock()
 	err := writeInterrupt(proc.Stdin(), "interrupt-"+t.id)
 	t.stdinMu.Unlock()
@@ -531,7 +546,22 @@ func (s *chatSession) closeSession(reason string, handoff, withSummary bool) {
 		codec, stream := s.codec, s.stream
 		mcp := s.mcp
 		s.mcp = map[string]chan io.ReadWriteCloser{}
+		stopTel := s.stopTelemetry
+		s.stopTelemetry = nil
+		agyHook := s.agyHook
+		s.agyHook = nil
+		adSpec := s.adapterSpec
+		s.adapterSpec = nil
 		s.mu.Unlock()
+		if stopTel != nil {
+			stopTel()
+		}
+		if agyHook != nil {
+			_ = agyHook.Close()
+		}
+		if adSpec != nil && adSpec.Cleanup != nil {
+			_ = adSpec.Cleanup()
+		}
 		for _, ch := range mcp {
 			select {
 			case st := <-ch:
@@ -569,7 +599,7 @@ func (s *chatSession) sendHandoff(reason string, withSummary bool) {
 	}
 	transcript := renderTranscript(entries)
 	summary := ""
-	if withSummary {
+	if withSummary && s.adapter == nil {
 		summary = s.d.summarize(s.leaseID, s.id, transcript)
 	}
 	h := buildHandoff(s.leaseID, s.id, reason, summary, transcript)
