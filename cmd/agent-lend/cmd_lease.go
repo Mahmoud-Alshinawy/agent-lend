@@ -160,6 +160,9 @@ func cmdRequest(ctx context.Context, a *app, args []string) error {
 	if _, err := parse(fs, args); err != nil {
 		return err
 	}
+	explicit := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+
 	agentName := strings.ToLower(strings.TrimSpace(*agent))
 	switch agentName {
 	case "claude", "codex", "opencode", "agy", "antigravity":
@@ -179,14 +182,8 @@ func cmdRequest(ctx context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
-	conn, err := client.Connect(ctx, env.peer, a.dialOptions(env.bcfg))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = conn.Close() }()
 
-	fmt.Fprintf(a.err, "Waiting for %s to approve the lease...\n", env.peer.Name)
-	approval, err := conn.RequestLease(ctx, protocol.LeaseRequest{
+	req := protocol.LeaseRequest{
 		Agent:          agentName,
 		Provider:       strings.TrimSpace(*provider),
 		WeeklyPct:      *weekly,
@@ -199,7 +196,21 @@ func cmdRequest(ctx context.Context, a *app, args []string) error {
 		Private:        *private,
 		RequestedModel: *sf.model,
 		WorkdirHint:    env.project,
-	})
+	}
+	if *sf.exec == "" && !hasAnyLeaseLimitFlag(explicit) {
+		if err := a.pickLeaseRequest(&req, explicit["agent"]); err != nil {
+			return err
+		}
+	}
+
+	conn, err := client.Connect(ctx, env.peer, a.dialOptions(env.bcfg))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+
+	fmt.Fprintf(a.err, "Waiting for %s to approve the %s lease...\n", env.peer.Name, canonicalAgent(req.Agent))
+	approval, err := conn.RequestLease(ctx, req)
 	if err != nil {
 		return err
 	}

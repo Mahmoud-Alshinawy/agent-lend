@@ -9,6 +9,7 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/client"
 	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/protocol"
 	"github.com/agent-lend/agent-lend/internal/service"
 )
 
@@ -180,5 +181,197 @@ func (a *app) resolveOrPickLender(peersPath, name, fallback string, interactive 
 			return config.Peer{}, err
 		}
 		return lenders[idx], nil
+	}
+}
+
+func hasAnyLeaseLimitFlag(explicit map[string]bool) bool {
+	for _, f := range []string{"hours", "5h", "weekly", "usd", "turns", "tokens"} {
+		if explicit[f] {
+			return true
+		}
+	}
+	return false
+}
+
+// pickLeaseRequest walks the user through picking an agent (if not already
+// specified), duration in hours, and quota cap so they never have to memorize
+// flags like --hours, --5h, or --weekly.
+func (a *app) pickLeaseRequest(req *protocol.LeaseRequest, agentSpecified bool) error {
+	if !agentSpecified {
+		agents := []string{"claude", "codex", "opencode", "agy"}
+		idx, err := a.pick("Agent:", "Pick an agent", []string{
+			"claude",
+			"codex",
+			"opencode",
+			"agy (experimental)",
+		}, 0)
+		if err != nil {
+			return err
+		}
+		req.Agent = agents[idx]
+	}
+
+	agent := canonicalAgent(req.Agent)
+	if agent == "opencode" && req.Provider == "" {
+		prov, err := a.prompt("OpenCode provider (e.g. openrouter/anthropic)", "")
+		if err != nil {
+			return err
+		}
+		if strings.EqualFold(prov, "q") || strings.EqualFold(prov, "cancel") {
+			return errPickCancelled
+		}
+		req.Provider = strings.TrimSpace(prov)
+	}
+
+	// Duration (hours).
+	hourPresets := []float64{1, 2, 4, 8, 0}
+	dIdx, err := a.pick("Duration:", "Pick duration", []string{
+		"1 hour",
+		"2 hours",
+		"4 hours",
+		"8 hours",
+		"Lender default",
+		"Custom hours...",
+	}, 0)
+	if err != nil {
+		return err
+	}
+	if dIdx < len(hourPresets) {
+		req.MaxHours = hourPresets[dIdx]
+	} else {
+		h, err := a.promptFloat("Duration in hours (e.g. 0.5, 3, 24)", 0, 720, false)
+		if err != nil {
+			return err
+		}
+		req.MaxHours = h
+	}
+
+	// Quota caps tailored to the chosen agent.
+	switch agent {
+	case "claude", "codex":
+		fivePresets := []float64{10, 20, 30, 0}
+		fIdx, err := a.pick("5-hour quota cap:", "Pick 5-hour cap", []string{
+			"10%",
+			"20%",
+			"30%",
+			"No 5-hour cap",
+			"Custom %...",
+		}, 0)
+		if err != nil {
+			return err
+		}
+		if fIdx < len(fivePresets) {
+			req.FiveHourPct = fivePresets[fIdx]
+		} else {
+			pct, err := a.promptFloat("5-hour quota cap % (1-100)", 0, 100, false)
+			if err != nil {
+				return err
+			}
+			req.FiveHourPct = pct
+		}
+
+		weekPresets := []float64{0, 5, 10, 20}
+		wIdx, err := a.pick("Weekly quota cap:", "Pick weekly cap", []string{
+			"No weekly cap",
+			"5%",
+			"10%",
+			"20%",
+			"Custom %...",
+		}, 0)
+		if err != nil {
+			return err
+		}
+		if wIdx < len(weekPresets) {
+			req.WeeklyPct = weekPresets[wIdx]
+		} else {
+			pct, err := a.promptFloat("Weekly quota cap % (1-100)", 0, 100, false)
+			if err != nil {
+				return err
+			}
+			req.WeeklyPct = pct
+		}
+
+	case "opencode":
+		usdPresets := []float64{2, 5, 10, 0}
+		uIdx, err := a.pick("Budget cap (USD):", "Pick budget cap", []string{
+			"$2",
+			"$5",
+			"$10",
+			"No USD cap",
+			"Custom $...",
+		}, 0)
+		if err != nil {
+			return err
+		}
+		if uIdx < len(usdPresets) {
+			req.MaxUSD = usdPresets[uIdx]
+		} else {
+			usd, err := a.promptFloat("Budget cap in USD (e.g. 3.50)", 0, 10000, false)
+			if err != nil {
+				return err
+			}
+			req.MaxUSD = usd
+		}
+
+	case "agy":
+		turnPresets := []int64{10, 25, 50, 0}
+		tIdx, err := a.pick("Turn cap:", "Pick turn cap", []string{
+			"10 turns",
+			"25 turns",
+			"50 turns",
+			"No turn cap",
+			"Custom turns...",
+		}, 0)
+		if err != nil {
+			return err
+		}
+		if tIdx < len(turnPresets) {
+			req.MaxTurns = turnPresets[tIdx]
+		} else {
+			turns, err := a.promptInt("Turn cap (e.g. 15)", 1, 10000)
+			if err != nil {
+				return err
+			}
+			req.MaxTurns = turns
+		}
+	}
+
+	return nil
+}
+
+func (a *app) promptFloat(question string, minVal, maxVal float64, allowZero bool) (float64, error) {
+	for {
+		ans, err := a.prompt(question, "")
+		if err != nil {
+			return 0, err
+		}
+		lower := strings.ToLower(strings.TrimSpace(ans))
+		if lower == "q" || lower == "quit" || lower == "cancel" {
+			return 0, errPickCancelled
+		}
+		cleaned := strings.TrimSpace(strings.TrimPrefix(strings.TrimSuffix(ans, "%"), "$"))
+		v, convErr := strconv.ParseFloat(cleaned, 64)
+		if convErr == nil && v <= maxVal && (v > minVal || (allowZero && v == 0)) {
+			return v, nil
+		}
+		fmt.Fprintf(a.err, "Enter a number greater than %.0f and at most %.0f (or q to cancel).\n", minVal, maxVal)
+	}
+}
+
+func (a *app) promptInt(question string, minVal, maxVal int64) (int64, error) {
+	for {
+		ans, err := a.prompt(question, "")
+		if err != nil {
+			return 0, err
+		}
+		lower := strings.ToLower(strings.TrimSpace(ans))
+		if lower == "q" || lower == "quit" || lower == "cancel" {
+			return 0, errPickCancelled
+		}
+		v, convErr := strconv.ParseInt(strings.TrimSpace(ans), 10, 64)
+		if convErr == nil && v >= minVal && v <= maxVal {
+			return v, nil
+		}
+		fmt.Fprintf(a.err, "Enter a whole number between %d and %d (or q to cancel).\n", minVal, maxVal)
 	}
 }

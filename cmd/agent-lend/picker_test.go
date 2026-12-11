@@ -238,3 +238,85 @@ func TestStopAndRevoke_QuickPickerForLentLeases(t *testing.T) {
 		t.Fatalf("stop with none: exit=%d stderr=%q", code, h.stderr.String())
 	}
 }
+
+func TestPickLeaseRequest(t *testing.T) {
+	t.Parallel()
+
+	t.Run("all defaults via Enter gives claude 1h 10pct-5h", func(t *testing.T) {
+		t.Parallel()
+		var out, errBuf bytes.Buffer
+		a := newApp(streams{in: strings.NewReader("\n\n\n\n"), out: &out, err: &errBuf})
+		req := protocol.LeaseRequest{Agent: "claude"}
+		if err := a.pickLeaseRequest(&req, false); err != nil {
+			t.Fatalf("pickLeaseRequest: %v", err)
+		}
+		if req.Agent != "claude" || req.MaxHours != 1 || req.FiveHourPct != 10 || req.WeeklyPct != 0 {
+			t.Fatalf("got %+v, want claude 1h 5h=10 weekly=0", req)
+		}
+	})
+
+	t.Run("custom duration and percentages skip agent prompt when specified", func(t *testing.T) {
+		t.Parallel()
+		// Duration=6 (custom 3.5), 5h=5 (custom 15%), Weekly=5 (custom 7.5%)
+		var out, errBuf bytes.Buffer
+		a := newApp(streams{in: strings.NewReader("6\n3.5\n5\n15%\n5\n7.5%\n"), out: &out, err: &errBuf})
+		req := protocol.LeaseRequest{Agent: "codex"}
+		if err := a.pickLeaseRequest(&req, true); err != nil {
+			t.Fatalf("pickLeaseRequest: %v", err)
+		}
+		if strings.Contains(errBuf.String(), "Pick an agent") {
+			t.Errorf("should not prompt for agent when already specified:\n%s", errBuf.String())
+		}
+		if req.Agent != "codex" || req.MaxHours != 3.5 || req.FiveHourPct != 15 || req.WeeklyPct != 7.5 {
+			t.Fatalf("got %+v, want codex 3.5h 5h=15 weekly=7.5", req)
+		}
+	})
+
+	t.Run("opencode picks provider and USD budget", func(t *testing.T) {
+		t.Parallel()
+		// Agent=3 (opencode), provider, Duration=2 (2h), USD=2 ($5)
+		var out, errBuf bytes.Buffer
+		a := newApp(streams{in: strings.NewReader("3\nopenrouter/anthropic\n2\n2\n"), out: &out, err: &errBuf})
+		req := protocol.LeaseRequest{Agent: "claude"}
+		if err := a.pickLeaseRequest(&req, false); err != nil {
+			t.Fatalf("pickLeaseRequest: %v", err)
+		}
+		if req.Agent != "opencode" || req.Provider != "openrouter/anthropic" || req.MaxHours != 2 || req.MaxUSD != 5 {
+			t.Fatalf("got %+v", req)
+		}
+	})
+
+	t.Run("agy picks lender default hours and custom turns", func(t *testing.T) {
+		t.Parallel()
+		// Agent=4 (agy), Duration=5 (lender default), Turns=5 (custom 15)
+		var out, errBuf bytes.Buffer
+		a := newApp(streams{in: strings.NewReader("4\n5\n5\n15\n"), out: &out, err: &errBuf})
+		req := protocol.LeaseRequest{Agent: "claude"}
+		if err := a.pickLeaseRequest(&req, false); err != nil {
+			t.Fatalf("pickLeaseRequest: %v", err)
+		}
+		if req.Agent != "agy" || req.MaxHours != 0 || req.MaxTurns != 15 {
+			t.Fatalf("got %+v", req)
+		}
+	})
+
+	t.Run("request command cancels cleanly on q without connecting", func(t *testing.T) {
+		t.Parallel()
+		h := newHarness(t)
+		if err := client.SaveLender(h.paths.PeersPath(), config.Peer{
+			ID:        "peer-alice",
+			Name:      "alice",
+			Role:      config.RoleLender,
+			Endpoints: config.PeerEndpoints{LAN: "127.0.0.1:1"},
+			Token:     "tok-a",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if code := h.run(t, "1\nq\n", "request"); code != exitOK {
+			t.Fatalf("request cancel exit = %d, stderr:\n%s", code, h.stderr.String())
+		}
+		if !strings.Contains(h.stderr.String(), "Duration:") || !strings.Contains(h.stderr.String(), "Cancelled.") {
+			t.Errorf("unexpected stderr:\n%s", h.stderr.String())
+		}
+	})
+}
