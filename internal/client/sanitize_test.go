@@ -42,6 +42,8 @@ func TestSanitizer_Filter(t *testing.T) {
 		{"xtwinops", "\x1b[8;100;100t\x1b[21t\x1b[22;0tok", "ok"},
 		{"q with intermediates or private", "\x1b[2 q\x1b[1\"q\x1b[>qok", "ok"},
 		{"decstr kept", "\x1b[!p", "\x1b[!p"},
+		{"decid dropped", "a\x1bZb", "ab"},
+		{"esc z after intermediate kept", "\x1b#Z", "\x1b#Z"},
 		{"raw c1 csi dropped", "a\x9b6nb", "a6nb"},
 		{"raw c1 osc dropped", "a\x9d52;c;?\x07b", "a52;c;?\x07b"},
 		{"stray continuation", "a\x80\xbfb", "ab"},

@@ -218,6 +218,9 @@ func (s *Sanitizer) escape(dst []byte, b byte) []byte {
 			s.state = stString
 			s.seq = s.seq[:0]
 			return dst
+		case 'Z': // DECID: identification query, answered like DA
+			s.reset()
+			return dst
 		}
 	}
 	switch {

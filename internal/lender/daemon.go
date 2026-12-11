@@ -519,25 +519,48 @@ func (d *Daemon) addPairedPeer(name, spki string, endpoints protocol.EndpointInf
 		AddedAt:   time.Now().UTC(),
 	}
 
-	d.peersMu.Lock()
-	defer d.peersMu.Unlock()
-	if err := d.peers.Upsert(p); err != nil {
-		return config.Peer{}, "", err
-	}
-	if err := config.SavePeers(d.paths.PeersPath(), d.peers); err != nil {
+	if err := d.upsertPeer(func(*config.PeerStore) (config.Peer, bool) { return p, true }); err != nil {
 		return config.Peer{}, "", err
 	}
 	return p, token, nil
 }
 
 func (d *Daemon) touchPeerLastSeen(peerID string) {
+	_ = d.upsertPeer(func(fresh *config.PeerStore) (config.Peer, bool) {
+		p, ok := fresh.GetByID(peerID)
+		if !ok {
+			p, ok = d.peers.GetByID(peerID)
+		}
+		p.LastSeenAt = time.Now().UTC()
+		return p, ok
+	})
+}
+
+// upsertPeer reloads peers.json, upserts the peer chosen by pick into that
+// fresh copy, saves it and adopts it as d.peers. Reloading first keeps
+// entries other processes wrote meanwhile, such as lenders added by
+// `agent-lend join` on a machine that both lends and borrows.
+func (d *Daemon) upsertPeer(pick func(fresh *config.PeerStore) (config.Peer, bool)) error {
 	d.peersMu.Lock()
 	defer d.peersMu.Unlock()
-	if p, ok := d.peers.GetByID(peerID); ok {
-		p.LastSeenAt = time.Now().UTC()
-		_ = d.peers.Upsert(p)
-		_ = config.SavePeers(d.paths.PeersPath(), d.peers)
+	fresh, err := config.LoadPeers(d.paths.PeersPath())
+	if errors.Is(err, os.ErrNotExist) {
+		fresh = config.NewPeerStore()
+	} else if err != nil {
+		return fmt.Errorf("reload peers: %w", err)
 	}
+	p, ok := pick(fresh)
+	if !ok {
+		return nil
+	}
+	if err := fresh.Upsert(p); err != nil {
+		return err
+	}
+	if err := config.SavePeers(d.paths.PeersPath(), fresh); err != nil {
+		return err
+	}
+	d.peers = fresh
+	return nil
 }
 
 func randomID(prefix string) (string, error) {
