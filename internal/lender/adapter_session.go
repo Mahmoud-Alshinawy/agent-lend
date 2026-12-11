@@ -181,17 +181,15 @@ func (s *chatSession) runAdapterTurn(t *chatTurn, req protocol.TurnRequest) {
 	var failed string
 	var interrupted bool
 	defer func() {
-		s.mu.Lock()
-		if s.turn == t {
-			s.turn = nil
-		}
-		s.mu.Unlock()
-		close(t.done)
 		if failed != "" {
 			s.send(protocol.TurnEvent{TurnID: t.id, Kind: protocol.TurnError, Text: failed, IsError: true})
 		}
 		s.send(protocol.TurnEvent{TurnID: t.id, Kind: protocol.TurnEnd, Interrupted: interrupted, IsError: failed != ""})
 	}()
+
+	s.mu.Lock()
+	s.relay.add("user", req.Prompt)
+	s.mu.Unlock()
 
 	if err := s.ensureAdapterPrepared(context.Background()); err != nil {
 		failed = fmt.Sprintf("could not prepare %s on the lender: %v", s.adapter.Name(), err)
@@ -225,7 +223,7 @@ func (s *chatSession) runAdapterTurn(t *chatTurn, req protocol.TurnRequest) {
 		s.mu.Unlock()
 		failed = "timed out waiting for the borrower's tool stream"
 		return
-	case <-s.done:
+	case <-s.gate.Done():
 		timer.Stop()
 		return
 	}
@@ -288,7 +286,7 @@ func (s *chatSession) runAdapterTurn(t *chatTurn, req protocol.TurnRequest) {
 				s.send(protocol.TurnEvent{TurnID: t.id, Kind: protocol.TurnTextDelta, Text: ev.Text})
 			case adapters.EventToolCall:
 				s.mu.Lock()
-				s.relay.add("assistant", fmt.Sprintf("\n- → %s %s\n", ev.ToolName, ev.ToolBrief))
+				s.relay.add("tool", fmt.Sprintf("→ %s %s", ev.ToolName, ev.ToolBrief))
 				s.mu.Unlock()
 				s.send(protocol.TurnEvent{TurnID: t.id, Kind: protocol.TurnToolCall, Tool: ev.ToolName, Text: ev.ToolBrief})
 			case adapters.EventToolResult:
@@ -321,7 +319,7 @@ func (s *chatSession) runAdapterTurn(t *chatTurn, req protocol.TurnRequest) {
 		}
 	}
 
-	_, _ = proc.Wait()
+	exitCode, waitErr := proc.Wait()
 	<-stderrDone
 	if parser != nil {
 		handleEvents(parser.Finish())
@@ -330,6 +328,14 @@ func (s *chatSession) runAdapterTurn(t *chatTurn, req protocol.TurnRequest) {
 	t.mu.Lock()
 	interrupted = t.interrupted
 	t.mu.Unlock()
+
+	if !interrupted && failed == "" && (waitErr != nil || exitCode != 0) {
+		if line := lastLine(stderr.String()); line != "" {
+			failed = fmt.Sprintf("%s failed: %s", s.adapter.Name(), truncateRunes(line, 200))
+		} else {
+			failed = fmt.Sprintf("%s exited with code %d", s.adapter.Name(), exitCode)
+		}
+	}
 }
 
 func setEnvVar(env []string, key, val string) []string {

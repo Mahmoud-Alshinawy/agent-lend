@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -200,4 +202,280 @@ func TestAgyHookServer_DeniesLocalToolsCountsTurnsAndCutsOff(t *testing.T) {
 	}
 	_ = io.EOF
 	_ = time.Second
+}
+
+func TestQuotaEngine_CodexAttributionAndClaudeIsolation(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	fhReset := now.Add(4 * time.Hour).Unix()
+	wkReset := now.Add(72 * time.Hour).Unix()
+
+	eng, err := NewQuotaEngine(nil, 25, WithQuotaClock(func() time.Time { return now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.CreateLease(LeaseCreateParams{ID: "lease-claude", PeerID: "p1", Agent: "claude", WeeklyCapPct: 30}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.CreateLease(LeaseCreateParams{ID: "lease-codex", PeerID: "p2", Agent: "codex", WeeklyCapPct: 10, FiveHourCapPct: 50}); err != nil {
+		t.Fatal(err)
+	}
+
+	f64 := func(v float64) *float64 { return &v }
+	i64 := func(v int64) *int64 { return &v }
+
+	// Baseline for Codex (20% 5h, 15% 7d).
+	_, _ = eng.IngestAdapterSample("lease-codex", adapters.TelemetrySample{
+		FiveHourUsedPct:  f64(20),
+		FiveHourResetsAt: i64(fhReset),
+		SevenDayUsedPct:  f64(15),
+		SevenDayResetsAt: i64(wkReset),
+	})
+
+	// Codex incurs tokens (no USD!) and hits 80% 5h (inside 25% reserve) + 20% 7d (+5% weekly).
+	_, _ = eng.IngestAdapterSample("lease-codex", adapters.TelemetrySample{
+		FiveHourUsedPct:  f64(80),
+		FiveHourResetsAt: i64(fhReset),
+		SevenDayUsedPct:  f64(20),
+		SevenDayResetsAt: i64(wkReset),
+		InputTokens:      500,
+		OutputTokens:     200,
+		Turns:            1,
+	})
+
+	codexRec, _ := eng.GetLease("lease-codex")
+	if codexRec.State != protocol.LeasePaused || codexRec.PauseCause != PauseLenderReserve {
+		t.Fatalf("codex lease = (%s, %s), want (paused, lender_reserve)", codexRec.State, codexRec.PauseCause)
+	}
+	if codexRec.UsedWeeklyPct < 4.9 {
+		t.Fatalf("codex UsedWeeklyPct = %.2f, want ~5.0 (attributed from tokens without USD)", codexRec.UsedWeeklyPct)
+	}
+
+	// Claude lease and Claude's global snapshot MUST be completely unaffected.
+	claudeRec, _ := eng.GetLease("lease-claude")
+	if claudeRec.State != protocol.LeaseActive || claudeRec.UsedWeeklyPct != 0 {
+		t.Fatalf("claude lease contaminated by codex telemetry: %+v", claudeRec)
+	}
+	if snap := eng.Snapshot(); snap.FiveHourUtilization != 0 {
+		t.Fatalf("claude global FiveHourUtilization = %.2f, want 0", snap.FiveHourUtilization)
+	}
+
+	// Another Codex tick (+5% weekly -> 10% total) hits Codex WeeklyCapPct=10% -> expires Codex.
+	_, _ = eng.IngestAdapterSample("lease-codex", adapters.TelemetrySample{
+		FiveHourUsedPct:  f64(80),
+		FiveHourResetsAt: i64(fhReset),
+		SevenDayUsedPct:  f64(25),
+		SevenDayResetsAt: i64(wkReset),
+		InputTokens:      900,
+		OutputTokens:     400,
+		Turns:            2,
+	})
+	codexRec, _ = eng.GetLease("lease-codex")
+	if codexRec.State != protocol.LeaseExpired {
+		t.Fatalf("codex lease after hitting 10%% weekly cap = %s, want expired", codexRec.State)
+	}
+	claudeRec, _ = eng.GetLease("lease-claude")
+	if claudeRec.State != protocol.LeaseActive {
+		t.Fatalf("claude lease state = %s, want active", claudeRec.State)
+	}
+}
+
+type fakeAdapterProcRunner struct {
+	prompts []string
+	resumes []string
+	onTurn  func(turn int, stdout io.Writer)
+}
+
+func (r *fakeAdapterProcRunner) Start(_ context.Context, spec ProcessSpec) (Process, error) {
+	p := newFakeProc()
+	turn := len(r.prompts) + 1
+	// Extract prompt and resume from Codex-style args: `exec resume ... <id> <prompt>`.
+	prompt := ""
+	resume := ""
+	hasResume := false
+	for _, a := range spec.Args {
+		if a == "resume" {
+			hasResume = true
+		}
+	}
+	if len(spec.Args) > 0 {
+		prompt = spec.Args[len(spec.Args)-1]
+	}
+	if hasResume && len(spec.Args) >= 2 {
+		resume = spec.Args[len(spec.Args)-2]
+	}
+	r.prompts = append(r.prompts, prompt)
+	r.resumes = append(r.resumes, resume)
+	go func() {
+		r.onTurn(turn, p.stdoutW)
+		p.finish(0)
+	}()
+	return p, nil
+}
+
+func TestAdapterSession_EndToEndMultiTurnResumeAndHandoff(t *testing.T) {
+	t.Parallel()
+
+	// Use a real Codex adapter with a fake binary path and temp CODEX_HOME so Prepare/TurnArgs/NewParser are exercised.
+	codexHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(codexHome, "auth.json"), []byte(`{"token":"fake"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(codexHome, "models_cache.json"), []byte(`{"models":[{"slug":"gpt-5"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fakeCodexBin := filepath.Join(codexHome, "fake-codex")
+	fakeScript := "#!/bin/sh\ncase \"$*\" in *enabled=true*) echo '[{\"type\":\"additional_tools\",\"tools\":[{\"type\":\"namespace\",\"name\":\"functions\",\"tools\":[{\"name\":\"request_user_input\"}]}]}]';; *) echo '[]';; esac\n"
+	if err := os.WriteFile(fakeCodexBin, []byte(fakeScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	codex := adapters.NewCodex()
+	codex.Binary = fakeCodexBin
+	codex.LenderHome = codexHome
+	reg, err := adapters.NewRegistry(&detectOKAdapter{Adapter: codex})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &fakeAdapterProcRunner{
+		onTurn: func(turn int, w io.Writer) {
+			if turn == 1 {
+				_, _ = io.WriteString(w, `{"type":"thread.started","thread_id":"thread-abc"}`+"\n")
+				_, _ = io.WriteString(w, `{"type":"item.started","item":{"type":"mcp_tool_call","server":"remote","tool":"read_file","arguments":{"path":"notes.txt"}}}`+"\n")
+				_, _ = io.WriteString(w, `{"type":"item.completed","item":{"type":"agent_message","text":"First reply"}}`+"\n")
+				_, _ = io.WriteString(w, `{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":50}}`+"\n")
+				return
+			}
+			_, _ = io.WriteString(w, `{"type":"item.completed","item":{"type":"agent_message","text":"Second reply"}}`+"\n")
+			_, _ = io.WriteString(w, `{"type":"turn.completed","usage":{"input_tokens":120,"output_tokens":60}}`+"\n")
+		},
+	}
+
+	tmp := t.TempDir()
+	cfg := config.DefaultLenderConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.DisplayName = "lender-codex"
+	plat := &fakePlatform{baseDir: tmp + "/eph"}
+
+	d, err := NewDaemon(DaemonOptions{
+		Config:        cfg,
+		Paths:         config.Paths{ConfigDir: tmp + "/cfg", DataDir: tmp + "/data"},
+		Platform:      plat,
+		Adapters:      reg,
+		LauncherOpts:  []LauncherOption{WithProcessRunner(runner), WithLaunchStagger(0)},
+		TimerInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Stop() }()
+
+	// Pair + Auth + Request Codex lease.
+	code, _, _ := d.GeneratePairingCode()
+	_, pairCodec := dialTestClient(t, d.Addr(), d.SPKIPin())
+	_ = pairCodec.WriteMessage(protocol.MsgPairRequest, "p", protocol.PairRequest{Code: code, PeerName: "borrower"})
+	pairEnv, _ := pairCodec.ReadEnvelope()
+	pr, _ := protocol.DecodePayload[protocol.PairResponse](pairEnv)
+
+	mux, ctrl := dialTestClient(t, d.Addr(), d.SPKIPin())
+	_ = ctrl.WriteMessage(protocol.MsgAuthRequest, "a", protocol.AuthRequest{PeerID: pr.PeerID, Token: pr.Token})
+	_, _ = ctrl.ReadEnvelope()
+
+	_ = ctrl.WriteMessage(protocol.MsgLeaseRequest, "l", protocol.LeaseRequest{RequestID: "r1", Agent: "codex", MaxHours: 1})
+	leaseEnv, _ := ctrl.ReadEnvelope()
+	la, _ := protocol.DecodePayload[protocol.LeaseApproval](leaseEnv)
+	if !la.Approved || la.Agent != "codex" {
+		t.Fatalf("codex lease approval = %+v", la)
+	}
+
+	// Open chat session.
+	_ = ctrl.WriteMessage(protocol.MsgSessionOpen, "o", protocol.SessionOpen{
+		LeaseID: la.LeaseID, SessionID: "sess-codex", Workdir: "/proj", Chat: true,
+	})
+	ackEnv, _ := ctrl.ReadEnvelope()
+	ack, _ := protocol.DecodePayload[protocol.SessionOpenAck](ackEnv)
+	if !ack.Accepted || ack.Agent != "codex" {
+		t.Fatalf("session open ack = %+v", ack)
+	}
+
+	chatStream, err := protocol.OpenTypedStream(mux, protocol.StreamHeader{Type: protocol.StreamChat, SessionID: "sess-codex"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = chatStream.Close() }()
+	chatCodec := protocol.NewControlCodec(chatStream)
+
+	runTurn := func(tid, prompt string) string {
+		t.Helper()
+		_ = chatCodec.WriteMessage(protocol.MsgTurnRequest, "", protocol.TurnRequest{SessionID: "sess-codex", TurnID: tid, Prompt: prompt})
+		mcpS, err := protocol.OpenTypedStream(mux, protocol.StreamHeader{Type: protocol.StreamMCP, SessionID: "sess-codex/" + tid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() { _, _ = io.Copy(io.Discard, mcpS) }()
+		var text strings.Builder
+		for {
+			env, err := chatCodec.ReadEnvelope()
+			if err != nil {
+				t.Fatalf("read turn %s: %v", tid, err)
+			}
+			if env.Type != protocol.MsgTurnEvent {
+				continue
+			}
+			ev, _ := protocol.DecodePayload[protocol.TurnEvent](env)
+			if ev.Kind == protocol.TurnError {
+				t.Logf("turn %s error: %s", tid, ev.Text)
+			}
+			if ev.Kind == protocol.TurnTextDelta {
+				text.WriteString(ev.Text)
+			}
+			if ev.Kind == protocol.TurnEnd {
+				if ev.IsError {
+					t.Fatalf("turn %s ended with error", tid)
+				}
+				return text.String()
+			}
+		}
+	}
+
+	if got := runTurn("t1", "inspect repo"); got != "First reply" {
+		t.Fatalf("turn 1 text = %q, want First reply", got)
+	}
+	if got := runTurn("t2", "follow up"); got != "Second reply" {
+		t.Fatalf("turn 2 text = %q, want Second reply", got)
+	}
+	if len(runner.resumes) != 2 || runner.resumes[0] != "" || runner.resumes[1] != "thread-abc" {
+		t.Fatalf("resumes = %v, want ['', 'thread-abc']", runner.resumes)
+	}
+
+	// Revoke lease -> verify handoff transcript contains user prompt, tool call, and assistant text.
+	if _, err := d.RevokeLease(la.LeaseID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	var handoff protocol.SessionHandoff
+	for {
+		env, err := chatCodec.ReadEnvelope()
+		if err != nil {
+			t.Fatalf("read handoff: %v", err)
+		}
+		if env.Type == protocol.MsgSessionHandoff {
+			handoff, _ = protocol.DecodePayload[protocol.SessionHandoff](env)
+			break
+		}
+	}
+	for _, want := range []string{"inspect repo", "read_file", "First reply", "Second reply"} {
+		if !strings.Contains(handoff.Transcript, want) {
+			t.Errorf("handoff transcript missing %q:\n%s", want, handoff.Transcript)
+		}
+	}
+}
+
+type detectOKAdapter struct{ adapters.Adapter }
+
+func (d *detectOKAdapter) Detect(context.Context) adapters.DetectResult {
+	return adapters.DetectResult{Agent: d.Name(), Binary: "/usr/bin/true", AuthOK: true}
 }

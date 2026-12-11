@@ -292,7 +292,7 @@ func (s *session) handleREPLEnvelope(env protocol.Envelope) bool {
 func (s *session) title() string {
 	t := sessionTitle(s.opts.PeerName, s.ack.Agent, s.g.ProjectDir())
 	if s.paused != nil {
-		t = "\x1b]2;" + stripControls("[PAUSED] [BORROWED: "+s.opts.PeerName+"/claude] "+s.g.ProjectDir()) + "\x07"
+		t = sessionTitleWithTag("[PAUSED]", s.opts.PeerName, s.ack.Agent, s.g.ProjectDir())
 	}
 	return t
 }

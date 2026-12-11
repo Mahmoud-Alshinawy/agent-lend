@@ -9,7 +9,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/adapters"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
@@ -152,6 +151,9 @@ type QuotaEngine struct {
 	sessionMaxTurns  map[string]int64
 	sessionMaxInTok  map[string]int64
 	sessionMaxOutTok map[string]int64
+	agentWindows     map[string]*agentWindowState
+	pendingWeeklyAct map[string]float64
+	pending5hAct     map[string]float64
 
 	hasFiveHourBaseline  bool
 	lastFiveHourPct      float64
@@ -229,6 +231,9 @@ func NewQuotaEngine(store *LeaseStore, reservePct int, opts ...QuotaOption) (*Qu
 		sessionMaxTurns:  make(map[string]int64),
 		sessionMaxInTok:  make(map[string]int64),
 		sessionMaxOutTok: make(map[string]int64),
+		agentWindows:     make(map[string]*agentWindowState),
+		pendingWeeklyAct: make(map[string]float64),
+		pending5hAct:     make(map[string]float64),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -684,11 +689,11 @@ func (e *QuotaEngine) applyFiveHourLocked(fh *RateLimitWindow, now time.Time) []
 		}
 	}
 
-	// Enforce lender 5h safety reserve (account-wide hard pause).
+	// Enforce lender 5h safety reserve (account-wide hard pause for Claude leases).
 	if e.isReserveBreachedLocked() {
 		reason := fmt.Sprintf("lender 5h safety reserve reached (%.1f%% used, %d%% reserve)", e.lastFiveHourPct, e.reservePct)
 		for _, l := range e.leases {
-			if l.IsTerminal() {
+			if l.IsTerminal() || !isClaudeLease(l) {
 				continue
 			}
 			if !resetsAt.IsZero() {
@@ -879,117 +884,4 @@ func formatCountdown(d time.Duration) string {
 	default:
 		return fmt.Sprintf("%dm", mins)
 	}
-}
-
-// IngestAdapterSample feeds a third-party adapter TelemetrySample into the QuotaEngine,
-// updating rate-limit windows, USD cost, monotonic turns, and token counters, and enforcing
-// all configured caps (reserve, 5h burst, weekly %, USD, turns, and tokens).
-func (e *QuotaEngine) IngestAdapterSample(leaseID string, sample adapters.TelemetrySample) ([]QuotaTransition, error) {
-	return e.ingestAdapterSampleForSession(leaseID, leaseID, sample)
-}
-
-func (e *QuotaEngine) ingestAdapterSampleForSession(leaseID, sessionID string, sample adapters.TelemetrySample) ([]QuotaTransition, error) {
-	var transitions []QuotaTransition
-
-	// 1. Feed any reported percent windows or USD cost through the shared status-line path.
-	if sample.FiveHourUsedPct != nil || sample.SevenDayUsedPct != nil || sample.TotalCostUSD != nil {
-		payload := StatusLinePayload{SessionID: sessionID}
-		if sample.TotalCostUSD != nil {
-			payload.Cost = &StatusLineCost{TotalCostUSD: *sample.TotalCostUSD}
-		}
-		if sample.FiveHourUsedPct != nil || sample.SevenDayUsedPct != nil {
-			rl := &RateLimits{}
-			if sample.FiveHourUsedPct != nil {
-				w := &RateLimitWindow{Utilization: *sample.FiveHourUsedPct}
-				if sample.FiveHourResetsAt != nil && *sample.FiveHourResetsAt > 0 {
-					w.ResetsAt = FlexibleTime{time.Unix(*sample.FiveHourResetsAt, 0).UTC()}
-				}
-				rl.FiveHour = w
-			}
-			if sample.SevenDayUsedPct != nil {
-				w := &RateLimitWindow{Utilization: *sample.SevenDayUsedPct}
-				if sample.SevenDayResetsAt != nil && *sample.SevenDayResetsAt > 0 {
-					w.ResetsAt = FlexibleTime{time.Unix(*sample.SevenDayResetsAt, 0).UTC()}
-				}
-				rl.SevenDay = w
-			}
-			payload.RateLimits = rl
-		}
-		trs, err := e.IngestStatusLine(leaseID, sessionID, payload)
-		if err != nil {
-			return nil, err
-		}
-		transitions = append(transitions, trs...)
-	}
-
-	// 2. Update monotonic per-session turns and token counters, and enforce MaxTurns / MaxTokens.
-	e.mu.Lock()
-	rec, ok := e.leases[leaseID]
-	if !ok {
-		e.mu.Unlock()
-		return transitions, ErrLeaseNotFound
-	}
-	now := e.now().UTC()
-	key := sessionID
-	if key == "" {
-		key = leaseID
-	}
-	dirty := false
-	if sample.Turns > e.sessionMaxTurns[key] {
-		delta := sample.Turns - e.sessionMaxTurns[key]
-		e.sessionMaxTurns[key] = sample.Turns
-		rec.UsedTurns += delta
-		rec.UpdatedAt = now
-		dirty = true
-	}
-	if sample.InputTokens > e.sessionMaxInTok[key] {
-		delta := sample.InputTokens - e.sessionMaxInTok[key]
-		e.sessionMaxInTok[key] = sample.InputTokens
-		rec.UsedInputTokens += delta
-		rec.UpdatedAt = now
-		dirty = true
-	}
-	if sample.OutputTokens > e.sessionMaxOutTok[key] {
-		delta := sample.OutputTokens - e.sessionMaxOutTok[key]
-		e.sessionMaxOutTok[key] = sample.OutputTokens
-		rec.UsedOutputTokens += delta
-		rec.UpdatedAt = now
-		dirty = true
-	}
-
-	var extraTransitions []QuotaTransition
-	if !rec.IsTerminal() {
-		if rec.MaxTurns > 0 && rec.UsedTurns >= rec.MaxTurns {
-			rec.State = protocol.LeaseExpired
-			rec.PauseCause = PauseNone
-			rec.UpdatedAt = now
-			ended := now
-			rec.EndedAt = &ended
-			extraTransitions = append(extraTransitions, e.makeTransitionLocked(rec, fmt.Sprintf("turn cap reached (%d/%d turns)", rec.UsedTurns, rec.MaxTurns)))
-			dirty = true
-		} else if rec.MaxTokens > 0 && (rec.UsedInputTokens+rec.UsedOutputTokens) >= rec.MaxTokens {
-			rec.State = protocol.LeaseExpired
-			rec.PauseCause = PauseNone
-			rec.UpdatedAt = now
-			ended := now
-			rec.EndedAt = &ended
-			extraTransitions = append(extraTransitions, e.makeTransitionLocked(rec, fmt.Sprintf("token cap reached (%d/%d tokens)", rec.UsedInputTokens+rec.UsedOutputTokens, rec.MaxTokens)))
-			dirty = true
-		}
-	}
-
-	var saveErr error
-	if dirty {
-		saveErr = e.persistLocked()
-	}
-	cb := e.onChange
-	e.mu.Unlock()
-
-	if cb != nil {
-		for _, tr := range extraTransitions {
-			cb(tr)
-		}
-	}
-	transitions = append(transitions, extraTransitions...)
-	return transitions, saveErr
 }

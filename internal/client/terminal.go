@@ -89,10 +89,18 @@ const (
 // sessionTitle builds "[BORROWED: <peer>/<agent>] <dir>" with control
 // characters removed, since the peer name originates from the lender.
 func sessionTitle(peer, agent, dir string) string {
+	return sessionTitleWithTag("", peer, agent, dir)
+}
+
+func sessionTitleWithTag(tag, peer, agent, dir string) string {
 	if agent == "" {
 		agent = "claude"
 	}
-	return "\x1b]2;" + stripControls("[BORROWED: "+peer+"/"+agent+"] "+dir) + "\x07"
+	prefix := ""
+	if tag != "" {
+		prefix = tag + " "
+	}
+	return "\x1b]2;" + stripControls(prefix+"[BORROWED: "+peer+"/"+agent+"] "+dir) + "\x07"
 }
 
 func stripControls(s string) string {
