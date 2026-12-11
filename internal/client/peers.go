@@ -140,6 +140,9 @@ type BorrowedLease struct {
 	PeerName  string     `json:"peer_name"`
 	GrantedAt time.Time  `json:"granted_at"`
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	// SessionID is the session `agent-lend open` re-attaches to, so the
+	// conversation carries on after a disconnect or a lender restart.
+	SessionID string `json:"session_id,omitempty"`
 }
 
 // Expired reports whether the lease's wall-clock deadline has passed.
@@ -188,6 +191,21 @@ func (b *LeaseBook) Add(l BorrowedLease) error {
 		}
 	}
 	return config.WriteJSONAtomic(b.path, leaseBookFile{Leases: append(kept, l)})
+}
+
+// SetSession records the session to re-attach to on a lease.
+func (b *LeaseBook) SetSession(leaseID, sessionID string) error {
+	leases, err := b.List()
+	if err != nil {
+		return err
+	}
+	for i := range leases {
+		if leases[i].LeaseID == leaseID {
+			leases[i].SessionID = sessionID
+			return config.WriteJSONAtomic(b.path, leaseBookFile{Leases: leases})
+		}
+	}
+	return nil
 }
 
 // Remove forgets a lease.

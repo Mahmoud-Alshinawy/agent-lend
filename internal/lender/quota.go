@@ -151,6 +151,12 @@ type QuotaEngine struct {
 	hasSevenDayBaseline  bool
 	lastSevenDayPct      float64
 	lastSevenDayResetsAt time.Time
+
+	// When each window was last read; zero means unknown (never read, or
+	// the window reset since).
+	fiveHourObservedAt time.Time
+	sevenDayObservedAt time.Time
+	snapshotPath       string
 }
 
 // QuotaOption configures a QuotaEngine.
@@ -170,6 +176,15 @@ func WithQuotaClock(now func() time.Time) QuotaOption {
 func WithQuotaTransitionHandler(fn func(QuotaTransition)) QuotaOption {
 	return func(e *QuotaEngine) {
 		e.onChange = fn
+	}
+}
+
+// WithRateLimitSnapshot persists the latest rate-limit readings at path and
+// loads them on start, so a restarted daemon can still refuse leases inside
+// the reserve without probing.
+func WithRateLimitSnapshot(path string) QuotaOption {
+	return func(e *QuotaEngine) {
+		e.snapshotPath = path
 	}
 }
 
@@ -209,6 +224,7 @@ func NewQuotaEngine(store *LeaseStore, reservePct int, opts ...QuotaOption) (*Qu
 			opt(e)
 		}
 	}
+	e.loadRateSnapshot()
 	if store != nil {
 		records, err := store.Load()
 		if err != nil {
@@ -360,6 +376,18 @@ func (e *QuotaEngine) CheckTimers() []QuotaTransition {
 	var transitions []QuotaTransition
 	dirty := false
 
+	// A window that reset makes its last reading meaningless; the next one
+	// only arrives with an API response, so until then usage is unknown.
+	if !e.lastFiveHourResetsAt.IsZero() && !now.Before(e.lastFiveHourResetsAt) && !e.fiveHourObservedAt.IsZero() {
+		e.lastFiveHourPct = 0
+		e.fiveHourObservedAt = time.Time{}
+		e.saveRateSnapshotLocked()
+	}
+	if !e.lastSevenDayResetsAt.IsZero() && !now.Before(e.lastSevenDayResetsAt) && !e.sevenDayObservedAt.IsZero() {
+		e.sevenDayObservedAt = time.Time{}
+		e.saveRateSnapshotLocked()
+	}
+
 	for _, rec := range e.leases {
 		if rec.IsTerminal() {
 			continue
@@ -407,15 +435,17 @@ func (e *QuotaEngine) IngestStatusLine(leaseID, sessionID string, payload Status
 	e.mu.Lock()
 	now := e.now().UTC()
 
+	// An empty leaseID records account-wide readings only (the lease-request
+	// probe); its cost belongs to the lender.
 	rec, ok := e.leases[leaseID]
-	if !ok {
+	if !ok && leaseID != "" {
 		e.mu.Unlock()
 		return nil, ErrLeaseNotFound
 	}
 
 	// 1. Track per-session cost delta and accumulate unattributed borrower cost.
 	var deltaCost float64
-	if payload.Cost != nil && payload.Cost.TotalCostUSD >= 0 {
+	if rec != nil && payload.Cost != nil && payload.Cost.TotalCostUSD >= 0 {
 		costKey := sessionID
 		if costKey == "" {
 			costKey = leaseID
@@ -429,11 +459,14 @@ func (e *QuotaEngine) IngestStatusLine(leaseID, sessionID string, payload Status
 			e.sessionLastCost[costKey] = payload.Cost.TotalCostUSD
 		}
 	}
-	if deltaCost > 0 && !rec.IsTerminal() {
+	if deltaCost > 0 {
+		// An ended lease still pays for its handoff summary.
 		rec.UsedUSD += deltaCost
-		rec.PendingWeeklyCost += deltaCost
-		rec.PendingFiveHourCost += deltaCost
 		rec.UpdatedAt = now
+		if !rec.IsTerminal() {
+			rec.PendingWeeklyCost += deltaCost
+			rec.PendingFiveHourCost += deltaCost
+		}
 	}
 
 	var transitions []QuotaTransition
@@ -442,11 +475,14 @@ func (e *QuotaEngine) IngestStatusLine(leaseID, sessionID string, payload Status
 	if payload.RateLimits != nil {
 		if sd := payload.RateLimits.SevenDay; sd != nil {
 			transitions = append(transitions, e.applySevenDayLocked(sd, now)...)
+			e.sevenDayObservedAt = now
 		}
 		if fh := payload.RateLimits.FiveHour; fh != nil {
 			transitions = append(transitions, e.applyFiveHourLocked(fh, now)...)
+			e.fiveHourObservedAt = now
 		}
-	} else {
+		e.saveRateSnapshotLocked()
+	} else if rec != nil {
 		// API-key lender fallback: enforce MaxUSD when rate_limits is null.
 		if !rec.IsTerminal() && rec.MaxUSD > 0 && rec.UsedUSD >= rec.MaxUSD {
 			rec.State = protocol.LeaseExpired
@@ -474,7 +510,7 @@ func (e *QuotaEngine) IngestStatusLine(leaseID, sessionID string, payload Status
 	}
 
 	// 4. Enforce USD cap even when rate_limits is present if MaxUSD was explicitly set.
-	if !rec.IsTerminal() && rec.MaxUSD > 0 && rec.UsedUSD >= rec.MaxUSD {
+	if rec != nil && !rec.IsTerminal() && rec.MaxUSD > 0 && rec.UsedUSD >= rec.MaxUSD {
 		rec.State = protocol.LeaseExpired
 		rec.PauseCause = PauseNone
 		rec.UpdatedAt = now

@@ -85,7 +85,6 @@ func commands() []command {
 		{name: "daemon", summary: "Run the lender daemon in the foreground", run: cmdDaemon},
 		{name: "version", summary: "Print the version", run: cmdVersion},
 		{name: "_mcp-bridge", hidden: true, run: cmdMCPBridge},
-		{name: "_statusline", hidden: true, run: cmdStatusLine},
 	}
 }
 

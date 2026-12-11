@@ -15,9 +15,8 @@ import (
 )
 
 const (
-	EnvIPCSecret      = "AGENT_LEND_IPC_SECRET"
-	EnvStatusLineAddr = "AGENT_LEND_STATUSLINE_ADDR"
-	EnvMCPBridgeAddr  = "AGENT_LEND_MCP_ADDR"
+	EnvIPCSecret     = "AGENT_LEND_IPC_SECRET"
+	EnvMCPBridgeAddr = "AGENT_LEND_MCP_ADDR"
 
 	ipcSecretBytes = 32
 	ipcAuthTimeout = 5 * time.Second

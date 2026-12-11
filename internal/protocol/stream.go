@@ -28,13 +28,15 @@ type StreamType uint8
 
 const (
 	StreamControl StreamType = 1
-	StreamPTY     StreamType = 2
-	StreamMCP     StreamType = 3
+	// 2 was the raw PTY stream. Borrowers never get Claude's TUI any more, so
+	// the value is retired and an old client opening it fails clearly.
+	StreamMCP  StreamType = 3
+	StreamChat StreamType = 4
 )
 
 // Valid reports whether t is a recognized stream type.
 func (t StreamType) Valid() bool {
-	return t == StreamControl || t == StreamPTY || t == StreamMCP
+	return t == StreamControl || t == StreamMCP || t == StreamChat
 }
 
 // String returns a human-readable name for the stream type.
@@ -42,8 +44,8 @@ func (t StreamType) String() string {
 	switch t {
 	case StreamControl:
 		return "control"
-	case StreamPTY:
-		return "pty"
+	case StreamChat:
+		return "chat"
 	case StreamMCP:
 		return "mcp"
 	default:

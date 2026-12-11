@@ -53,12 +53,9 @@ func TestControlCodec_RoundTripAllMessageTypes(t *testing.T) {
 			LeaseID:             "lease-1",
 			SessionID:           "sess-1",
 			Workdir:             "/home/dev/project",
-			Term:                "xterm-256color",
-			ColorTerm:           "truecolor",
-			Cols:                120,
-			Rows:                40,
 			SystemPromptContext: "repo context",
-			ExecPrompt:          "run tests",
+			Model:               "sonnet",
+			Chat:                true,
 		}
 		if err := codec.WriteMessage(MsgSessionOpen, "id-2", in); err != nil {
 			t.Fatalf("WriteMessage() error = %v", err)

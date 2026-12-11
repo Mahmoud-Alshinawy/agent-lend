@@ -103,7 +103,7 @@ func TestIntegration_CLI(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("request --exec: %d\nstdout: %s\nstderr: %s", code, out, errOut)
 	}
-	for _, want := range []string{"borrower-secret-sauce", "ran-on-borrower", "STATUS:"} {
+	for _, want := range []string{"borrower-secret-sauce", "ran-on-borrower"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("request --exec output missing %q:\n%s", want, out)
 		}

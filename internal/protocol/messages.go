@@ -33,8 +33,11 @@ const (
 	MsgLeaseRelease   MessageType = "lease.release"
 	MsgSessionOpen    MessageType = "session.open"
 	MsgSessionOpenAck MessageType = "session.open.ack"
-	MsgSessionResize  MessageType = "session.resize"
 	MsgSessionClose   MessageType = "session.close"
+	MsgSessionHandoff MessageType = "session.handoff"
+	MsgTurnRequest    MessageType = "turn.request"
+	MsgTurnInterrupt  MessageType = "turn.interrupt"
+	MsgTurnEvent      MessageType = "turn.event"
 	MsgHeartbeat      MessageType = "heartbeat"
 	MsgHeartbeatAck   MessageType = "heartbeat.ack"
 	MsgError          MessageType = "error"
@@ -163,20 +166,21 @@ type LeaseRevoke struct {
 type LeaseRelease struct {
 	LeaseID string `json:"lease_id"`
 	Reason  string `json:"reason,omitempty"`
+	// Summary asks for a model-written summary in the handoff (lender permitting).
+	Summary bool `json:"summary,omitempty"`
 }
 
-// SessionOpen requests spawning a remote Claude session bound to a lease.
+// SessionOpen opens (or re-attaches to) a headless Claude conversation bound
+// to a lease. Reusing a SessionID re-attaches to that session's conversation.
 type SessionOpen struct {
 	LeaseID             string `json:"lease_id"`
 	SessionID           string `json:"session_id"`
 	Workdir             string `json:"workdir,omitempty"`
-	Term                string `json:"term,omitempty"`
-	ColorTerm           string `json:"color_term,omitempty"`
-	Cols                uint16 `json:"cols"`
-	Rows                uint16 `json:"rows"`
 	SystemPromptContext string `json:"system_prompt_context,omitempty"`
-	ExecPrompt          string `json:"exec_prompt,omitempty"`
 	Model               string `json:"model,omitempty"`
+	// Chat is set by every client that speaks the turn protocol. A lender
+	// refuses opens without it: older clients expected Claude's TUI.
+	Chat bool `json:"chat"`
 }
 
 // SessionOpenAck acknowledges a SessionOpen request.
@@ -184,13 +188,14 @@ type SessionOpenAck struct {
 	SessionID string `json:"session_id"`
 	Accepted  bool   `json:"accepted"`
 	Reason    string `json:"reason,omitempty"`
-}
-
-// SessionResize updates the remote PTY window size.
-type SessionResize struct {
-	SessionID string `json:"session_id"`
-	Cols      uint16 `json:"cols"`
-	Rows      uint16 `json:"rows"`
+	// Chat is set by lenders that speak the turn protocol.
+	Chat bool `json:"chat,omitempty"`
+	// Resumed reports that an earlier conversation of this session continues.
+	Resumed bool `json:"resumed,omitempty"`
+	// ConversationLost explains why an earlier conversation could not be resumed.
+	ConversationLost string `json:"conversation_lost,omitempty"`
+	// Paused is set when the lease is paused right now.
+	Paused *LeasePause `json:"paused,omitempty"`
 }
 
 // SessionClose signals that a session has ended or should be closed.
@@ -198,6 +203,71 @@ type SessionClose struct {
 	SessionID string `json:"session_id"`
 	ExitCode  int    `json:"exit_code,omitempty"`
 	Reason    string `json:"reason,omitempty"`
+}
+
+// MaxPromptBytes caps one borrower turn.
+const MaxPromptBytes = 100 * 1024
+
+// MaxHandoffBytes caps a SessionHandoff so it fits in one control frame.
+const MaxHandoffBytes = 900 * 1024
+
+// TurnRequest starts a borrower turn. Messages on a StreamChat carry no
+// lease: the stream belongs to one session.
+type TurnRequest struct {
+	SessionID string `json:"session_id"`
+	TurnID    string `json:"turn_id"`
+	Prompt    string `json:"prompt"`
+	// NewConversation drops the session's conversation and starts afresh.
+	NewConversation bool `json:"new_conversation,omitempty"`
+}
+
+// TurnInterrupt stops the running turn; the conversation is kept.
+type TurnInterrupt struct {
+	SessionID string `json:"session_id"`
+	TurnID    string `json:"turn_id,omitempty"`
+}
+
+// TurnEventKind names what a TurnEvent reports.
+type TurnEventKind string
+
+const (
+	TurnTextDelta  TurnEventKind = "text_delta"
+	TurnToolCall   TurnEventKind = "tool_call"
+	TurnToolResult TurnEventKind = "tool_result"
+	TurnUsage      TurnEventKind = "usage"
+	TurnEnd        TurnEventKind = "turn_end"
+	TurnError      TurnEventKind = "error"
+	TurnPaused     TurnEventKind = "paused"
+	TurnResumed    TurnEventKind = "resumed"
+)
+
+// TurnEvent streams what happens during a turn, plus session-wide pause and
+// resume notices. Text is untrusted model output; clients sanitize it.
+type TurnEvent struct {
+	SessionID string        `json:"session_id"`
+	TurnID    string        `json:"turn_id,omitempty"`
+	Kind      TurnEventKind `json:"kind"`
+	// Text is the delta (text_delta), the one-line summary (tool_call,
+	// tool_result) or the message (error, paused, turn_end).
+	Text    string `json:"text,omitempty"`
+	Tool    string `json:"tool,omitempty"`
+	IsError bool   `json:"is_error,omitempty"`
+	// Interrupted marks a turn_end that did not finish normally.
+	Interrupted bool       `json:"interrupted,omitempty"`
+	FiveHourPct *float64   `json:"five_hour_pct,omitempty"`
+	WeeklyPct   *float64   `json:"weekly_pct,omitempty"`
+	CostUSD     *float64   `json:"cost_usd,omitempty"`
+	ResetsAt    *time.Time `json:"resets_at,omitempty"`
+}
+
+// SessionHandoff carries the record of a session that ended for good, sent
+// before the session closes so the borrower can keep working elsewhere.
+type SessionHandoff struct {
+	LeaseID    string `json:"lease_id"`
+	SessionID  string `json:"session_id"`
+	Reason     string `json:"reason"`
+	Summary    string `json:"summary,omitempty"`
+	Transcript string `json:"transcript"`
 }
 
 // Heartbeat probes liveness over the control stream.

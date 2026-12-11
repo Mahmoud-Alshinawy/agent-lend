@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -56,92 +55,7 @@ func (f *fakePlatform) CreateEphemeralDir(prefix string) (*platform.EphemeralDir
 	return &platform.EphemeralDir{Path: dir}, nil
 }
 
-type mockPTYProcess struct {
-	inR, inW   *io.PipeReader
-	inWriter   *io.PipeWriter
-	outR       *io.PipeReader
-	outWriter  *io.PipeWriter
-	waitCh     chan struct{}
-	exitCode   int
-	mu         sync.Mutex
-	cols, rows uint16
-	terminated bool
-	killed     bool
-	closeOnce  sync.Once
-}
-
-func newMockPTYProcess() *mockPTYProcess {
-	inR, inW := io.Pipe()
-	outR, outW := io.Pipe()
-	return &mockPTYProcess{
-		inR:       inR,
-		inWriter:  inW,
-		outR:      outR,
-		outWriter: outW,
-		waitCh:    make(chan struct{}),
-	}
-}
-
-func (m *mockPTYProcess) Read(b []byte) (int, error)  { return m.outR.Read(b) }
-func (m *mockPTYProcess) Write(b []byte) (int, error) { return m.inWriter.Write(b) }
-func (m *mockPTYProcess) Resize(cols, rows uint16) error {
-	m.mu.Lock()
-	m.cols, m.rows = cols, rows
-	m.mu.Unlock()
-	return nil
-}
-func (m *mockPTYProcess) Wait() (int, error) {
-	<-m.waitCh
-	return m.exitCode, nil
-}
-func (m *mockPTYProcess) Terminate() error {
-	m.mu.Lock()
-	m.terminated = true
-	m.mu.Unlock()
-	m.finish(0)
-	return nil
-}
-func (m *mockPTYProcess) Kill() error {
-	m.mu.Lock()
-	m.killed = true
-	m.mu.Unlock()
-	m.finish(137)
-	return nil
-}
-func (m *mockPTYProcess) Close() error {
-	m.finish(0)
-	return nil
-}
-func (m *mockPTYProcess) finish(code int) {
-	m.closeOnce.Do(func() {
-		m.exitCode = code
-		_ = m.inWriter.Close()
-		_ = m.outWriter.Close()
-		close(m.waitCh)
-	})
-}
-
-type mockPTYRunner struct {
-	mu    sync.Mutex
-	specs []ProcessSpec
-	procs []*mockPTYProcess
-	onNew func(ProcessSpec, *mockPTYProcess)
-}
-
-func (r *mockPTYRunner) Start(_ context.Context, spec ProcessSpec) (PTYProcess, error) {
-	p := newMockPTYProcess()
-	r.mu.Lock()
-	r.specs = append(r.specs, spec)
-	r.procs = append(r.procs, p)
-	cb := r.onNew
-	r.mu.Unlock()
-	if cb != nil {
-		cb(spec, p)
-	}
-	return p, nil
-}
-
-func TestLauncher_BuildProcessSpec_EnvFlagsAndConfigs(t *testing.T) {
+func TestLauncher_BuildTurnSpec_HeadlessFlagsEnvAndConfigs(t *testing.T) {
 	t.Parallel()
 
 	credDir := t.TempDir()
@@ -158,30 +72,27 @@ func TestLauncher_BuildProcessSpec_EnvFlagsAndConfigs(t *testing.T) {
 		WithLaunchStagger(0),
 	)
 
-	// 1. Default (non-private) workspace: CLAUDE_CODE_SKIP_PROMPT_HISTORY must NOT be set.
 	ws, err := launcher.PrepareLeaseWorkspace("lease-1", false)
 	if err != nil {
 		t.Fatalf("PrepareLeaseWorkspace: %v", err)
 	}
 	defer func() { _ = ws.Cleanup() }()
-
 	if _, err := os.Stat(filepath.Join(ws.Dir.Path, ".credentials.json")); err != nil {
 		t.Fatalf("expected .credentials.json link/copy in workspace: %v", err)
 	}
 
-	// Supply > 4 KiB system prompt context to verify 4 KiB cap.
-	oversizedPrompt := strings.Repeat("x", MaxSystemPromptBytes+1024)
-	spec, err := launcher.BuildProcessSpec(LaunchRequest{
+	// Supply > 4 KiB system prompt context to verify the 4 KiB cap.
+	spec, err := launcher.BuildTurnSpec(TurnLaunch{
 		Workspace:           ws,
 		SessionID:           "sess-1",
 		Workdir:             "/home/borrower/repo",
-		SystemPromptContext: oversizedPrompt,
+		SystemPromptContext: strings.Repeat("x", MaxSystemPromptBytes+1024),
+		ClaudeSessionID:     "11111111-2222-4333-8444-555555555555",
 		MCPBridgeAddr:       "/tmp/mcp.sock",
-		StatusLineAddr:      "/tmp/sl.sock",
 		IPCSecret:           "test-secret",
 	})
 	if err != nil {
-		t.Fatalf("BuildProcessSpec: %v", err)
+		t.Fatalf("BuildTurnSpec: %v", err)
 	}
 
 	envMap := envSliceToMap(spec.Env)
@@ -194,7 +105,6 @@ func TestLauncher_BuildProcessSpec_EnvFlagsAndConfigs(t *testing.T) {
 		"CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT":        "0",
 		EnvIPCSecret:                               "test-secret",
 		EnvMCPBridgeAddr:                           "/tmp/mcp.sock",
-		EnvStatusLineAddr:                          "/tmp/sl.sock",
 	}
 	for k, want := range wantEnv {
 		if got, ok := envMap[k]; !ok || got != want {
@@ -202,153 +112,133 @@ func TestLauncher_BuildProcessSpec_EnvFlagsAndConfigs(t *testing.T) {
 		}
 	}
 	if _, ok := envMap["CLAUDE_CODE_SKIP_PROMPT_HISTORY"]; ok {
-		t.Errorf("CLAUDE_CODE_SKIP_PROMPT_HISTORY should NOT be set when private=false")
+		t.Errorf("CLAUDE_CODE_SKIP_PROMPT_HISTORY must not be set: it stops --resume from finding the conversation")
 	}
 
-	// Verify CLI flags and 4 KiB system prompt cap.
-	if !slices.Contains(spec.Args, "--strict-mcp-config") {
-		t.Errorf("missing --strict-mcp-config in %v", spec.Args)
+	// Headless stream-json with slash commands disabled: no TUI, no `!`
+	// shell, no `/logout`.
+	for _, want := range []string{"-p", "--verbose", "--disable-slash-commands", "--strict-mcp-config", "--include-partial-messages"} {
+		if !slices.Contains(spec.Args, want) {
+			t.Errorf("missing %s in %v", want, spec.Args)
+		}
 	}
-	if got := flagValue(spec.Args, "--tools"); got != ClaudeBuiltinToolsFlag {
-		t.Errorf("--tools = %q, want %q", got, ClaudeBuiltinToolsFlag)
+	for flag, want := range map[string]string{
+		"--input-format":    "stream-json",
+		"--output-format":   "stream-json",
+		"--tools":           ClaudeBuiltinToolsFlag,
+		"--setting-sources": "",
+		"--session-id":      "11111111-2222-4333-8444-555555555555",
+		"--allowedTools":    strings.Join(protocol.PrefixedRemoteTools(), ","),
+	} {
+		if got := flagValue(spec.Args, flag); got != want {
+			t.Errorf("%s = %q, want %q", flag, got, want)
+		}
 	}
-	if got := flagValue(spec.Args, "--setting-sources"); got != "" {
-		t.Errorf("--setting-sources = %q, want empty", got)
+	if slices.Contains(spec.Args, "--resume") {
+		t.Errorf("a new conversation must not use --resume: %v", spec.Args)
 	}
-	wantAllowed := strings.Join(protocol.PrefixedRemoteTools(), ",")
-	if got := flagValue(spec.Args, "--allowedTools"); got != wantAllowed {
-		t.Errorf("--allowedTools = %q, want %q", got, wantAllowed)
-	}
-	promptVal := flagValue(spec.Args, "--append-system-prompt")
-	if len(promptVal) > MaxSystemPromptBytes {
-		t.Errorf("--append-system-prompt length = %d, want <= %d", len(promptVal), MaxSystemPromptBytes)
+	if got := flagValue(spec.Args, "--append-system-prompt"); len(got) > MaxSystemPromptBytes {
+		t.Errorf("--append-system-prompt length = %d, want <= %d", len(got), MaxSystemPromptBytes)
 	}
 
-	// Verify settings.json contents.
-	settingsPath := flagValue(spec.Args, "--settings")
-	rawSettings, err := os.ReadFile(settingsPath)
+	rawSettings, err := os.ReadFile(flagValue(spec.Args, "--settings"))
 	if err != nil {
 		t.Fatalf("read settings.json: %v", err)
 	}
-	var parsedSettings struct {
-		Permissions struct {
-			Allow []string `json:"allow"`
-		} `json:"permissions"`
-		StatusLine struct {
-			Type            string `json:"type"`
-			Command         string `json:"command"`
-			RefreshInterval int    `json:"refreshInterval"`
-			Padding         int    `json:"padding"`
-		} `json:"statusLine"`
-	}
-	if err := json.Unmarshal(rawSettings, &parsedSettings); err != nil {
+	var settings map[string]json.RawMessage
+	if err := json.Unmarshal(rawSettings, &settings); err != nil {
 		t.Fatalf("unmarshal settings.json: %v", err)
 	}
-	// disableAllHooks also turns off the custom statusLine, which is the only
-	// quota telemetry interactive sessions produce.
-	var rawKeys map[string]json.RawMessage
-	if err := json.Unmarshal(rawSettings, &rawKeys); err != nil {
-		t.Fatalf("unmarshal settings.json keys: %v", err)
+	for _, key := range []string{"statusLine", "disableAllHooks", "hooks"} {
+		if _, ok := settings[key]; ok {
+			t.Errorf("settings.json must not set %s: %s", key, rawSettings)
+		}
 	}
-	if _, ok := rawKeys["disableAllHooks"]; ok {
-		t.Errorf("settings.json must not set disableAllHooks: %s", rawSettings)
+	var perms struct {
+		Allow []string `json:"allow"`
 	}
-	if parsedSettings.StatusLine.Type != "command" || !strings.HasSuffix(parsedSettings.StatusLine.Command, " _statusline") {
-		t.Errorf("statusLine = %+v, want command ending in _statusline", parsedSettings.StatusLine)
-	}
-	if !slices.Equal(parsedSettings.Permissions.Allow, protocol.PrefixedRemoteTools()) {
-		t.Errorf("permissions.allow = %v, want %v", parsedSettings.Permissions.Allow, protocol.PrefixedRemoteTools())
-	}
-	if parsedSettings.StatusLine.RefreshInterval != 5 || parsedSettings.StatusLine.Padding != 0 {
-		t.Errorf("statusLine = %+v, want refreshInterval=5 padding=0", parsedSettings.StatusLine)
+	_ = json.Unmarshal(settings["permissions"], &perms)
+	if !slices.Equal(perms.Allow, protocol.PrefixedRemoteTools()) {
+		t.Errorf("permissions.allow = %v, want %v", perms.Allow, protocol.PrefixedRemoteTools())
 	}
 
-	// 2. Private workspace MUST set CLAUDE_CODE_SKIP_PROMPT_HISTORY=1.
+	resumed, err := launcher.BuildTurnSpec(TurnLaunch{Workspace: ws, SessionID: "sess-1", ClaudeSessionID: "abc", Resume: true})
+	if err != nil {
+		t.Fatalf("BuildTurnSpec resume: %v", err)
+	}
+	if flagValue(resumed.Args, "--resume") != "abc" || slices.Contains(resumed.Args, "--session-id") {
+		t.Errorf("resume args = %v, want --resume abc and no --session-id", resumed.Args)
+	}
+
+	// Private leases keep the session log too: without it the next turn
+	// cannot resume. It lives in the lease workspace, wiped at lease end.
 	wsPriv, err := launcher.PrepareLeaseWorkspace("lease-priv", true)
 	if err != nil {
 		t.Fatalf("PrepareLeaseWorkspace private: %v", err)
 	}
 	defer func() { _ = wsPriv.Cleanup() }()
-	specPriv, err := launcher.BuildProcessSpec(LaunchRequest{Workspace: wsPriv, SessionID: "sess-priv"})
+	specPriv, err := launcher.BuildTurnSpec(TurnLaunch{Workspace: wsPriv, SessionID: "sess-priv", ClaudeSessionID: "x"})
 	if err != nil {
-		t.Fatalf("BuildProcessSpec private: %v", err)
+		t.Fatalf("BuildTurnSpec private: %v", err)
 	}
-	if envSliceToMap(specPriv.Env)["CLAUDE_CODE_SKIP_PROMPT_HISTORY"] != "1" {
-		t.Errorf("expected CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 for private lease")
+	if _, ok := envSliceToMap(specPriv.Env)["CLAUDE_CODE_SKIP_PROMPT_HISTORY"]; ok {
+		t.Errorf("private turns must not skip the session log")
 	}
 }
 
-func TestLauncher_ExecRunsUseStreamJSON(t *testing.T) {
+func TestLauncher_SlotCapAndStagger(t *testing.T) {
 	t.Parallel()
 
-	launcher := NewLauncher(config.DefaultLenderConfig(), &fakePlatform{baseDir: t.TempDir()}, WithLaunchStagger(0))
-	ws, err := launcher.PrepareLeaseWorkspace("lease-exec", false)
-	if err != nil {
-		t.Fatalf("PrepareLeaseWorkspace: %v", err)
-	}
-	defer func() { _ = ws.Cleanup() }()
-
-	spec, err := launcher.BuildProcessSpec(LaunchRequest{Workspace: ws, SessionID: "exec-1", ExecPrompt: "run tests"})
-	if err != nil {
-		t.Fatalf("BuildProcessSpec: %v", err)
-	}
-	if got := flagValue(spec.Args, "-p"); got != "run tests" {
-		t.Errorf("-p = %q, want %q", got, "run tests")
-	}
-	if got := flagValue(spec.Args, "--output-format"); got != "stream-json" {
-		t.Errorf("--output-format = %q, want stream-json", got)
-	}
-	if !slices.Contains(spec.Args, "--verbose") {
-		t.Errorf("exec args missing --verbose: %v", spec.Args)
-	}
-
-	interactive, err := launcher.BuildProcessSpec(LaunchRequest{Workspace: ws, SessionID: "term-1"})
-	if err != nil {
-		t.Fatalf("BuildProcessSpec interactive: %v", err)
-	}
-	for _, flag := range []string{"-p", "--output-format", "--verbose"} {
-		if slices.Contains(interactive.Args, flag) {
-			t.Errorf("interactive args must not contain %s: %v", flag, interactive.Args)
-		}
-	}
-}
-
-func TestLauncher_ConcurrencyCapAndStagger(t *testing.T) {
-	t.Parallel()
-
-	plat := &fakePlatform{baseDir: t.TempDir()}
-	runner := &mockPTYRunner{}
 	cfg := config.DefaultLenderConfig()
 	cfg.MaxConcurrentSessions = 2
-
 	stagger := 40 * time.Millisecond
-	launcher := NewLauncher(cfg, plat, WithPTYRunner(runner), WithLaunchStagger(stagger))
+	fc := newFakeClaude()
+	launcher := NewLauncher(cfg, &fakePlatform{baseDir: t.TempDir()}, WithProcessRunner(fc), WithLaunchStagger(stagger))
+
+	rel1, err := launcher.AcquireSlot()
+	if err != nil {
+		t.Fatalf("slot 1: %v", err)
+	}
+	rel2, err := launcher.AcquireSlot()
+	if err != nil {
+		t.Fatalf("slot 2: %v", err)
+	}
+	if _, err := launcher.AcquireSlot(); !errors.Is(err, ErrMaxSessionsReached) {
+		t.Fatalf("slot 3 err = %v, want ErrMaxSessionsReached", err)
+	}
+	rel1()
+	rel1() // releasing twice must not free a second slot
+	rel3, err := launcher.AcquireSlot()
+	if err != nil {
+		t.Fatalf("slot after release: %v", err)
+	}
+	if _, err := launcher.AcquireSlot(); !errors.Is(err, ErrMaxSessionsReached) {
+		t.Fatalf("double release freed an extra slot: %v", err)
+	}
+	rel2()
+	rel3()
+
 	ws, err := launcher.PrepareLeaseWorkspace("lease-cap", false)
 	if err != nil {
 		t.Fatalf("PrepareLeaseWorkspace: %v", err)
 	}
 	defer func() { _ = ws.Cleanup() }()
-
 	start := time.Now()
-	_, rel1, err := launcher.StartSession(context.Background(), LaunchRequest{Workspace: ws, SessionID: "s1"})
-	if err != nil {
-		t.Fatalf("StartSession 1: %v", err)
+	for i := 0; i < 2; i++ {
+		p, err := launcher.StartTurn(context.Background(), TurnLaunch{Workspace: ws, SessionID: "s", ClaudeSessionID: "c"})
+		if err != nil {
+			t.Fatalf("StartTurn %d: %v", i, err)
+		}
+		_ = p.Kill()
 	}
-	defer rel1()
-
-	_, rel2, err := launcher.StartSession(context.Background(), LaunchRequest{Workspace: ws, SessionID: "s2"})
-	if err != nil {
-		t.Fatalf("StartSession 2: %v", err)
-	}
-	defer rel2()
-
 	if elapsed := time.Since(start); elapsed < stagger {
-		t.Errorf("second launch completed in %v, want >= %v stagger", elapsed, stagger)
+		t.Errorf("second start after %v, want >= %v stagger", elapsed, stagger)
 	}
 
-	// 3rd concurrent session must fail with ErrMaxSessionsReached.
-	if _, _, err := launcher.StartSession(context.Background(), LaunchRequest{Workspace: ws, SessionID: "s3"}); !errors.Is(err, ErrMaxSessionsReached) {
-		t.Fatalf("3rd concurrent session err = %v, want ErrMaxSessionsReached", err)
+	cfg.AllowedModels = []string{"sonnet"}
+	strict := NewLauncher(cfg, &fakePlatform{baseDir: t.TempDir()}, WithProcessRunner(fc), WithLaunchStagger(0))
+	if _, err := strict.StartTurn(context.Background(), TurnLaunch{Workspace: ws, Model: "opus"}); !errors.Is(err, ErrModelNotAllowed) {
+		t.Errorf("disallowed model err = %v", err)
 	}
 }
 
@@ -359,43 +249,6 @@ func TestDetectAuth401(t *testing.T) {
 	}
 	if _, ok := DetectAuth401([]byte("normal claude output")); ok {
 		t.Fatalf("unexpected 401 detection on normal output")
-	}
-}
-
-func TestFormatStatusLineCommand(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name string
-		exe  string
-		goos string
-		want string
-	}{
-		{
-			name: "unix plain path",
-			exe:  "/usr/local/bin/agent-lend",
-			goos: "linux",
-			want: `'/usr/local/bin/agent-lend' _statusline`,
-		},
-		{
-			name: "unix shell metacharacters and single quote",
-			exe:  "/tmp/$HOME/`id`/o'reilly/agent-lend",
-			goos: "darwin",
-			want: `'/tmp/$HOME/` + "`id`" + `/o'\''reilly/agent-lend' _statusline`,
-		},
-		{
-			name: "windows path preserves single backslashes",
-			exe:  `C:\Program Files\agent-lend\agent-lend.exe`,
-			goos: "windows",
-			want: `"C:\Program Files\agent-lend\agent-lend.exe" _statusline`,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			if got := formatStatusLineCommand(tt.exe, tt.goos); got != tt.want {
-				t.Fatalf("formatStatusLineCommand(%q, %q) = %q, want %q", tt.exe, tt.goos, got, tt.want)
-			}
-		})
 	}
 }
 

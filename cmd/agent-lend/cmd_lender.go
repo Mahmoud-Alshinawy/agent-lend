@@ -197,7 +197,9 @@ func cmdDaemon(ctx context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
+	logger := log.New(a.err, "agent-lend: ", log.LstdFlags)
 	opts := service.DaemonOptions{Paths: paths}
+	opts.Lender.Logger = logger
 	if a.daemon != nil {
 		a.daemon(&opts)
 	}
@@ -205,7 +207,6 @@ func cmdDaemon(ctx context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
-	logger := log.New(a.err, "agent-lend: ", log.LstdFlags)
 	logger.Printf("lending on %s (SPKI %s)", d.Addr(), d.SPKIPin())
 	<-ctx.Done()
 	logger.Printf("shutting down")
@@ -214,8 +215,4 @@ func cmdDaemon(ctx context.Context, a *app, args []string) error {
 
 func cmdMCPBridge(ctx context.Context, a *app, _ []string) error {
 	return lender.RunMCPBridge(ctx, a.in, a.out)
-}
-
-func cmdStatusLine(ctx context.Context, a *app, _ []string) error {
-	return lender.HandleStatusLine(ctx, a.in, a.out)
 }

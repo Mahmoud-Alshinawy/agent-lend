@@ -20,6 +20,7 @@ import (
 )
 
 const (
+	credentialsFile        = ".credentials.json"
 	DefaultLaunchStagger   = 500 * time.Millisecond
 	MaxSystemPromptBytes   = 4 * 1024 // 4 KiB cap on borrower-supplied system prompt context
 	ClaudeBuiltinToolsFlag = "Agent,TodoWrite,WebSearch"
@@ -46,28 +47,27 @@ func (w *LeaseWorkspace) Cleanup() error {
 	return w.Dir.Cleanup()
 }
 
-// LaunchRequest configures a single isolated Claude Code process launch.
-type LaunchRequest struct {
+// TurnLaunch configures one headless Claude turn.
+type TurnLaunch struct {
 	Workspace           *LeaseWorkspace
 	SessionID           string
 	Workdir             string
-	Term                string
-	ColorTerm           string
-	Cols                uint16
-	Rows                uint16
 	SystemPromptContext string
-	ExecPrompt          string
 	Model               string
-	MCPBridgeAddr       string
-	StatusLineAddr      string
-	IPCSecret           string
+	// ClaudeSessionID names the conversation; Resume continues it, otherwise
+	// it is created with that ID.
+	ClaudeSessionID string
+	Resume          bool
+	MCPBridgeAddr   string
+	IPCSecret       string
 }
 
-// Launcher manages isolated Claude Code launches with concurrency limiting and stagger.
+// Launcher builds and starts isolated headless Claude runs, limits
+// concurrent sessions and staggers process starts.
 type Launcher struct {
 	cfg            config.LenderConfig
 	plat           platform.Platform
-	runner         PTYRunner
+	runner         ProcessRunner
 	selfExe        string
 	credentialsDir string
 	stagger        time.Duration
@@ -80,8 +80,8 @@ type Launcher struct {
 // LauncherOption configures a Launcher.
 type LauncherOption func(*Launcher)
 
-// WithPTYRunner overrides the PTY runner (intended for tests).
-func WithPTYRunner(r PTYRunner) LauncherOption {
+// WithProcessRunner overrides how processes start (intended for tests).
+func WithProcessRunner(r ProcessRunner) LauncherOption {
 	return func(l *Launcher) {
 		if r != nil {
 			l.runner = r
@@ -89,7 +89,7 @@ func WithPTYRunner(r PTYRunner) LauncherOption {
 	}
 }
 
-// WithSelfExecutable overrides the executable path written into mcp.json and settings.json.
+// WithSelfExecutable overrides the executable path written into mcp.json.
 func WithSelfExecutable(exe string) LauncherOption {
 	return func(l *Launcher) {
 		if exe != "" {
@@ -131,7 +131,7 @@ func NewLauncher(cfg config.LenderConfig, plat platform.Platform, opts ...Launch
 	l := &Launcher{
 		cfg:            cfg,
 		plat:           plat,
-		runner:         DefaultPTYRunner{},
+		runner:         ExecRunner{},
 		selfExe:        exe,
 		credentialsDir: defaultCredDir,
 		stagger:        DefaultLaunchStagger,
@@ -156,21 +156,42 @@ func (l *Launcher) PrepareLeaseWorkspace(leaseID string, private bool) (*LeaseWo
 		_ = dir.Cleanup()
 		return nil, fmt.Errorf("mark lease dir owner: %w", err)
 	}
-	if l.credentialsDir != "" {
-		src := filepath.Join(l.credentialsDir, ".credentials.json")
-		if info, err := os.Stat(src); err == nil && !info.IsDir() {
-			dst := filepath.Join(dir.Path, ".credentials.json")
-			if err := linkOrCopyCredentials(src, dst, runtime.GOOS); err != nil {
-				_ = dir.Cleanup()
-				return nil, fmt.Errorf("prepare credentials fallback: %w", err)
-			}
-		}
+	if err := l.linkCredentials(dir.Path); err != nil {
+		_ = dir.Cleanup()
+		return nil, err
 	}
 	return &LeaseWorkspace{
 		LeaseID: leaseID,
 		Dir:     dir,
 		Private: private,
 	}, nil
+}
+
+// linkCredentials links (or copies) the lender's `.credentials.json` into
+// dir, replacing any stale link. A missing source is not an error.
+func (l *Launcher) linkCredentials(dir string) error {
+	if l.credentialsDir == "" {
+		return nil
+	}
+	src := filepath.Join(l.credentialsDir, credentialsFile)
+	if info, err := os.Stat(src); err != nil || info.IsDir() {
+		return nil
+	}
+	dst := filepath.Join(dir, credentialsFile)
+	_ = os.Remove(dst)
+	if err := linkOrCopyCredentials(src, dst, runtime.GOOS); err != nil {
+		return fmt.Errorf("prepare credentials fallback: %w", err)
+	}
+	return nil
+}
+
+// unlinkCredentials removes the credentials link or copy from dir.
+func unlinkCredentials(dir string) error {
+	err := os.Remove(filepath.Join(dir, credentialsFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 // linkOrCopyCredentials symlinks src -> dst on Unix; on Windows tries symlink,
@@ -208,53 +229,40 @@ func copyFile0600(src, dst string) error {
 	return out.Close()
 }
 
-// StartSession acquires a concurrency slot, enforces the 500ms launch stagger,
-// writes session config files, and starts an isolated Claude Code PTY process.
-// The returned releaseSlot function MUST be called once the process exits.
-func (l *Launcher) StartSession(ctx context.Context, req LaunchRequest) (PTYProcess, func(), error) {
-	if req.Workspace == nil || req.Workspace.Dir == nil {
-		return nil, nil, errors.New("lease workspace must not be nil")
-	}
-	if req.Model != "" && !l.isModelAllowed(req.Model) {
-		return nil, nil, fmt.Errorf("%w: %q", ErrModelNotAllowed, req.Model)
-	}
-
-	// Non-blocking concurrency check so borrower gets an immediate, clear error.
+// AcquireSlot reserves one of max_concurrent_sessions for a session. The
+// returned release is safe to call more than once.
+func (l *Launcher) AcquireSlot() (func(), error) {
 	select {
 	case l.sem <- struct{}{}:
 	default:
-		return nil, nil, ErrMaxSessionsReached
+		return nil, ErrMaxSessionsReached
 	}
-	var releaseOnce sync.Once
-	releaseSlot := func() {
-		releaseOnce.Do(func() {
-			<-l.sem
-		})
-	}
-
-	spec, err := l.BuildProcessSpec(req)
-	if err != nil {
-		releaseSlot()
-		return nil, nil, err
-	}
-
-	// Stagger concurrent launches by 500ms to mitigate Claude Code's .credentials.json OAuth refresh race.
-	if err := l.waitStagger(ctx); err != nil {
-		releaseSlot()
-		return nil, nil, err
-	}
-
-	proc, err := l.runner.Start(ctx, spec)
-	if err != nil {
-		releaseSlot()
-		return nil, nil, err
-	}
-	return proc, releaseSlot, nil
+	var once sync.Once
+	return func() { once.Do(func() { <-l.sem }) }, nil
 }
 
-// BuildProcessSpec writes mcp.json and settings.json into the lease workspace and
-// constructs the isolated ProcessSpec (env + flags) for Claude Code.
-func (l *Launcher) BuildProcessSpec(req LaunchRequest) (ProcessSpec, error) {
+// StartTurn writes the session's config files and starts one headless turn,
+// staggered to dodge Claude Code's .credentials.json refresh race.
+func (l *Launcher) StartTurn(ctx context.Context, req TurnLaunch) (Process, error) {
+	if req.Workspace == nil || req.Workspace.Dir == nil {
+		return nil, errors.New("lease workspace must not be nil")
+	}
+	if req.Model != "" && !l.isModelAllowed(req.Model) {
+		return nil, fmt.Errorf("%w: %q", ErrModelNotAllowed, req.Model)
+	}
+	spec, err := l.BuildTurnSpec(req)
+	if err != nil {
+		return nil, err
+	}
+	if err := l.waitStagger(ctx); err != nil {
+		return nil, err
+	}
+	return l.runner.Start(ctx, spec)
+}
+
+// BuildTurnSpec writes mcp.json and settings.json into the lease workspace
+// and builds the isolated headless ProcessSpec.
+func (l *Launcher) BuildTurnSpec(req TurnLaunch) (ProcessSpec, error) {
 	wsDir := req.Workspace.Dir.Path
 	mcpPath := filepath.Join(wsDir, "mcp-"+sanitizeFilename(req.SessionID)+".json")
 	settingsPath := filepath.Join(wsDir, "settings-"+sanitizeFilename(req.SessionID)+".json")
@@ -262,26 +270,30 @@ func (l *Launcher) BuildProcessSpec(req LaunchRequest) (ProcessSpec, error) {
 	if err := writeMCPConfig(mcpPath, l.selfExe); err != nil {
 		return ProcessSpec{}, err
 	}
-	if err := writeClaudeSettings(settingsPath, l.selfExe); err != nil {
+	if err := writeClaudeSettings(settingsPath); err != nil {
 		return ProcessSpec{}, err
 	}
-
-	env := buildIsolatedEnv(os.Environ(), wsDir, req)
-	args := buildClaudeArgs(mcpPath, settingsPath, req)
-
-	binary := l.cfg.ClaudeBinary
-	if binary == "" {
-		binary = config.DefaultClaudeBinary
-	}
-
+	// Private leases cannot skip prompt history here: with
+	// CLAUDE_CODE_SKIP_PROMPT_HISTORY no session log is written and the next
+	// turn's --resume finds no conversation. The log stays inside the lease
+	// workspace, which is wiped when the lease ends.
+	env := append(isolatedEnv(os.Environ(), wsDir, false),
+		EnvIPCSecret+"="+req.IPCSecret,
+		EnvMCPBridgeAddr+"="+req.MCPBridgeAddr,
+	)
 	return ProcessSpec{
-		Path: binary,
-		Args: args,
+		Path: l.claudeBinary(),
+		Args: buildTurnArgs(mcpPath, settingsPath, req),
 		Env:  env,
 		Dir:  wsDir,
-		Cols: req.Cols,
-		Rows: req.Rows,
 	}, nil
+}
+
+func (l *Launcher) claudeBinary() string {
+	if l.cfg.ClaudeBinary != "" {
+		return l.cfg.ClaudeBinary
+	}
+	return config.DefaultClaudeBinary
 }
 
 func (l *Launcher) waitStagger(ctx context.Context) error {
@@ -331,32 +343,18 @@ func writeMCPConfig(path, selfExe string) error {
 	return config.WriteJSONAtomic(path, cfg)
 }
 
-func writeClaudeSettings(path, selfExe string) error {
-	statusCmd := formatStatusLineCommand(selfExe, runtime.GOOS)
+func writeClaudeSettings(path string) error {
 	settings := map[string]any{
 		"permissions": map[string]any{
 			"allow": protocol.PrefixedRemoteTools(),
-		},
-		"statusLine": map[string]any{
-			"type":            "command",
-			"command":         statusCmd,
-			"refreshInterval": 5,
-			"padding":         0,
 		},
 	}
 	return config.WriteJSONAtomic(path, settings)
 }
 
-func formatStatusLineCommand(selfExe, goos string) string {
-	if goos == "windows" {
-		escaped := strings.ReplaceAll(selfExe, `"`, `\"`)
-		return `"` + escaped + `" _statusline`
-	}
-	escaped := strings.ReplaceAll(selfExe, `'`, `'\''`)
-	return `'` + escaped + `' _statusline`
-}
-
-func buildIsolatedEnv(baseEnv []string, wsDir string, req LaunchRequest) []string {
+// isolatedEnv strips variables that could point Claude at the lender's own
+// config or leak an earlier session's IPC endpoints, then adds isolation.
+func isolatedEnv(baseEnv []string, configDir string, private bool) []string {
 	strip := map[string]struct{}{
 		"CLAUDE_CONFIG_DIR":                        {},
 		"CLAUDE_SECURESTORAGE_CONFIG_DIR":          {},
@@ -367,75 +365,63 @@ func buildIsolatedEnv(baseEnv []string, wsDir string, req LaunchRequest) []strin
 		"CLAUDE_CODE_SKIP_PROMPT_HISTORY":          {},
 		EnvIPCSecret:                               {},
 		EnvMCPBridgeAddr:                           {},
-		EnvStatusLineAddr:                          {},
 	}
-	if req.Term != "" {
-		strip["TERM"] = struct{}{}
-	}
-	if req.ColorTerm != "" {
-		strip["COLORTERM"] = struct{}{}
-	}
-
-	env := make([]string, 0, len(baseEnv)+12)
+	env := make([]string, 0, len(baseEnv)+10)
 	for _, kv := range baseEnv {
 		if k, _, ok := strings.Cut(kv, "="); ok {
 			if _, drop := strip[strings.ToUpper(k)]; drop {
 				continue
 			}
-			if _, drop := strip[k]; drop {
-				continue
-			}
 		}
 		env = append(env, kv)
 	}
-
 	env = append(env,
-		"CLAUDE_CONFIG_DIR="+wsDir,
+		"CLAUDE_CONFIG_DIR="+configDir,
 		"CLAUDE_SECURESTORAGE_CONFIG_DIR=",
 		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
 		"CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1",
 		"MCP_TOOL_TIMEOUT=3600000",
 		"CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT=0",
-		EnvIPCSecret+"="+req.IPCSecret,
-		EnvMCPBridgeAddr+"="+req.MCPBridgeAddr,
-		EnvStatusLineAddr+"="+req.StatusLineAddr,
 	)
-	// Privacy mode is OFF by default so /resume works during the lease;
-	// only set CLAUDE_CODE_SKIP_PROMPT_HISTORY=1 when borrower requested --private.
-	if req.Workspace.Private {
+	if private {
 		env = append(env, "CLAUDE_CODE_SKIP_PROMPT_HISTORY=1")
-	}
-	if req.Term != "" {
-		env = append(env, "TERM="+req.Term)
-	}
-	if req.ColorTerm != "" {
-		env = append(env, "COLORTERM="+req.ColorTerm)
 	}
 	return env
 }
 
-func buildClaudeArgs(mcpPath, settingsPath string, req LaunchRequest) []string {
-	allowedTools := strings.Join(protocol.PrefixedRemoteTools(), ",")
-	args := []string{
-		"--tools", ClaudeBuiltinToolsFlag,
-		"--strict-mcp-config",
-		"--mcp-config", mcpPath,
-		"--setting-sources", "",
-		"--settings", settingsPath,
-		"--allowedTools", allowedTools,
-	}
+// headlessFlags are on every Claude run started for a borrower. Stream-json
+// input carries no TUI, so `!` shell mode, `#` memory writes and Ctrl+G do
+// not exist, and --disable-slash-commands refuses /logout, /login, /config
+// and every other command (verified on Claude Code 2.1.339).
+var headlessFlags = []string{
+	"-p",
+	"--input-format", "stream-json",
+	"--output-format", "stream-json",
+	"--verbose",
+	"--disable-slash-commands",
+	"--strict-mcp-config",
+	"--setting-sources", "",
+}
 
-	promptCtx := buildSystemPromptContext(req.Workdir, req.SystemPromptContext)
-	if promptCtx != "" {
+func buildTurnArgs(mcpPath, settingsPath string, req TurnLaunch) []string {
+	args := append([]string(nil), headlessFlags...)
+	args = append(args,
+		"--include-partial-messages",
+		"--tools", ClaudeBuiltinToolsFlag,
+		"--mcp-config", mcpPath,
+		"--settings", settingsPath,
+		"--allowedTools", strings.Join(protocol.PrefixedRemoteTools(), ","),
+	)
+	if promptCtx := buildSystemPromptContext(req.Workdir, req.SystemPromptContext); promptCtx != "" {
 		args = append(args, "--append-system-prompt", promptCtx)
 	}
 	if req.Model != "" {
 		args = append(args, "--model", req.Model)
 	}
-	if req.ExecPrompt != "" {
-		// `claude -p` never runs the statusLine command, so exec runs report
-		// rate limits and cost through stream-json instead (see pumpExecStream).
-		args = append(args, "-p", req.ExecPrompt, "--output-format", "stream-json", "--verbose")
+	if req.Resume {
+		args = append(args, "--resume", req.ClaudeSessionID)
+	} else {
+		args = append(args, "--session-id", req.ClaudeSessionID)
 	}
 	return args
 }

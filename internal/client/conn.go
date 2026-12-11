@@ -341,14 +341,17 @@ func (c *Conn) RequestLease(ctx context.Context, req protocol.LeaseRequest) (pro
 
 // ReleaseLease ends a lease early. The lender only replies on failure, so a
 // heartbeat round trip is used as a barrier to collect that failure.
-func (c *Conn) ReleaseLease(ctx context.Context, leaseID, reason string) error {
+//
+// With summary set, a session open on the lease gets a model-written summary
+// in its handoff, if the lender allows summaries.
+func (c *Conn) ReleaseLease(ctx context.Context, leaseID, reason string, summary bool) error {
 	id := newID("rel")
 	ch, err := c.expect(id)
 	if err != nil {
 		return err
 	}
 	defer c.forget(id)
-	if err := c.codec.WriteMessage(protocol.MsgLeaseRelease, id, protocol.LeaseRelease{LeaseID: leaseID, Reason: reason}); err != nil {
+	if err := c.codec.WriteMessage(protocol.MsgLeaseRelease, id, protocol.LeaseRelease{LeaseID: leaseID, Reason: reason, Summary: summary}); err != nil {
 		return err
 	}
 	if err := c.Ping(ctx); err != nil {
@@ -363,6 +366,19 @@ func (c *Conn) ReleaseLease(ctx context.Context, leaseID, reason string) error {
 	default:
 	}
 	return nil
+}
+
+// LeaseStatus asks the lender about one of this borrower's leases.
+func (c *Conn) LeaseStatus(ctx context.Context, leaseID string) (protocol.LeaseStatus, error) {
+	env, err := c.call(ctx, protocol.MsgLeaseStatus, protocol.LeaseStatus{LeaseID: leaseID})
+	if err != nil {
+		return protocol.LeaseStatus{}, err
+	}
+	if env.Type == protocol.MsgError {
+		msg, _ := protocol.DecodePayload[protocol.ErrorMessage](env)
+		return protocol.LeaseStatus{}, fmt.Errorf("lease status: %s", msg.Message)
+	}
+	return protocol.DecodePayload[protocol.LeaseStatus](env)
 }
 
 // Ping performs a heartbeat round trip.

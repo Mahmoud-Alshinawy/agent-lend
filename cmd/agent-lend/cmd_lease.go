@@ -135,7 +135,7 @@ type sessionFlags struct {
 func addSessionFlags(fs *flag.FlagSet) *sessionFlags {
 	sf := &sessionFlags{
 		peer:    fs.String("peer", "", "lender to use (default: borrower.default_peer)"),
-		exec:    fs.String("exec", "", "run this prompt non-interactively instead of opening a terminal"),
+		exec:    fs.String("exec", "", "run this one prompt and exit instead of opening a chat"),
 		mode:    fs.String("mode", string(gate.ModeAsk), "tool approval: ask, allowlist or auto"),
 		project: fs.String("project", "", "project directory Claude works in (default: current directory)"),
 		model:   fs.String("model", "", "Claude model to request"),
@@ -153,7 +153,7 @@ func cmdRequest(ctx context.Context, a *app, args []string) error {
 	usd := fs.Float64("usd", 0, "cap in US dollars (API-key lenders)")
 	hours := fs.Float64("hours", 0, "lease length in hours (default: the lender's default)")
 	rollover := fs.Bool("allow-rollover", false, "keep the lease across the lender's weekly reset")
-	private := fs.Bool("private", false, "ask the lender not to keep prompt history")
+	private := fs.Bool("private", false, "ask the lender to keep the conversation only in the lease workspace")
 	if _, err := parse(fs, args); err != nil {
 		return err
 	}
@@ -229,6 +229,10 @@ func cmdOpen(ctx context.Context, a *app, args []string) error {
 		}
 		id = l.LeaseID
 	}
+	// Re-attach to the lease's last session so its conversation carries on.
+	if l, ok, err := env.book.Find(id); err == nil && ok {
+		env.sessionID = l.SessionID
+	}
 	conn, err := client.Connect(ctx, env.peer, a.dialOptions(env.bcfg))
 	if err != nil {
 		return err
@@ -244,6 +248,8 @@ type sessionEnv struct {
 	book    *client.LeaseBook
 	project string
 	mode    gate.Mode
+	// sessionID re-attaches to an earlier session of the lease.
+	sessionID string
 }
 
 func (a *app) sessionEnv(sf *sessionFlags) (sessionEnv, error) {
@@ -274,12 +280,23 @@ func (a *app) sessionEnv(sf *sessionFlags) (sessionEnv, error) {
 
 func (a *app) runSession(ctx context.Context, conn *client.Conn, env sessionEnv, leaseID string, sf *sessionFlags) error {
 	if *sf.exec == "" {
-		fmt.Fprintf(a.err, "Connected to %s via %s. Type Enter ~. to disconnect.\n", env.peer.Name, conn.Endpoint())
+		fmt.Fprintf(a.err, "Connected to %s via %s. Type /exit to leave, /help for commands.\n", env.peer.Name, conn.Endpoint())
 	}
 	paths := env.paths
+	sessionID := env.sessionID
+	if *sf.exec != "" {
+		// A one-off run gets its own conversation.
+		sessionID = ""
+	}
 	res, err := client.RunSession(ctx, conn, client.SessionOptions{
 		LeaseID:      leaseID,
 		PeerName:     env.peer.Name,
+		SessionID:    sessionID,
+		OnSession: func(id string) {
+			if *sf.exec == "" {
+				_ = env.book.SetSession(leaseID, id)
+			}
+		},
 		ProjectDir:   env.project,
 		AllowDirs:    sf.allow,
 		Mode:         env.mode,
@@ -295,10 +312,12 @@ func (a *app) runSession(ctx context.Context, conn *client.Conn, env sessionEnv,
 		return err
 	}
 	switch {
-	case res.Disconnected:
-		fmt.Fprintf(a.err, "\r\nDisconnected. Lease %s is still active; `agent-lend open` reconnects.\n", leaseID)
+	case res.Disconnected && *sf.exec == "":
+		fmt.Fprintf(a.err, "Left the session. Lease %s is still active; `agent-lend open` continues the conversation.\n", leaseID)
+	case res.Handoff != "":
+		// The handoff notice already said why the session ended.
 	case res.Reason != "":
-		fmt.Fprintf(a.err, "\r\nSession ended: %s\n", res.Reason)
+		fmt.Fprintf(a.err, "Session ended: %s\n", res.Reason)
 	}
 	if res.ExitCode != 0 {
 		return exitStatus{res.ExitCode}
@@ -316,6 +335,7 @@ func untilText(t *time.Time) string {
 func cmdRelease(ctx context.Context, a *app, args []string) error {
 	fs := a.flags("release", "[lease-id]")
 	peerName := fs.String("peer", "", "lender the lease is from")
+	summary := fs.Bool("summary", false, "ask the lender for a written summary in the open session's handoff")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
@@ -359,7 +379,7 @@ func cmdRelease(ctx context.Context, a *app, args []string) error {
 		return err
 	}
 	defer func() { _ = conn.Close() }()
-	if err := conn.ReleaseLease(ctx, lease.LeaseID, "released by borrower"); err != nil {
+	if err := conn.ReleaseLease(ctx, lease.LeaseID, "released by borrower", *summary); err != nil {
 		return err
 	}
 	if err := book.Remove(lease.LeaseID); err != nil {

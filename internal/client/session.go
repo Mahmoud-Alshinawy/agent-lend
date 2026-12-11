@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/config"
@@ -14,18 +15,20 @@ import (
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
 
-const (
-	defaultCols = 80
-	defaultRows = 24
-	// outputDrainTimeout is how long remaining PTY output may keep arriving
-	// after the lender reports the session closed, and vice versa.
-	outputDrainTimeout = time.Second
-)
+// continuePrompt resumes an --exec run that a 5-hour pause interrupted.
+const continuePrompt = "Continue where you left off."
 
-// SessionOptions configures one borrowed terminal.
+// ErrOutdatedLender means the lender still runs a release that only offers
+// Claude's terminal UI, which agent-lend no longer uses.
+var ErrOutdatedLender = errors.New("the lender runs an older agent-lend without chat sessions; ask the lender to update agent-lend")
+
+// SessionOptions configures one borrowed chat session.
 type SessionOptions struct {
 	LeaseID  string
 	PeerName string
+	// SessionID re-attaches to an earlier session's conversation; empty
+	// starts a new session.
+	SessionID string
 
 	// ProjectDir is the borrower directory Claude works in (required).
 	ProjectDir string
@@ -39,34 +42,48 @@ type SessionOptions struct {
 	AppPaths     *config.Paths
 	MCP          mcp.Options
 
-	// ExecPrompt runs Claude non-interactively with this prompt; keyboard
-	// input is not forwarded.
+	// ExecPrompt runs a single turn with this prompt instead of a chat.
 	ExecPrompt          string
 	Model               string
 	SystemPromptContext string
 
 	Terminal Terminal
+	// OnSession is called with the session ID once the lender accepts it.
+	OnSession func(sessionID string)
+	// Now overrides the clock (tests).
+	Now func() time.Time
 }
 
 // SessionResult describes how a session ended.
 type SessionResult struct {
 	ExitCode int
-	// Reason is the lender's explanation, if any (exit, pause, revoke).
+	// Reason is the lender's explanation when it ended the session.
 	Reason string
-	// Disconnected is true when the borrower typed the "~." chord.
+	// Disconnected is true when the borrower left (/exit, Ctrl+C twice,
+	// Ctrl+D or end of input); the lease and conversation stay.
 	Disconnected bool
+	// Handoff is the saved handoff file relative to the project, if any.
+	Handoff string
+	// Resumed reports that an earlier conversation continued.
+	Resumed bool
 }
 
-// RunSession opens a Claude terminal on an active lease and runs it to
-// completion. The borrower's MCP server and security gate exist only for the
-// lifetime of this call. Raw mode and the window title are restored on every
-// exit path, including a panic in any session goroutine.
+// RunSession opens a chat on an active lease and runs it until the borrower
+// leaves or the lender ends it. The borrower's MCP server and security gate
+// exist only for the lifetime of this call. Raw mode and the window title
+// are restored on every exit path, including a panic.
 func RunSession(ctx context.Context, c *Conn, opts SessionOptions) (SessionResult, error) {
 	if opts.Terminal == nil {
 		return SessionResult{}, errors.New("session needs a terminal")
 	}
 	if opts.LeaseID == "" {
 		return SessionResult{}, errors.New("session needs a lease id")
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	if len(opts.ExecPrompt) > protocol.MaxPromptBytes {
+		return SessionResult{}, fmt.Errorf("prompt is too long (%d KB); the limit is %d KB", len(opts.ExecPrompt)/1024, protocol.MaxPromptBytes/1024)
 	}
 
 	g, err := gate.New(gate.Config{
@@ -89,23 +106,17 @@ func RunSession(ctx context.Context, c *Conn, opts SessionOptions) (SessionResul
 	}
 	defer func() { _ = srv.Close() }()
 
-	t := opts.Terminal
-	cols, rows := t.Size()
-	if cols == 0 || rows == 0 {
-		cols, rows = defaultCols, defaultRows
+	sessionID := opts.SessionID
+	if sessionID == "" {
+		sessionID = newID("sess")
 	}
-	sessionID := newID("sess")
 	ackEnv, err := c.call(ctx, protocol.MsgSessionOpen, protocol.SessionOpen{
 		LeaseID:             opts.LeaseID,
 		SessionID:           sessionID,
 		Workdir:             g.ProjectDir(),
-		Term:                t.Env("TERM"),
-		ColorTerm:           t.Env("COLORTERM"),
-		Cols:                cols,
-		Rows:                rows,
 		SystemPromptContext: opts.SystemPromptContext,
-		ExecPrompt:          opts.ExecPrompt,
 		Model:               opts.Model,
+		Chat:                true,
 	})
 	if err != nil {
 		return SessionResult{}, fmt.Errorf("open session: %w", err)
@@ -117,86 +128,184 @@ func RunSession(ctx context.Context, c *Conn, opts SessionOptions) (SessionResul
 	if !ack.Accepted {
 		return SessionResult{}, fmt.Errorf("lender refused session: %s", ack.Reason)
 	}
-
-	ptyStream, err := c.openStream(protocol.StreamPTY, sessionID)
-	if err != nil {
-		return SessionResult{}, fmt.Errorf("open terminal stream: %w", err)
+	if !ack.Chat {
+		_ = c.send(protocol.MsgSessionClose, protocol.SessionClose{SessionID: sessionID, Reason: "borrower needs chat sessions"})
+		return SessionResult{}, ErrOutdatedLender
 	}
-	defer func() { _ = ptyStream.Close() }()
-	mcpStream, err := c.openStream(protocol.StreamMCP, sessionID)
-	if err != nil {
-		return SessionResult{}, fmt.Errorf("open tool stream: %w", err)
+	if opts.OnSession != nil {
+		opts.OnSession(sessionID)
 	}
-	defer func() { _ = mcpStream.Close() }()
 
+	stream, err := c.openStream(protocol.StreamChat, sessionID)
+	if err != nil {
+		return SessionResult{}, fmt.Errorf("open chat stream: %w", err)
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	r := &sessionRun{panics: make(chan any, 4)}
+	ch := newChat(ctx, c, stream, opts.LeaseID, sessionID, srv)
+	defer ch.close()
 
-	mcpDone := make(chan struct{})
-	r.goSafe(func() {
-		defer close(mcpDone)
-		_ = srv.Serve(ctx, mcpStream)
-	})
-	// Closing the stream unblocks Serve; wait for it before srv.Close.
-	defer func() {
-		_ = mcpStream.Close()
-		<-mcpDone
-	}()
-
-	interactive := opts.ExecPrompt == "" && t.IsTerminal()
-	if interactive {
-		restore, err := t.MakeRaw()
-		if err != nil {
-			return SessionResult{}, fmt.Errorf("raw mode: %w", err)
-		}
-		defer func() { _ = restore() }()
-		_, _ = io.WriteString(t, titlePush+sessionTitle(opts.PeerName, g.ProjectDir()))
-		defer func() { _, _ = io.WriteString(t, titlePop) }()
+	s := &session{
+		ch:    ch,
+		g:     g,
+		opts:  opts,
+		t:     opts.Terminal,
+		ack:   ack,
+		res:   SessionResult{Resumed: ack.Resumed},
+		panic: make(chan any, 4),
+	}
+	if ack.Paused != nil {
+		ev := protocol.TurnEvent{Kind: protocol.TurnPaused, Text: ack.Paused.Reason, ResetsAt: ack.Paused.ResetsAt}
+		s.paused = &ev
 	}
 
-	outDone := make(chan struct{})
-	r.goSafe(func() {
-		defer close(outDone)
-		_, _ = io.Copy(newSanitizingWriter(t), ptyStream)
-	})
-
-	disconnect := make(chan struct{})
-	if opts.ExecPrompt == "" {
-		r.goSafe(func() { pumpInput(t, ptyStream, disconnect) })
+	switch {
+	case opts.ExecPrompt != "":
+		err = s.runExec(ctx)
+	case opts.Terminal.IsTerminal():
+		err = s.runREPL(ctx)
+	default:
+		err = s.runLines(ctx)
 	}
-
-	r.goSafe(func() {
-		for range t.Resizes(ctx) {
-			cw, rw := t.Size()
-			if cw == 0 || rw == 0 {
-				continue
-			}
-			_ = c.send(protocol.MsgSessionResize, protocol.SessionResize{SessionID: sessionID, Cols: cw, Rows: rw})
-		}
-	})
-
-	res, err := r.wait(ctx, c, opts.LeaseID, sessionID, outDone, disconnect)
-	if res.Disconnected || errors.Is(err, context.Canceled) {
-		_ = c.send(protocol.MsgSessionClose, protocol.SessionClose{SessionID: sessionID, Reason: "borrower disconnected"})
-	}
-	_ = ptyStream.Close()
-	return res, err
+	return s.res, err
 }
 
-type sessionRun struct {
-	panics chan any
+// chat is the borrower side of one session's chat stream.
+type chat struct {
+	ctx       context.Context
+	c         *Conn
+	stream    io.ReadWriteCloser
+	codec     *protocol.ControlCodec
+	leaseID   string
+	sessionID string
+	srv       *mcp.Server
+	events    chan protocol.Envelope
+
+	mu        sync.Mutex
+	seq       int
+	newConv   bool
+	mcpStream io.Closer
+	mcpDone   chan struct{}
+}
+
+func newChat(ctx context.Context, c *Conn, stream io.ReadWriteCloser, leaseID, sessionID string, srv *mcp.Server) *chat {
+	ch := &chat{
+		ctx:       ctx,
+		c:         c,
+		stream:    stream,
+		codec:     protocol.NewControlCodec(stream),
+		leaseID:   leaseID,
+		sessionID: sessionID,
+		srv:       srv,
+		events:    make(chan protocol.Envelope, 64),
+	}
+	go func() {
+		defer close(ch.events)
+		for {
+			env, err := ch.codec.ReadEnvelope()
+			if err != nil {
+				return
+			}
+			select {
+			case ch.events <- env:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return ch
+}
+
+// startTurn sends a prompt and opens the turn's tool stream, served by the
+// borrower's MCP server until the turn ends.
+func (ch *chat) startTurn(prompt string) (string, error) {
+	ch.finishTurn()
+	ch.mu.Lock()
+	ch.seq++
+	turnID := fmt.Sprintf("turn-%d-%s", ch.seq, newID("t")[2:10])
+	newConv := ch.newConv
+	ch.newConv = false
+	ch.mu.Unlock()
+
+	err := ch.codec.WriteMessage(protocol.MsgTurnRequest, "", protocol.TurnRequest{
+		SessionID:       ch.sessionID,
+		TurnID:          turnID,
+		Prompt:          prompt,
+		NewConversation: newConv,
+	})
+	if err != nil {
+		return "", err
+	}
+	st, err := ch.c.openStream(protocol.StreamMCP, ch.sessionID+"/"+turnID)
+	if err != nil {
+		return "", err
+	}
+	done := make(chan struct{})
+	ch.mu.Lock()
+	ch.mcpStream, ch.mcpDone = st, done
+	ch.mu.Unlock()
+	go func() {
+		defer close(done)
+		_ = ch.srv.Serve(ch.ctx, st)
+	}()
+	return turnID, nil
+}
+
+// finishTurn closes the last turn's tool stream.
+func (ch *chat) finishTurn() {
+	ch.mu.Lock()
+	st, done := ch.mcpStream, ch.mcpDone
+	ch.mcpStream, ch.mcpDone = nil, nil
+	ch.mu.Unlock()
+	if st != nil {
+		_ = st.Close()
+		<-done
+	}
+}
+
+func (ch *chat) interrupt(turnID string) {
+	_ = ch.codec.WriteMessage(protocol.MsgTurnInterrupt, "", protocol.TurnInterrupt{SessionID: ch.sessionID, TurnID: turnID})
+}
+
+func (ch *chat) startNewConversation() {
+	ch.mu.Lock()
+	ch.newConv = true
+	ch.mu.Unlock()
+}
+
+// close leaves the session; the lender keeps the conversation.
+func (ch *chat) close() {
+	_ = ch.codec.WriteMessage(protocol.MsgSessionClose, "", protocol.SessionClose{SessionID: ch.sessionID, Reason: "borrower disconnected"})
+	_ = ch.stream.Close()
+	ch.finishTurn()
+}
+
+// session holds what every front end (REPL, line mode, --exec) shares.
+type session struct {
+	ch    *chat
+	g     *gate.Gate
+	opts  SessionOptions
+	t     Terminal
+	ack   protocol.SessionOpenAck
+	res   SessionResult
+	panic chan any
+
+	r      *renderer
+	paused *protocol.TurnEvent
+	turnID string
+	// turnFailed records that the last turn ended with an error.
+	turnFailed bool
 }
 
 // goSafe runs fn on a goroutine; a panic is handed to the session's main
 // goroutine so deferred terminal restoration runs before the process dies.
-func (r *sessionRun) goSafe(fn func()) {
+func (s *session) goSafe(fn func()) {
 	go func() {
 		defer func() {
 			if p := recover(); p != nil {
 				select {
-				case r.panics <- p:
+				case s.panic <- p:
 				default:
 				}
 			}
@@ -205,112 +314,389 @@ func (r *sessionRun) goSafe(fn func()) {
 	}()
 }
 
-func (r *sessionRun) wait(ctx context.Context, c *Conn, leaseID, sessionID string,
-	outDone, disconnect <-chan struct{}) (SessionResult, error) {
-	var res SessionResult
-	events := c.Events()
-	for {
-		select {
-		case p := <-r.panics:
-			panic(p)
-		case <-disconnect:
-			res.Disconnected = true
-			return res, nil
-		case <-ctx.Done():
-			return res, ctx.Err()
-		case <-outDone:
-			// Output ended; give the lender a moment to report the exit code.
-			return r.awaitClose(events, sessionID, res, outputDrainTimeout), nil
-		case env, ok := <-events:
-			if !ok {
-				return res, ErrClosed
-			}
-			if done := applyEvent(&res, env, leaseID, sessionID); done {
-				select {
-				case <-outDone:
-				case <-time.After(outputDrainTimeout):
-				}
-				return res, nil
-			}
-		}
+// handleHandoff saves the lender's handoff and reports where.
+func (s *session) handleHandoff(env protocol.Envelope) {
+	h, err := protocol.DecodePayload[protocol.SessionHandoff](env)
+	if err != nil {
+		return
+	}
+	out, err := saveHandoff(s.g, h, s.opts.Now())
+	r := s.r
+	r.endLine()
+	if err != nil {
+		r.errorLine("Could not save the session handoff: " + err.Error())
+		return
+	}
+	s.res.Handoff = out.RelPath
+	if s.res.Reason == "" {
+		s.res.Reason = h.Reason
+	}
+	r.line(fmt.Sprintf("Session ended: %s. A summary of this session was saved to %s", oneLine(h.Reason), out.RelPath))
+	for _, n := range out.Notes {
+		r.line(n)
 	}
 }
 
-func (r *sessionRun) awaitClose(events <-chan protocol.Envelope, sessionID string, res SessionResult, d time.Duration) SessionResult {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	for {
-		select {
-		case env, ok := <-events:
-			if !ok {
-				return res
-			}
-			if applyEvent(&res, env, "", sessionID) {
-				return res
-			}
-		case <-timer.C:
-			return res
-		}
+// pauseLine renders the pause notice with a countdown to resets_at.
+func pauseLine(ev *protocol.TurnEvent, now time.Time) string {
+	reason := ev.Text
+	if reason == "" {
+		reason = "the 5-hour quota is used up"
+	}
+	msg := "⏸ Paused: " + reason + "."
+	if ev.ResetsAt != nil && !ev.ResetsAt.IsZero() {
+		msg += " Resumes at " + ev.ResetsAt.Local().Format("15:04") + " (" + countdown(ev.ResetsAt.Sub(now)) + ")."
+	} else {
+		msg += " It resumes when the 5-hour window resets."
+	}
+	return msg
+}
+
+func countdown(d time.Duration) string {
+	if d <= 0 {
+		return "any moment now"
+	}
+	if d < time.Minute {
+		return fmt.Sprintf("in %ds", int(d.Seconds()+0.5))
+	}
+	d = d.Round(time.Minute)
+	h, m := int(d.Hours()), int(d.Minutes())%60
+	if h == 0 {
+		return fmt.Sprintf("in %dm", m)
+	}
+	return fmt.Sprintf("in %dh %dm", h, m)
+}
+
+// renderer writes turn output: model text through the sanitizer, tool calls
+// as one line each, errors in red.
+type renderer struct {
+	w     io.Writer
+	san   Sanitizer
+	crlf  bool
+	color bool
+	bol   bool // the cursor is at the start of a line
+}
+
+func newRenderer(w io.Writer, crlf, color bool) *renderer {
+	return &renderer{w: w, crlf: crlf, color: color, bol: true}
+}
+
+func (r *renderer) raw(s string) {
+	if s == "" {
+		return
+	}
+	_, _ = io.WriteString(r.w, s)
+}
+
+// text writes untrusted model output.
+func (r *renderer) text(s string) {
+	clean := string(r.san.Filter(nil, []byte(s)))
+	if clean == "" {
+		return
+	}
+	if r.crlf {
+		clean = toCRLF(clean)
+	}
+	r.raw(clean)
+	r.bol = clean[len(clean)-1] == '\n'
+}
+
+func (r *renderer) nl() string {
+	if r.crlf {
+		return "\r\n"
+	}
+	return "\n"
+}
+
+func (r *renderer) endLine() {
+	if !r.bol {
+		r.raw(r.nl())
+		r.bol = true
 	}
 }
 
-// applyEvent folds a lender notification into res and reports whether it
-// ends this session.
-func applyEvent(res *SessionResult, env protocol.Envelope, leaseID, sessionID string) bool {
-	switch env.Type {
-	case protocol.MsgSessionClose:
-		msg, err := protocol.DecodePayload[protocol.SessionClose](env)
-		if err != nil || msg.SessionID != sessionID {
+func (r *renderer) styled(code, s string) {
+	r.endLine()
+	s = stripControls(s)
+	if r.color {
+		s = "\x1b[" + code + "m" + s + "\x1b[0m"
+	}
+	r.raw(s + r.nl())
+	r.bol = true
+}
+
+func (r *renderer) line(s string)      { r.styled("0", s) }
+func (r *renderer) dim(s string)       { r.styled("2", s) }
+func (r *renderer) errorLine(s string) { r.styled("31", s) }
+func (r *renderer) notice(s string)    { r.styled("33", s) }
+func (r *renderer) good(s string)      { r.styled("32", s) }
+
+func toCRLF(s string) string {
+	var b []byte
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\n' && (i == 0 || s[i-1] != '\r') {
+			b = append(b, '\r')
+		}
+		b = append(b, s[i])
+	}
+	return string(b)
+}
+
+// renderTurnEvent shows one event of the running turn. It reports whether
+// the turn ended.
+func (s *session) renderTurnEvent(ev protocol.TurnEvent) (ended bool) {
+	r := s.r
+	switch ev.Kind {
+	case protocol.TurnTextDelta:
+		r.text(ev.Text)
+	case protocol.TurnToolCall:
+		r.dim("→ " + ev.Text)
+	case protocol.TurnToolResult:
+		if ev.IsError {
+			r.errorLine("  ✗ " + ev.Text)
+		}
+	case protocol.TurnError:
+		r.errorLine(ev.Text)
+		s.turnFailed = true
+	case protocol.TurnEnd:
+		if ev.TurnID != s.turnID {
 			return false
 		}
-		res.ExitCode = msg.ExitCode
-		if res.Reason == "" {
-			res.Reason = msg.Reason
+		r.endLine()
+		if ev.Interrupted && s.paused == nil {
+			r.dim("(interrupted)")
 		}
+		if ev.IsError {
+			s.turnFailed = true
+		}
+		s.turnID = ""
+		s.ch.finishTurn()
 		return true
-	case protocol.MsgLeasePause:
-		msg, err := protocol.DecodePayload[protocol.LeasePause](env)
-		if err == nil && msg.Paused && (leaseID == "" || msg.LeaseID == leaseID) {
-			res.Reason = "lease paused: " + msg.Reason + resumeHint(msg.ResetsAt)
+	}
+	return false
+}
+
+// sessionClosed records why the lender closed the session.
+func (s *session) sessionClosed(env protocol.Envelope) {
+	msg, err := protocol.DecodePayload[protocol.SessionClose](env)
+	if err != nil {
+		return
+	}
+	if s.res.Reason == "" {
+		s.res.Reason = msg.Reason
+	}
+	if msg.ExitCode != 0 {
+		s.res.ExitCode = msg.ExitCode
+	}
+}
+
+// runExec runs one prompt to completion. A pause waits for the window to
+// reset and then continues the turn.
+func (s *session) runExec(ctx context.Context) error {
+	s.r = newRenderer(newSanitizingWriter(s.t), false, false)
+	prompt := s.opts.ExecPrompt
+	progressed := false
+	waiting := s.paused != nil
+	if waiting {
+		s.r.notice(pauseLine(s.paused, s.opts.Now()))
+	} else {
+		id, err := s.ch.startTurn(prompt)
+		if err != nil {
+			return err
 		}
-	case protocol.MsgLeaseRevoke:
-		msg, err := protocol.DecodePayload[protocol.LeaseRevoke](env)
-		if err == nil && (leaseID == "" || msg.LeaseID == leaseID) {
-			res.Reason = "lease ended: " + msg.Reason
+		s.turnID = id
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			if s.turnID != "" {
+				s.ch.interrupt(s.turnID)
+			}
+			s.res.Disconnected = true
+			return ctx.Err()
+		case env, ok := <-s.ch.events:
+			if !ok {
+				return errors.New("lost the connection to the lender")
+			}
+			switch env.Type {
+			case protocol.MsgSessionHandoff:
+				s.handleHandoff(env)
+			case protocol.MsgSessionClose:
+				s.sessionClosed(env)
+				if s.res.ExitCode == 0 {
+					s.res.ExitCode = 1
+				}
+				return nil
+			case protocol.MsgTurnEvent:
+				ev, err := protocol.DecodePayload[protocol.TurnEvent](env)
+				if err != nil {
+					continue
+				}
+				switch ev.Kind {
+				case protocol.TurnPaused:
+					e := ev
+					s.paused = &e
+					waiting = true
+					s.r.notice(pauseLine(s.paused, s.opts.Now()))
+					if ev.TurnID != "" && ev.TurnID == s.turnID {
+						// The lender refused the turn; it never ran.
+						continue
+					}
+				case protocol.TurnResumed:
+					s.paused = nil
+					s.r.good("▶ Resumed")
+					if waiting && s.turnID == "" {
+						waiting = false
+						next := continuePrompt
+						if !progressed {
+							next = prompt
+						}
+						id, err := s.ch.startTurn(next)
+						if err != nil {
+							return err
+						}
+						s.turnID = id
+						s.turnFailed = false
+					}
+				case protocol.TurnTextDelta, protocol.TurnToolCall:
+					progressed = true
+					s.renderTurnEvent(ev)
+				default:
+					if s.renderTurnEvent(ev) {
+						if waiting {
+							continue
+						}
+						if s.turnFailed {
+							s.res.ExitCode = 1
+						}
+						return nil
+					}
+				}
+			}
+		}
+	}
+}
+
+// runLines is the chat for piped input: one line per message, with a
+// trailing backslash continuing the message on the next line.
+func (s *session) runLines(ctx context.Context) error {
+	s.r = newRenderer(newSanitizingWriter(s.t), false, false)
+	lines := make(chan string)
+	s.goSafe(func() {
+		defer close(lines)
+		readLines(s.t, func(l string) bool {
+			select {
+			case lines <- l:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		})
+	})
+	var pending []string
+	for {
+		var lineCh <-chan string
+		if s.turnID == "" {
+			lineCh = lines
+		}
+		select {
+		case p := <-s.panic:
+			panic(p)
+		case <-ctx.Done():
+			return ctx.Err()
+		case l, ok := <-lineCh:
+			if !ok {
+				s.res.Disconnected = true
+				return nil
+			}
+			if len(l) > 0 && l[len(l)-1] == '\\' {
+				pending = append(pending, l[:len(l)-1])
+				continue
+			}
+			text := joinLines(append(pending, l))
+			pending = nil
+			if quit := s.submit(ctx, text); quit {
+				s.res.Disconnected = true
+				return nil
+			}
+		case env, ok := <-s.ch.events:
+			if !ok {
+				return errors.New("lost the connection to the lender")
+			}
+			if done := s.handleChatEnvelope(env); done {
+				return nil
+			}
+		}
+	}
+}
+
+// handleChatEnvelope applies a lender message; it reports whether the
+// session is over.
+func (s *session) handleChatEnvelope(env protocol.Envelope) bool {
+	switch env.Type {
+	case protocol.MsgSessionHandoff:
+		s.handleHandoff(env)
+	case protocol.MsgSessionClose:
+		s.sessionClosed(env)
+		return true
+	case protocol.MsgTurnEvent:
+		ev, err := protocol.DecodePayload[protocol.TurnEvent](env)
+		if err != nil {
+			return false
+		}
+		switch ev.Kind {
+		case protocol.TurnPaused:
+			e := ev
+			s.paused = &e
+			s.r.notice(pauseLine(s.paused, s.opts.Now()))
+		case protocol.TurnResumed:
+			s.paused = nil
+			s.r.good("▶ Resumed")
+		default:
+			s.renderTurnEvent(ev)
 		}
 	}
 	return false
 }
 
-func resumeHint(at *time.Time) string {
-	if at == nil || at.IsZero() {
-		return ""
+func joinLines(ls []string) string {
+	out := ""
+	for i, l := range ls {
+		if i > 0 {
+			out += "\n"
+		}
+		out += l
 	}
-	return " (resumes around " + at.Local().Format("15:04") + ")"
+	return out
 }
 
-// pumpInput forwards keyboard input to the remote PTY until the disconnect
-// chord, a read error or a write error.
-func pumpInput(in io.Reader, out io.Writer, disconnect chan<- struct{}) {
-	f := newChordFilter()
+// readLines calls fn with each input line (without its line ending) until
+// EOF or fn returns false.
+func readLines(r io.Reader, fn func(string) bool) {
 	buf := make([]byte, 4096)
-	var fwd []byte
+	var line []byte
 	for {
-		n, err := in.Read(buf)
-		if n > 0 {
-			var quit bool
-			fwd, quit = f.Filter(fwd[:0], buf[:n])
-			if len(fwd) > 0 {
-				if _, werr := out.Write(fwd); werr != nil {
+		n, err := r.Read(buf)
+		for _, b := range buf[:n] {
+			if b == '\n' {
+				l := string(line)
+				if len(l) > 0 && l[len(l)-1] == '\r' {
+					l = l[:len(l)-1]
+				}
+				line = line[:0]
+				if !fn(l) {
 					return
 				}
+				continue
 			}
-			if quit {
-				close(disconnect)
-				return
+			if len(line) < protocol.MaxPromptBytes+1 {
+				line = append(line, b)
 			}
 		}
 		if err != nil {
+			if len(line) > 0 {
+				fn(string(line))
+			}
 			return
 		}
 	}

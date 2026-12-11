@@ -17,18 +17,7 @@ import (
 	"github.com/hashicorp/yamux"
 )
 
-const (
-	maxPendingSessions     = 16
-	maxConcurrentApprovals = 4
-)
-
-type pendingSession struct {
-	openReq   protocol.SessionOpen
-	lease     LeaseRecord
-	ptyStream *yamux.Stream
-	mcpStream *yamux.Stream
-	createdAt time.Time
-}
+const maxConcurrentApprovals = 4
 
 type peerConn struct {
 	daemon      *Daemon
@@ -40,8 +29,7 @@ type peerConn struct {
 	approvalSem chan struct{}
 
 	mu        sync.Mutex
-	pending   map[string]*pendingSession
-	sessions  map[string]*activeSession
+	sessions  map[string]*chatSession
 	closed    bool
 	closeOnce sync.Once
 }
@@ -52,35 +40,34 @@ func (pc *peerConn) isClosed() bool {
 	return pc.closed
 }
 
+// Close drops the connection. Its sessions stop their running turns but
+// keep their conversations, so `agent-lend open` can re-attach.
 func (pc *peerConn) Close() {
 	pc.closeOnce.Do(func() {
 		close(pc.closeCh)
 		pc.mu.Lock()
 		pc.closed = true
-		for id, ps := range pc.pending {
-			if ps.ptyStream != nil {
-				_ = ps.ptyStream.Close()
-			}
-			if ps.mcpStream != nil {
-				_ = ps.mcpStream.Close()
-			}
-			delete(pc.pending, id)
-		}
-		active := make([]*activeSession, 0, len(pc.sessions))
+		active := make([]*chatSession, 0, len(pc.sessions))
 		for _, s := range pc.sessions {
 			active = append(active, s)
 		}
 		pc.mu.Unlock()
 
-		for _, s := range active {
-			s.Stop("borrower disconnected")
-		}
 		if pc.mux != nil {
 			_ = pc.mux.Close()
 		}
 		if pc.rawConn != nil {
 			_ = pc.rawConn.Close()
 		}
+		var wg sync.WaitGroup
+		for _, s := range active {
+			wg.Add(1)
+			go func(s *chatSession) {
+				defer wg.Done()
+				s.closeSession("borrower disconnected", false, false)
+			}(s)
+		}
+		wg.Wait()
 	})
 }
 
@@ -178,14 +165,13 @@ func (d *Daemon) handleConn(conn net.Conn) {
 			peer:        peer,
 			closeCh:     make(chan struct{}),
 			approvalSem: make(chan struct{}, maxConcurrentApprovals),
-			pending:     make(map[string]*pendingSession),
-			sessions:    make(map[string]*activeSession),
+			sessions:    make(map[string]*chatSession),
 		}
 		d.registerPeerConn(peer.ID, pc)
 		defer d.unregisterPeerConn(peer.ID, pc)
 		defer pc.Close()
 
-		// Accept data streams (StreamPTY / StreamMCP) concurrently with the control loop.
+		// Accept data streams (StreamChat / StreamMCP) concurrently with the control loop.
 		streamDone := make(chan struct{})
 		go func() {
 			defer close(streamDone)
@@ -300,8 +286,8 @@ func (pc *peerConn) controlLoop() {
 			pc.handleLeaseRelease(env)
 		case protocol.MsgSessionOpen:
 			pc.handleSessionOpen(env)
-		case protocol.MsgSessionResize:
-			pc.handleSessionResize(env)
+		case protocol.MsgLeaseStatus:
+			pc.handleLeaseStatus(env)
 		case protocol.MsgSessionClose:
 			pc.handleSessionClose(env)
 		default:
@@ -356,11 +342,23 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		dur = pc.daemon.cfg.MaxLeaseDuration.Duration
 	}
 
+	// Refuse, without a popup, a lease that would start inside the reserve.
+	reading := pc.daemon.currentUsage(pc.closeCh)
+	if reason, resetsAt := pc.daemon.quota.noQuotaReason(reading); reason != "" {
+		_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
+			RequestID: req.RequestID,
+			Approved:  false,
+			Reason:    reason,
+			ResetsAt:  resetsAt,
+		})
+		return
+	}
+
 	approved := pc.daemon.cfg.AutoApproveTrusted
 	denyReason := ""
 
 	if !approved {
-		popupReq := buildApprovalPopup(pc.peer.Name, req, snap, dur, pc.daemon.cfg.ApprovalTimeout.Duration)
+		popupReq := buildApprovalPopup(pc.peer.Name, req, snap, reading, dur, pc.daemon.cfg.ApprovalTimeout.Duration)
 		ctx, cancel := context.WithTimeout(context.Background(), pc.daemon.cfg.ApprovalTimeout.Duration)
 		watchDone := make(chan struct{})
 		go func() {
@@ -472,324 +470,188 @@ func (pc *peerConn) handleLeaseRelease(env protocol.Envelope) {
 	if reason == "" {
 		reason = "released by borrower"
 	}
+	pc.daemon.setReleaseSummary(req.LeaseID, req.Summary)
 	_, _ = pc.daemon.quota.ReleaseLease(req.LeaseID, reason)
 }
+
+// handleLeaseStatus answers a borrower's status query for one of its leases.
+func (pc *peerConn) handleLeaseStatus(env protocol.Envelope) {
+	req, err := protocol.DecodePayload[protocol.LeaseStatus](env)
+	if err != nil {
+		return
+	}
+	pc.daemon.quota.CheckTimers()
+	rec, ok := pc.daemon.quota.GetLease(req.LeaseID)
+	if !ok || rec.PeerID != pc.peer.ID {
+		_ = pc.codec.WriteMessage(protocol.MsgError, env.ID, protocol.ErrorMessage{
+			Code:    "not_found",
+			Message: "lease not found",
+			RefID:   env.ID,
+		})
+		return
+	}
+	_ = pc.codec.WriteMessage(protocol.MsgLeaseStatus, env.ID, pc.daemon.leaseStatus(rec))
+}
+
+func (pc *peerConn) rejectOpen(env protocol.Envelope, sessionID, reason string) {
+	_ = pc.codec.WriteMessage(protocol.MsgSessionOpenAck, env.ID, protocol.SessionOpenAck{
+		SessionID: sessionID,
+		Accepted:  false,
+		Reason:    reason,
+		Chat:      true,
+	})
+}
+
+// outdatedClientReason answers clients that still expect Claude's TUI.
+const outdatedClientReason = "this agent-lend is too old for this lender: please update agent-lend"
 
 func (pc *peerConn) handleSessionOpen(env protocol.Envelope) {
 	req, err := protocol.DecodePayload[protocol.SessionOpen](env)
 	if err != nil {
-		_ = pc.codec.WriteMessage(protocol.MsgSessionOpenAck, env.ID, protocol.SessionOpenAck{
-			Accepted: false,
-			Reason:   "invalid session.open payload",
-		})
+		pc.rejectOpen(env, "", "invalid session.open payload")
 		return
 	}
-	if req.SessionID == "" || req.LeaseID == "" {
-		_ = pc.codec.WriteMessage(protocol.MsgSessionOpenAck, env.ID, protocol.SessionOpenAck{
-			SessionID: req.SessionID,
-			Accepted:  false,
-			Reason:    "lease_id and session_id are required",
-		})
+	if !req.Chat {
+		pc.daemon.logf("peer %s (%s): refused a session from an outdated agent-lend that expects a terminal session", pc.peer.Name, pc.peer.ID)
+		pc.rejectOpen(env, req.SessionID, outdatedClientReason)
+		return
+	}
+	if req.SessionID == "" || req.LeaseID == "" || len(req.SessionID) > 128 || strings.ContainsAny(req.SessionID, "/#") {
+		pc.rejectOpen(env, req.SessionID, "a valid lease_id and session_id are required")
 		return
 	}
 
 	pc.daemon.quota.CheckTimers()
 	rec, ok := pc.daemon.quota.GetLease(req.LeaseID)
 	if !ok || rec.PeerID != pc.peer.ID {
-		_ = pc.codec.WriteMessage(protocol.MsgSessionOpenAck, env.ID, protocol.SessionOpenAck{
-			SessionID: req.SessionID,
-			Accepted:  false,
-			Reason:    "lease not found",
-		})
+		pc.rejectOpen(env, req.SessionID, "lease not found")
 		return
 	}
-	if rec.State != protocol.LeaseActive {
-		_ = pc.codec.WriteMessage(protocol.MsgSessionOpenAck, env.ID, protocol.SessionOpenAck{
-			SessionID: req.SessionID,
-			Accepted:  false,
-			Reason:    fmt.Sprintf("lease is %s", rec.State),
-		})
+	if rec.State != protocol.LeaseActive && rec.State != protocol.LeasePaused {
+		pc.rejectOpen(env, req.SessionID, fmt.Sprintf("lease is %s", rec.State))
+		return
+	}
+	if req.Model != "" && !pc.daemon.launcher.isModelAllowed(req.Model) {
+		pc.rejectOpen(env, req.SessionID, fmt.Sprintf("model %q is not allowed by the lender", req.Model))
 		return
 	}
 
-	pc.daemon.mu.Lock()
-	_, alreadyActive := pc.daemon.sessions[req.SessionID]
-	pc.daemon.mu.Unlock()
-	if alreadyActive {
-		_ = pc.codec.WriteMessage(protocol.MsgSessionOpenAck, env.ID, protocol.SessionOpenAck{
-			SessionID: req.SessionID,
-			Accepted:  false,
-			Reason:    "session_id already active",
-		})
+	// Re-opening a session takes it over from a connection that is gone or
+	// about to be: its running turn stops and the conversation carries on.
+	if old := pc.daemon.lookupSession(req.SessionID); old != nil {
+		if old.peerID != pc.peer.ID || old.leaseID != req.LeaseID {
+			pc.rejectOpen(env, req.SessionID, "session_id is in use")
+			return
+		}
+		old.closeSession("session re-opened", false, false)
+	}
+
+	releaseSlot, err := pc.daemon.launcher.AcquireSlot()
+	if err != nil {
+		pc.rejectOpen(env, req.SessionID, "the lender is already running its maximum number of sessions")
+		return
+	}
+	ws, err := pc.daemon.getOrCreateLeaseWorkspace(rec)
+	if err != nil {
+		releaseSlot()
+		pc.rejectOpen(env, req.SessionID, fmt.Sprintf("prepare workspace: %v", err))
 		return
 	}
 
+	s := newChatSession(pc.daemon, pc, req, rec, ws, releaseSlot)
+	resumed, lost := s.restoreConversation()
+	if err := pc.registerSession(s); err != nil {
+		releaseSlot()
+		pc.rejectOpen(env, req.SessionID, err.Error())
+		return
+	}
+
+	ack := protocol.SessionOpenAck{
+		SessionID:        req.SessionID,
+		Accepted:         true,
+		Chat:             true,
+		Resumed:          resumed,
+		ConversationLost: lost,
+	}
+	if rec.State == protocol.LeasePaused {
+		ack.Paused = &protocol.LeasePause{
+			LeaseID:  rec.ID,
+			Paused:   true,
+			ResetsAt: timeOrNil(rec.FiveHourResetsAt),
+			Reason:   pauseText(rec.PauseCause),
+		}
+	}
+	_ = pc.codec.WriteMessage(protocol.MsgSessionOpenAck, env.ID, ack)
+
+	pc.daemon.wg.Add(1)
+	go func() {
+		defer pc.daemon.wg.Done()
+		s.awaitAttach()
+	}()
+}
+
+// registerSession records s with the daemon and this connection.
+func (pc *peerConn) registerSession(s *chatSession) error {
+	d := pc.daemon
+	d.mu.Lock()
+	if d.stopped {
+		d.mu.Unlock()
+		return errors.New("lender daemon is shutting down")
+	}
+	if _, dup := d.sessions[s.id]; dup {
+		d.mu.Unlock()
+		return errors.New("session_id is in use")
+	}
 	pc.mu.Lock()
 	if pc.closed {
 		pc.mu.Unlock()
-		return
+		d.mu.Unlock()
+		return errors.New("connection closed")
 	}
-	ps, exists := pc.pending[req.SessionID]
-	if exists && ps.openReq.SessionID != "" {
-		pc.mu.Unlock()
-		_ = pc.codec.WriteMessage(protocol.MsgSessionOpenAck, env.ID, protocol.SessionOpenAck{
-			SessionID: req.SessionID,
-			Accepted:  false,
-			Reason:    "session_id already pending",
-		})
-		return
-	}
-	if !exists {
-		if len(pc.pending) >= maxPendingSessions {
-			pc.mu.Unlock()
-			_ = pc.codec.WriteMessage(protocol.MsgSessionOpenAck, env.ID, protocol.SessionOpenAck{
-				SessionID: req.SessionID,
-				Accepted:  false,
-				Reason:    "too many pending sessions",
-			})
-			return
-		}
-		ps = &pendingSession{createdAt: time.Now()}
-		pc.pending[req.SessionID] = ps
-	}
-	ps.openReq = req
-	ps.lease = rec
-	ready := ps.ptyStream != nil && ps.mcpStream != nil
-	if ready {
-		delete(pc.pending, req.SessionID)
-	}
+	d.sessions[s.id] = s
+	pc.sessions[s.id] = s
 	pc.mu.Unlock()
-
-	_ = pc.codec.WriteMessage(protocol.MsgSessionOpenAck, env.ID, protocol.SessionOpenAck{
-		SessionID: req.SessionID,
-		Accepted:  true,
-	})
-
-	if ready {
-		pc.startLaunch(ps)
-	}
+	d.mu.Unlock()
+	return nil
 }
 
+// acceptDataStreams routes the chat stream of each session and the MCP
+// stream of each turn ("<session>/<turn>"). A bad stream is dropped; only a
+// closed connection ends the loop.
 func (pc *peerConn) acceptDataStreams() {
 	for {
 		stream, hdr, err := protocol.AcceptTypedStream(pc.mux)
 		if err != nil {
-			return
-		}
-		if hdr.SessionID == "" || (hdr.Type != protocol.StreamPTY && hdr.Type != protocol.StreamMCP) {
-			_ = stream.Close()
-			continue
-		}
-
-		pc.daemon.mu.Lock()
-		_, alreadyActive := pc.daemon.sessions[hdr.SessionID]
-		pc.daemon.mu.Unlock()
-		if alreadyActive {
-			_ = stream.Close()
-			continue
-		}
-
-		pc.mu.Lock()
-		if pc.closed {
-			pc.mu.Unlock()
-			_ = stream.Close()
-			return
-		}
-		ps, exists := pc.pending[hdr.SessionID]
-		if !exists {
-			if len(pc.pending) >= maxPendingSessions {
-				pc.mu.Unlock()
-				_ = stream.Close()
-				continue
+			if pc.mux.IsClosed() || errors.Is(err, yamux.ErrSessionShutdown) {
+				return
 			}
-			ps = &pendingSession{createdAt: time.Now()}
-			pc.pending[hdr.SessionID] = ps
+			if errors.Is(err, protocol.ErrUnknownStreamType) {
+				pc.daemon.logf("peer %s (%s): dropped a stream of an unknown type; the borrower's agent-lend is probably outdated", pc.peer.Name, pc.peer.ID)
+			}
+			continue
 		}
 		switch hdr.Type {
-		case protocol.StreamPTY:
-			if ps.ptyStream != nil {
-				_ = ps.ptyStream.Close()
+		case protocol.StreamChat:
+			s := pc.session(hdr.SessionID)
+			if s == nil || !s.attach(stream) {
+				_ = stream.Close()
 			}
-			ps.ptyStream = stream
 		case protocol.StreamMCP:
-			if ps.mcpStream != nil {
-				_ = ps.mcpStream.Close()
+			sid, turnID, ok := strings.Cut(hdr.SessionID, "/")
+			s := pc.session(sid)
+			if !ok || turnID == "" || s == nil || !s.deliverMCP(turnID, stream) {
+				_ = stream.Close()
 			}
-			ps.mcpStream = stream
-		}
-		ready := ps.openReq.SessionID != "" && ps.ptyStream != nil && ps.mcpStream != nil
-		if ready {
-			delete(pc.pending, hdr.SessionID)
-		}
-		pc.mu.Unlock()
-
-		if ready {
-			pc.startLaunch(ps)
+		default:
+			_ = stream.Close()
 		}
 	}
 }
 
-func (pc *peerConn) startLaunch(ps *pendingSession) {
-	pc.daemon.wg.Add(1)
-	go func() {
-		defer pc.daemon.wg.Done()
-		pc.launchPendingSession(ps)
-	}()
-}
-
-func (pc *peerConn) launchPendingSession(ps *pendingSession) {
-	fail := func(reason string) {
-		_ = ps.ptyStream.Close()
-		_ = ps.mcpStream.Close()
-		_ = pc.codec.WriteMessage(protocol.MsgSessionClose, "", protocol.SessionClose{
-			SessionID: ps.openReq.SessionID,
-			ExitCode:  -1,
-			Reason:    reason,
-		})
-	}
-
-	if pc.daemon.isStopped() || pc.isClosed() {
-		fail("daemon or connection closed")
-		return
-	}
-	rec, ok := pc.daemon.quota.GetLease(ps.lease.ID)
-	if !ok || rec.State != protocol.LeaseActive {
-		fail("lease is no longer active")
-		return
-	}
-
-	ws, err := pc.daemon.getOrCreateLeaseWorkspace(rec)
-	if err != nil {
-		fail(fmt.Sprintf("prepare workspace: %v", err))
-		return
-	}
-
-	secret, err := generateIPCSecret()
-	if err != nil {
-		fail(fmt.Sprintf("generate IPC secret: %v", err))
-		return
-	}
-
-	leaseGate := pc.daemon.getOrCreateLeaseGate(rec.ID)
-	sessionGate := NewCutoffGate()
-	slSrv, err := StartStatusLineServer(ws.Dir.Path, rec.ID, ps.openReq.SessionID, secret, pc.daemon.quota)
-	if err != nil {
-		fail(fmt.Sprintf("start statusline IPC: %v", err))
-		return
-	}
-	mcpSrv, err := StartMCPBridgeServer(ws.Dir.Path, ps.openReq.SessionID, secret, ps.mcpStream, leaseGate, sessionGate)
-	if err != nil {
-		_ = slSrv.Close()
-		fail(fmt.Sprintf("start MCP bridge IPC: %v", err))
-		return
-	}
-
-	proc, releaseSlot, err := pc.daemon.launcher.StartSession(context.Background(), LaunchRequest{
-		Workspace:           ws,
-		SessionID:           ps.openReq.SessionID,
-		Workdir:             ps.openReq.Workdir,
-		Term:                ps.openReq.Term,
-		ColorTerm:           ps.openReq.ColorTerm,
-		Cols:                ps.openReq.Cols,
-		Rows:                ps.openReq.Rows,
-		SystemPromptContext: ps.openReq.SystemPromptContext,
-		ExecPrompt:          ps.openReq.ExecPrompt,
-		Model:               ps.openReq.Model,
-		MCPBridgeAddr:       mcpSrv.Addr(),
-		StatusLineAddr:      slSrv.Addr(),
-		IPCSecret:           secret,
-	})
-	if err != nil {
-		_ = mcpSrv.Close()
-		_ = slSrv.Close()
-		fail(err.Error())
-		return
-	}
-
-	sess := &activeSession{
-		id:          ps.openReq.SessionID,
-		leaseID:     rec.ID,
-		peerID:      pc.peer.ID,
-		sessionGate: sessionGate,
-		proc:        proc,
-		ptyStream:   ps.ptyStream,
-		mcpBridge:   mcpSrv,
-		statusLine:  slSrv,
-		control:     pc.codec,
-		releaseSlot: releaseSlot,
-		exec:        ps.openReq.ExecPrompt != "",
-		telemetry: func(p StatusLinePayload) {
-			_, _ = pc.daemon.quota.IngestStatusLine(rec.ID, ps.openReq.SessionID, p)
-		},
-		doneCh: make(chan struct{}),
-		onExit: func(sid string) {
-			pc.daemon.mu.Lock()
-			delete(pc.daemon.sessions, sid)
-			pc.daemon.mu.Unlock()
-			pc.mu.Lock()
-			delete(pc.sessions, sid)
-			pc.mu.Unlock()
-		},
-	}
-
-	// Re-check daemon/connection/lease state right before registering to close Stop() races.
-	abortSession := func(reason string) {
-		sessionGate.Trip(reason)
-		_ = proc.Kill()
-		_, _ = proc.Wait()
-		_ = proc.Close()
-		_ = mcpSrv.Close()
-		_ = slSrv.Close()
-		releaseSlot()
-		fail(reason)
-	}
-
-	curRec, curOK := pc.daemon.quota.GetLease(rec.ID)
-	if !curOK || curRec.State != protocol.LeaseActive {
-		abortSession("lease is no longer active")
-		return
-	}
-
-	pc.daemon.mu.Lock()
-	if pc.daemon.stopped {
-		pc.daemon.mu.Unlock()
-		abortSession("lender daemon shutting down")
-		return
-	}
-	if _, dup := pc.daemon.sessions[sess.id]; dup {
-		pc.daemon.mu.Unlock()
-		abortSession("session_id already active")
-		return
-	}
-	pc.daemon.sessions[sess.id] = sess
-	pc.daemon.mu.Unlock()
-
+func (pc *peerConn) session(id string) *chatSession {
 	pc.mu.Lock()
-	if pc.closed {
-		pc.mu.Unlock()
-		pc.daemon.mu.Lock()
-		delete(pc.daemon.sessions, sess.id)
-		pc.daemon.mu.Unlock()
-		abortSession("borrower disconnected")
-		return
-	}
-	pc.sessions[sess.id] = sess
-	pc.mu.Unlock()
-
-	sess.start()
-}
-
-func (pc *peerConn) handleSessionResize(env protocol.Envelope) {
-	req, err := protocol.DecodePayload[protocol.SessionResize](env)
-	if err != nil {
-		return
-	}
-	pc.daemon.mu.Lock()
-	sess := pc.daemon.sessions[req.SessionID]
-	pc.daemon.mu.Unlock()
-	if sess != nil && sess.peerID == pc.peer.ID {
-		_ = sess.Resize(req.Cols, req.Rows)
-	}
+	defer pc.mu.Unlock()
+	return pc.sessions[id]
 }
 
 func (pc *peerConn) handleSessionClose(env protocol.Envelope) {
@@ -797,15 +659,12 @@ func (pc *peerConn) handleSessionClose(env protocol.Envelope) {
 	if err != nil {
 		return
 	}
-	pc.daemon.mu.Lock()
-	sess := pc.daemon.sessions[req.SessionID]
-	pc.daemon.mu.Unlock()
-	if sess != nil && sess.peerID == pc.peer.ID {
-		go sess.Stop(req.Reason)
+	if s := pc.session(req.SessionID); s != nil {
+		go s.closeSession("closed by borrower", false, false)
 	}
 }
 
-func buildApprovalPopup(peerName string, req protocol.LeaseRequest, snap QuotaSnapshot, dur, timeout time.Duration) platform.ApprovalRequest {
+func buildApprovalPopup(peerName string, req protocol.LeaseRequest, snap QuotaSnapshot, reading UsageReading, dur, timeout time.Duration) platform.ApprovalRequest {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Borrower: %s\n", peerName)
 	if req.WeeklyPct > 0 {
@@ -818,7 +677,11 @@ func buildApprovalPopup(peerName string, req protocol.LeaseRequest, snap QuotaSn
 		fmt.Fprintf(&b, "Requested USD Cap: $%.2f\n", req.MaxUSD)
 	}
 	fmt.Fprintf(&b, "Duration: %s\n", dur.Round(time.Minute))
-	fmt.Fprintf(&b, "Current 5h Usage: %.1f%% (Lender Reserve: %d%%)\n", snap.FiveHourUtilization, snap.ReservePct)
+	if reading.FiveHour != nil {
+		fmt.Fprintf(&b, "Current 5h Usage: %.1f%% (Lender Reserve: %d%%)\n", reading.FiveHour.UsedPct, snap.ReservePct)
+	} else {
+		fmt.Fprintf(&b, "Current 5h Usage: unknown (Lender Reserve: %d%%)\n", snap.ReservePct)
+	}
 	if !snap.SevenDayResetsAt.IsZero() {
 		fmt.Fprintf(&b, "Weekly Reset In: %s\n", formatCountdown(time.Until(snap.SevenDayResetsAt)))
 	} else {
@@ -830,7 +693,7 @@ func buildApprovalPopup(peerName string, req protocol.LeaseRequest, snap QuotaSn
 		b.WriteString("Rollover: stops at weekly reset\n")
 	}
 	if req.Private {
-		b.WriteString("Privacy Mode: ON (prompt history skipped)\n")
+		b.WriteString("Privacy Mode: ON (conversation kept only in the lease workspace)\n")
 	}
 	return platform.ApprovalRequest{
 		Title:        fmt.Sprintf("agent-lend: Lease request from %s", peerName),

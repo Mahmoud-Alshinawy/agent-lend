@@ -15,7 +15,7 @@ func TestWriteAndReadStreamHeader(t *testing.T) {
 		hdr  StreamHeader
 	}{
 		{name: "control stream empty session", hdr: StreamHeader{Type: StreamControl}},
-		{name: "pty stream with session id", hdr: StreamHeader{Type: StreamPTY, SessionID: "sess-abc-123"}},
+		{name: "chat stream with session id", hdr: StreamHeader{Type: StreamChat, SessionID: "sess-abc-123"}},
 		{name: "mcp stream with session id", hdr: StreamHeader{Type: StreamMCP, SessionID: "sess-xyz"}},
 	}
 
@@ -54,7 +54,9 @@ func TestReadStreamHeader_RejectsInvalid(t *testing.T) {
 		{name: "bad magic", raw: []byte{'X', 'Y', 1, 1, 0, 0}, wantErr: ErrInvalidStreamHeader},
 		{name: "unsupported version", raw: []byte{'A', 'L', 99, 1, 0, 0}, wantErr: ErrUnsupportedVersion},
 		{name: "unknown stream type", raw: []byte{'A', 'L', 1, 42, 0, 0}, wantErr: ErrUnknownStreamType},
-		{name: "oversized session id", raw: []byte{'A', 'L', 1, 2, 0x02, 0x00}, wantErr: ErrInvalidStreamHeader},
+		{name: "oversized session id", raw: []byte{'A', 'L', 1, 4, 0x02, 0x00}, wantErr: ErrInvalidStreamHeader},
+		// Older borrowers open the retired PTY stream (type 2).
+		{name: "retired pty stream", raw: []byte{'A', 'L', 1, 2, 0, 0}, wantErr: ErrUnknownStreamType},
 	}
 
 	for _, tt := range tests {
@@ -69,7 +71,7 @@ func TestReadStreamHeader_RejectsInvalid(t *testing.T) {
 
 	var buf bytes.Buffer
 	err := WriteStreamHeader(&buf, StreamHeader{
-		Type:      StreamPTY,
+		Type:      StreamChat,
 		SessionID: strings.Repeat("a", MaxSessionIDLen+1),
 	})
 	if !errors.Is(err, ErrInvalidStreamHeader) {

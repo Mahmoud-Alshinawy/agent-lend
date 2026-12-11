@@ -178,7 +178,7 @@ func TestConn_ReleaseLeaseReportsLenderError(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = c.Close() }()
-	err = c.ReleaseLease(context.Background(), "lease-x", "")
+	err = c.ReleaseLease(context.Background(), "lease-x", "", false)
 	if err == nil || !strings.Contains(err.Error(), "lease not found") {
 		t.Fatalf("ReleaseLease = %v, want lender error", err)
 	}

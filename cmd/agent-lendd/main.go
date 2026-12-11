@@ -29,14 +29,12 @@ func run(args []string, stdin io.Reader, stdout io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Claude may be configured to call these through this binary too.
+	// Claude may be configured to call the MCP bridge through this binary too.
 	if len(args) > 0 {
 		var err error
 		switch args[0] {
 		case "_mcp-bridge":
 			err = lender.RunMCPBridge(ctx, stdin, stdout)
-		case "_statusline":
-			err = lender.HandleStatusLine(ctx, stdin, stdout)
 		default:
 			err = fmt.Errorf("unknown argument %q", args[0])
 		}
@@ -61,6 +59,7 @@ func run(args []string, stdin io.Reader, stdout io.Writer) int {
 	logger := log.New(logFile, "agent-lendd: ", log.LstdFlags)
 
 	opts := service.DaemonOptions{Paths: paths}
+	opts.Lender.Logger = logger
 	if cli := siblingCLI(); cli != "" {
 		opts.Lender.LauncherOpts = []lender.LauncherOption{lender.WithSelfExecutable(cli)}
 	}
@@ -78,7 +77,7 @@ func run(args []string, stdin io.Reader, stdout io.Writer) int {
 }
 
 // siblingCLI finds agent-lend next to this binary. Claude runs it for the
-// MCP bridge and status line, which need a console-subsystem program.
+// MCP bridge, which needs a console-subsystem program.
 func siblingCLI() string {
 	exe, err := os.Executable()
 	if err != nil {

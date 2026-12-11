@@ -61,7 +61,7 @@ func newWorld(t *testing.T, script claudeScript) *world {
 		Lender: lender.DaemonOptions{
 			Platform: w.plat,
 			LauncherOpts: []lender.LauncherOption{
-				lender.WithPTYRunner(w.runner),
+				lender.WithProcessRunner(w.runner),
 				lender.WithLaunchStagger(0),
 				lender.WithCredentialsDir(filepath.Join(root, "no-creds")),
 			},
@@ -224,12 +224,13 @@ func TestEndToEnd(t *testing.T) {
 		term := newPipeTerminal()
 		done := startSession(conn, w.session(conn, leaseA.LeaseID, term))
 
+		term.typeKeys(t, "run-tools\n")
 		waitFor(t, "remote tool results", stepTimeout, func() bool {
 			s := term.screen()
-			return strings.Contains(s, "STATUS:") || strings.Contains(s, "ERROR:")
+			return strings.Contains(s, "echo:run-tools") || strings.Contains(s, "TOOL-ERROR:")
 		})
 		screen := term.screen()
-		for _, want := range []string{"claude-mock ready", "TOOL:", "borrower-secret-sauce", "ran-on-borrower", "STATUS:"} {
+		for _, want := range []string{"claude-mock ready", "TOOL:", "borrower-secret-sauce", "ran-on-borrower"} {
 			if !strings.Contains(screen, want) {
 				t.Errorf("screen missing %q:\n%q", want, screen)
 			}
@@ -245,29 +246,15 @@ func TestEndToEnd(t *testing.T) {
 			t.Errorf("audit log missing run_command: %v %s", err, audit)
 		}
 
-		term.typeKeys(t, "hello\r")
+		term.typeKeys(t, "hello\n")
 		waitFor(t, "echo", stepTimeout, func() bool { return strings.Contains(term.screen(), "echo:hello") })
-		// Ctrl+C is forwarded and ends the line start; Enter re-arms the chord.
-		term.typeKeys(t, "\x03\r~.")
+		term.typeKeys(t, "/exit\n")
 		res := awaitSession(t, done)
 		if !res.Disconnected {
 			t.Errorf("result = %+v, want local disconnect", res)
 		}
-		proc := w.runner.started()[0]
-		waitFor(t, "remote claude to stop", stepTimeout, proc.exited)
 		if w.leaseState(leaseA.LeaseID) != protocol.LeaseActive {
 			t.Errorf("lease state after disconnect = %s, want active", w.leaseState(leaseA.LeaseID))
-		}
-		_ = term.key.Close()
-	})
-
-	t.Run("remote exit code passes through", func(t *testing.T) {
-		term := newPipeTerminal()
-		done := startSession(conn, w.session(conn, leaseA.LeaseID, term))
-		waitFor(t, "ready", stepTimeout, func() bool { return strings.Contains(term.screen(), "STATUS:") })
-		term.typeKeys(t, "exit\r")
-		if res := awaitSession(t, done); res.ExitCode != 7 {
-			t.Errorf("exit code = %d, want 7", res.ExitCode)
 		}
 		_ = term.key.Close()
 	})
@@ -275,24 +262,18 @@ func TestEndToEnd(t *testing.T) {
 	t.Run("5h reserve pauses then resumes", func(t *testing.T) {
 		term := newPipeTerminal()
 		done := startSession(conn, w.session(conn, leaseA.LeaseID, term))
-		waitFor(t, "ready", stepTimeout, func() bool { return strings.Contains(term.screen(), "STATUS:") })
+		term.typeKeys(t, "ping\n")
+		waitFor(t, "ready", stepTimeout, func() bool { return strings.Contains(term.screen(), "echo:ping") })
 
 		// 80% of the 5h window used crosses the 25% lender reserve.
 		if _, err := w.daemon.Quota().IngestStatusLine(leaseA.LeaseID, "", statusSample(80, fiveHourReset, 20, weeklyReset)); err != nil {
 			t.Fatal(err)
 		}
-		res := awaitSession(t, done)
-		if !strings.Contains(res.Reason, "reserve") {
-			t.Errorf("session reason = %q, want reserve pause", res.Reason)
-		}
 		if st := w.leaseState(leaseA.LeaseID); st != protocol.LeasePaused {
 			t.Fatalf("lease state = %s, want paused", st)
 		}
-		if _, err := client.RunSession(ctx, conn, w.session(conn, leaseA.LeaseID, newPipeTerminal())); err == nil {
-			t.Error("opened a terminal on a paused lease")
-		}
 
-		// A new 5h window resumes the lease.
+		// A new 5h window resumes the lease without closing the chat session.
 		fiveHourReset = fiveHourReset.Add(5 * time.Hour)
 		if _, err := w.daemon.Quota().IngestStatusLine(leaseA.LeaseID, "", statusSample(1, fiveHourReset, 20, weeklyReset)); err != nil {
 			t.Fatal(err)
@@ -300,6 +281,8 @@ func TestEndToEnd(t *testing.T) {
 		if st := w.leaseState(leaseA.LeaseID); st != protocol.LeaseActive {
 			t.Fatalf("lease state after new window = %s, want active", st)
 		}
+		term.typeKeys(t, "/exit\n")
+		_ = awaitSession(t, done)
 		_ = term.key.Close()
 	})
 
@@ -326,7 +309,8 @@ func TestEndToEnd(t *testing.T) {
 	t.Run("lender revoke through the control channel", func(t *testing.T) {
 		term := newPipeTerminal()
 		done := startSession(conn, w.session(conn, leaseB.LeaseID, term))
-		waitFor(t, "ready", stepTimeout, func() bool { return strings.Contains(term.screen(), "STATUS:") })
+		term.typeKeys(t, "before-revoke\n")
+		waitFor(t, "ready", stepTimeout, func() bool { return strings.Contains(term.screen(), "echo:before-revoke") })
 
 		resp, err := service.Call(ctx, w.lenderPaths, service.ControlRequest{Op: service.OpRevoke, LeaseID: leaseB.LeaseID, Reason: "need it back"})
 		if err != nil {
@@ -350,13 +334,13 @@ func TestEndToEnd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := conn.ReleaseLease(ctx, leaseC.LeaseID, ""); err != nil {
+		if err := conn.ReleaseLease(ctx, leaseC.LeaseID, "", false); err != nil {
 			t.Fatal(err)
 		}
 		if st := w.leaseState(leaseC.LeaseID); st != protocol.LeaseReleased {
 			t.Errorf("lease C = %s, want released", st)
 		}
-		if err := conn.ReleaseLease(ctx, "lease-unknown", ""); err == nil {
+		if err := conn.ReleaseLease(ctx, "lease-unknown", "", false); err == nil {
 			t.Error("releasing an unknown lease succeeded")
 		}
 	})

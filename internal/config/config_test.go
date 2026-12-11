@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -124,5 +125,33 @@ func TestBorrowerConfig_ValidateAndPersist(t *testing.T) {
 	bad.ConnectTimeout = DurationOf(0)
 	if err := bad.Validate(); err == nil {
 		t.Error("Validate() succeeded with zero ConnectTimeout, want error")
+	}
+}
+
+func TestLenderConfig_SummaryOnCutoffDefaultsOn(t *testing.T) {
+	t.Parallel()
+	if !DefaultLenderConfig().SummaryOnCutoff {
+		t.Fatal("summary_on_cutoff should default to true")
+	}
+
+	dir := t.TempDir()
+	omitted := filepath.Join(dir, "omitted.json")
+	if err := os.WriteFile(omitted, []byte(`{"listen_addr":":7433","reserve_pct":25}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadLenderConfig(omitted)
+	if err != nil {
+		t.Fatalf("LoadLenderConfig: %v", err)
+	}
+	if !cfg.SummaryOnCutoff {
+		t.Error("a config file without summary_on_cutoff should keep the default (true)")
+	}
+
+	off := filepath.Join(dir, "off.json")
+	if err := os.WriteFile(off, []byte(`{"listen_addr":":7433","reserve_pct":25,"summary_on_cutoff":false}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err = LoadLenderConfig(off); err != nil || cfg.SummaryOnCutoff {
+		t.Errorf("summary_on_cutoff:false loaded as %v (err %v)", cfg.SummaryOnCutoff, err)
 	}
 }

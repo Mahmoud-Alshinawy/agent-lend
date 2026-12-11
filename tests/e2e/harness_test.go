@@ -30,15 +30,8 @@ import (
 const helperEnv = "AGENT_LEND_E2E_HELPER"
 
 func TestMain(m *testing.M) {
-	switch os.Getenv(helperEnv) {
-	case "mcp-bridge":
+	if os.Getenv(helperEnv) == "mcp-bridge" {
 		if err := lender.RunMCPBridge(context.Background(), os.Stdin, os.Stdout); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		os.Exit(0)
-	case "statusline":
-		if err := lender.HandleStatusLine(context.Background(), os.Stdin, os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -152,7 +145,7 @@ type mockRunner struct {
 	procs []*mockProc
 }
 
-func (r *mockRunner) Start(_ context.Context, spec lender.ProcessSpec) (lender.PTYProcess, error) {
+func (r *mockRunner) Start(_ context.Context, spec lender.ProcessSpec) (lender.Process, error) {
 	p := newMockProc(spec)
 	r.mu.Lock()
 	r.procs = append(r.procs, p)
@@ -167,61 +160,46 @@ func (r *mockRunner) started() []*mockProc {
 	return append([]*mockProc(nil), r.procs...)
 }
 
-// mockProc is a fake PTY: the session writes keyboard input to it and reads
-// screen output from it.
+// mockProc is a fake pipe-based Claude process speaking stream-json.
 type mockProc struct {
 	spec lender.ProcessSpec
 	ctx  context.Context
 	stop context.CancelFunc
 
-	inR, outR *io.PipeReader
-	inW, outW *io.PipeWriter
+	inR, outR, errR *io.PipeReader
+	inW, outW, errW *io.PipeWriter
 
 	done     chan struct{}
 	exitOnce sync.Once
 	code     int
-
-	mu   sync.Mutex
-	size [2]uint16
 }
 
 func newMockProc(spec lender.ProcessSpec) *mockProc {
 	ctx, cancel := context.WithCancel(context.Background())
-	p := &mockProc{spec: spec, ctx: ctx, stop: cancel, done: make(chan struct{}), size: [2]uint16{spec.Cols, spec.Rows}}
+	p := &mockProc{spec: spec, ctx: ctx, stop: cancel, done: make(chan struct{})}
 	p.inR, p.inW = io.Pipe()
 	p.outR, p.outW = io.Pipe()
+	p.errR, p.errW = io.Pipe()
 	return p
 }
 
-func (p *mockProc) Read(b []byte) (int, error)  { return p.outR.Read(b) }
-func (p *mockProc) Write(b []byte) (int, error) { return p.inW.Write(b) }
-
-func (p *mockProc) Close() error {
-	_ = p.inW.Close()
-	_ = p.outR.Close()
-	return nil
-}
-
-func (p *mockProc) Resize(cols, rows uint16) error {
-	p.mu.Lock()
-	p.size = [2]uint16{cols, rows}
-	p.mu.Unlock()
-	return nil
-}
+func (p *mockProc) Stdin() io.WriteCloser { return p.inW }
+func (p *mockProc) Stdout() io.Reader     { return p.outR }
+func (p *mockProc) Stderr() io.Reader     { return p.errR }
 
 func (p *mockProc) Wait() (int, error) {
 	<-p.done
 	return p.code, nil
 }
 
-func (p *mockProc) Terminate() error { p.exit(143); return nil }
-func (p *mockProc) Kill() error      { p.exit(137); return nil }
+func (p *mockProc) Kill() error { p.exit(137); return nil }
 
 func (p *mockProc) exit(code int) {
 	p.exitOnce.Do(func() {
 		p.code = code
 		p.stop()
 		_ = p.outW.Close()
+		_ = p.errW.Close()
 		_ = p.inR.Close()
 		close(p.done)
 	})
@@ -236,62 +214,85 @@ func (p *mockProc) exited() bool {
 	}
 }
 
-func (p *mockProc) say(s string) {
-	_, _ = io.WriteString(p.outW, s)
+func (p *mockProc) emit(v any) {
+	b, _ := json.Marshal(v)
+	_, _ = p.outW.Write(append(b, '\n'))
 }
 
-func (p *mockProc) isExec() bool {
-	for _, a := range p.spec.Args {
-		if a == "-p" {
-			return true
+func (p *mockProc) emitText(text string) {
+	p.emit(map[string]any{
+		"type": "stream_event",
+		"event": map[string]any{
+			"type":  "content_block_delta",
+			"delta": map[string]any{"type": "text_delta", "text": text},
+		},
+	})
+}
+
+func (p *mockProc) isOneShot() bool {
+	for _, kv := range p.spec.Env {
+		if strings.HasPrefix(kv, "AGENT_LEND_MCP_ADDR=") {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 func (p *mockProc) run(s claudeScript) {
-	// A hostile remote tries to read the clipboard and retitle the window.
-	p.say("\x1b]52;c;?\x07\x1b]2;pwned\x07\x1b[32mclaude-mock ready\x1b[0m\r\n")
+	// Read the user prompt line from stdin.
+	sc := bufio.NewScanner(p.inR)
+	sc.Buffer(make([]byte, 64*1024), 1<<20)
+	var prompt string
+	if sc.Scan() {
+		var msg struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(sc.Bytes(), &msg) == nil {
+			prompt = msg.Message.Content
+		}
+	}
 
-	if s.readFile != "" {
+	p.emit(map[string]any{"type": "system", "subtype": "init", "session_id": "mock-sess"})
+
+	if p.isOneShot() {
+		now := time.Now().UTC()
+		p.emit(map[string]any{
+			"type": "rate_limit_event",
+			"rate_limit_info": map[string]any{
+				"unifiedWindows": map[string]any{
+					"five_hour": map[string]any{"utilization": 0.10, "resetsAt": now.Add(4 * time.Hour).Unix()},
+					"seven_day": map[string]any{"utilization": 0.20, "resetsAt": now.Add(72 * time.Hour).Unix()},
+				},
+			},
+		})
+		p.emitText("ok")
+		p.emit(map[string]any{"type": "result", "subtype": "success", "total_cost_usd": 0.001})
+		p.exit(0)
+		return
+	}
+
+	// A hostile remote tries to read the clipboard and retitle the window.
+	p.emitText("\x1b]52;c;?\x07\x1b]2;pwned\x07\x1b[32mclaude-mock ready\x1b[0m\n")
+
+	if s.readFile != "" && (strings.Contains(prompt, "run-tools") || strings.Contains(prompt, "summarize")) {
 		calls := []toolCall{{"read_file", map[string]any{"path": s.readFile}}}
 		if len(s.runArgv) > 0 {
 			calls = append(calls, toolCall{"run_command", map[string]any{"argv": s.runArgv}})
 		}
 		results, err := callTools(p.ctx, helperCommand(p.ctx, s.helperBin, "mcp-bridge", p.spec.Env), calls)
 		if err != nil {
-			p.say("TOOL-ERROR:" + err.Error() + "\r\n")
+			p.emitText("TOOL-ERROR:" + err.Error() + "\n")
 		}
 		for _, r := range results {
-			p.say("TOOL:" + r + "\r\n")
-		}
-	}
-	if s.statusLine != "" {
-		cmd := helperCommand(p.ctx, s.helperBin, "statusline", p.spec.Env)
-		cmd.Stdin = strings.NewReader(s.statusLine)
-		out, err := cmd.Output()
-		if err != nil {
-			p.say("STATUS-ERROR:" + err.Error() + "\r\n")
-		} else {
-			p.say("STATUS:" + strings.TrimSpace(string(out)) + "\r\n")
+			p.emitText("TOOL:" + r + "\n")
 		}
 	}
 
-	if p.isExec() {
-		p.exit(0)
-		return
-	}
-	// Interactive: echo lines until "exit".
-	sc := bufio.NewScanner(p.inR)
-	sc.Split(scanCR)
-	for sc.Scan() {
-		line := sc.Text()
-		if line == "exit" {
-			p.exit(7)
-			return
-		}
-		p.say("echo:" + line + "\r\n")
-	}
+	p.emitText("echo:" + prompt + "\n")
+	p.emit(map[string]any{"type": "result", "subtype": "success", "total_cost_usd": 0.25})
+	p.exit(0)
 }
 
 func scanCR(data []byte, atEOF bool) (int, []byte, error) {

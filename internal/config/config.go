@@ -70,6 +70,10 @@ type LenderConfig struct {
 	ClaudeBinary          string   `json:"claude_binary"`
 	AutoApproveTrusted    bool     `json:"auto_approve_trusted"`
 	AllowedModels         []string `json:"allowed_models,omitempty"`
+	// SummaryOnCutoff adds a short model-written summary to the handoff a
+	// borrower receives when a session ends for good. It costs one small
+	// Haiku call, charged to the lease.
+	SummaryOnCutoff bool `json:"summary_on_cutoff"`
 }
 
 // DefaultLenderConfig returns a LenderConfig populated with safe defaults.
@@ -85,6 +89,7 @@ func DefaultLenderConfig() LenderConfig {
 		ApprovalTimeout:       DurationOf(60 * time.Second),
 		ClaudeBinary:          DefaultClaudeBinary,
 		AutoApproveTrusted:    false,
+		SummaryOnCutoff:       true,
 	}
 }
 

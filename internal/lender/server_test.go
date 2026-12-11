@@ -3,7 +3,6 @@ package lender
 import (
 	"context"
 	"crypto/tls"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -53,13 +52,7 @@ func TestDaemon_PairAuthLeaseOpenAndRevoke(t *testing.T) {
 		DataDir:   filepath.Join(tmp, "data"),
 	}
 	plat := &fakePlatform{baseDir: filepath.Join(tmp, "eph"), outcome: platform.ApprovedOnce}
-	runner := &mockPTYRunner{
-		onNew: func(_ ProcessSpec, p *mockPTYProcess) {
-			go func() {
-				_, _ = io.WriteString(p.outWriter, "claude-ready\n")
-			}()
-		},
-	}
+	runner := newFakeClaude()
 
 	cfg := config.DefaultLenderConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
@@ -69,7 +62,7 @@ func TestDaemon_PairAuthLeaseOpenAndRevoke(t *testing.T) {
 		Config:        cfg,
 		Paths:         paths,
 		Platform:      plat,
-		LauncherOpts:  []LauncherOption{WithPTYRunner(runner), WithLaunchStagger(0)},
+		LauncherOpts:  []LauncherOption{WithProcessRunner(runner), WithLaunchStagger(0)},
 		TimerInterval: 50 * time.Millisecond,
 	})
 	if err != nil {
@@ -167,13 +160,12 @@ func TestDaemon_PairAuthLeaseOpenAndRevoke(t *testing.T) {
 	wsPath := d.workspaces[leaseResp.LeaseID].Dir.Path
 	d.mu.Unlock()
 
-	// 5. Open a terminal session on the active lease (control + StreamPTY + StreamMCP).
+	// 5. Open a chat session on the active lease and run one turn.
 	if err := ctrl.WriteMessage(protocol.MsgSessionOpen, "5", protocol.SessionOpen{
 		LeaseID:   leaseResp.LeaseID,
-		SessionID: "term-1",
+		SessionID: "chat-1",
 		Workdir:   "/home/borrower/proj",
-		Cols:      100,
-		Rows:      30,
+		Chat:      true,
 	}); err != nil {
 		t.Fatalf("write session.open: %v", err)
 	}
@@ -182,35 +174,62 @@ func TestDaemon_PairAuthLeaseOpenAndRevoke(t *testing.T) {
 		t.Fatalf("read session.open.ack: %v", err)
 	}
 	ack, _ := protocol.DecodePayload[protocol.SessionOpenAck](ackEnv)
-	if !ack.Accepted {
+	if !ack.Accepted || !ack.Chat {
 		t.Fatalf("session.open rejected: %+v", ack)
 	}
-
-	ptyStream, err := protocol.OpenTypedStream(mux, protocol.StreamHeader{Type: protocol.StreamPTY, SessionID: "term-1"})
+	chatStream, err := protocol.OpenTypedStream(mux, protocol.StreamHeader{Type: protocol.StreamChat, SessionID: "chat-1"})
 	if err != nil {
-		t.Fatalf("OpenTypedStream PTY: %v", err)
+		t.Fatalf("OpenTypedStream chat: %v", err)
 	}
-	defer func() { _ = ptyStream.Close() }()
-	mcpStream, err := protocol.OpenTypedStream(mux, protocol.StreamHeader{Type: protocol.StreamMCP, SessionID: "term-1"})
+	defer func() { _ = chatStream.Close() }()
+	chat := protocol.NewControlCodec(chatStream)
+	if err := chat.WriteMessage(protocol.MsgTurnRequest, "", protocol.TurnRequest{SessionID: "chat-1", TurnID: "t1", Prompt: "hello"}); err != nil {
+		t.Fatalf("write turn: %v", err)
+	}
+	mcpStream, err := protocol.OpenTypedStream(mux, protocol.StreamHeader{Type: protocol.StreamMCP, SessionID: "chat-1/t1"})
 	if err != nil {
 		t.Fatalf("OpenTypedStream MCP: %v", err)
 	}
 	defer func() { _ = mcpStream.Close() }()
-
-	// Read mock Claude PTY banner.
-	buf := make([]byte, 64)
-	_ = ptyStream.SetReadDeadline(time.Now().Add(3 * time.Second))
-	n, err := ptyStream.Read(buf)
-	if err != nil || !strings.Contains(string(buf[:n]), "claude-ready") {
-		t.Fatalf("PTY read = (%q, %v), want claude-ready", string(buf[:n]), err)
+	var reply strings.Builder
+	for {
+		env, err := chat.ReadEnvelope()
+		if err != nil {
+			t.Fatalf("read turn event: %v", err)
+		}
+		ev, _ := protocol.DecodePayload[protocol.TurnEvent](env)
+		if ev.Kind == protocol.TurnTextDelta {
+			reply.WriteString(ev.Text)
+		}
+		if ev.Kind == protocol.TurnEnd {
+			break
+		}
+	}
+	if reply.String() != "echo: hello" {
+		t.Fatalf("reply = %q", reply.String())
 	}
 
-	// 6. Revoke lease -> terminates session, notifies borrower, and wipes ephemeral dir.
+	// 6. Revoke lease -> handoff and close on the chat stream, notice on
+	// the control stream, and the workspace is wiped.
 	if _, err := d.RevokeLease(leaseResp.LeaseID, "done sharing"); err != nil {
 		t.Fatalf("RevokeLease: %v", err)
 	}
-
-	// Wait for MsgLeaseRevoke on control stream (may also see MsgSessionClose first).
+	gotHandoff := false
+	for {
+		env, err := chat.ReadEnvelope()
+		if err != nil {
+			t.Fatalf("read chat after revoke: %v", err)
+		}
+		if env.Type == protocol.MsgSessionHandoff {
+			gotHandoff = true
+		}
+		if env.Type == protocol.MsgSessionClose {
+			break
+		}
+	}
+	if !gotHandoff {
+		t.Error("no handoff before the session closed")
+	}
 	gotRevoke := false
 	for range 3 {
 		env, err := ctrl.ReadEnvelope()
@@ -225,158 +244,8 @@ func TestDaemon_PairAuthLeaseOpenAndRevoke(t *testing.T) {
 	if !gotRevoke {
 		t.Fatalf("did not receive MsgLeaseRevoke after RevokeLease")
 	}
-
 	if _, err := os.Stat(wsPath); !os.IsNotExist(err) {
 		t.Fatalf("ephemeral lease directory %q was not wiped on revoke (err=%v)", wsPath, err)
-	}
-}
-
-func TestDaemon_MultiTerminalClosePreservesSiblingMCPAndDisconnectCleansUp(t *testing.T) {
-	t.Parallel()
-
-	tmp := t.TempDir()
-	paths := config.Paths{
-		ConfigDir: filepath.Join(tmp, "cfg"),
-		DataDir:   filepath.Join(tmp, "data"),
-	}
-	plat := &fakePlatform{baseDir: filepath.Join(tmp, "eph"), outcome: platform.ApprovedOnce}
-
-	type launchedInfo struct {
-		spec ProcessSpec
-		proc *mockPTYProcess
-	}
-	launched := make(chan launchedInfo, 4)
-	runner := &mockPTYRunner{
-		onNew: func(spec ProcessSpec, p *mockPTYProcess) {
-			launched <- launchedInfo{spec: spec, proc: p}
-		},
-	}
-
-	cfg := config.DefaultLenderConfig()
-	cfg.ListenAddr = "127.0.0.1:0"
-	cfg.DisplayName = "lender-multi"
-	cfg.MaxConcurrentSessions = 2
-
-	d, err := NewDaemon(DaemonOptions{
-		Config:        cfg,
-		Paths:         paths,
-		Platform:      plat,
-		LauncherOpts:  []LauncherOption{WithPTYRunner(runner), WithLaunchStagger(0)},
-		TimerInterval: 50 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("NewDaemon: %v", err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := d.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer func() { _ = d.Stop() }()
-
-	// Pair + Auth + Lease.
-	code, _, _ := d.GeneratePairingCode()
-	_, pairCodec := dialTestClient(t, d.Addr(), d.SPKIPin())
-	_ = pairCodec.WriteMessage(protocol.MsgPairRequest, "1", protocol.PairRequest{Code: code, PeerName: "multi-peer"})
-	pairEnv, _ := pairCodec.ReadEnvelope()
-	pairResp, _ := protocol.DecodePayload[protocol.PairResponse](pairEnv)
-
-	mux, ctrl := dialTestClient(t, d.Addr(), d.SPKIPin())
-	_ = ctrl.WriteMessage(protocol.MsgAuthRequest, "2", protocol.AuthRequest{PeerID: pairResp.PeerID, Token: pairResp.Token})
-	_, _ = ctrl.ReadEnvelope()
-
-	_ = ctrl.WriteMessage(protocol.MsgLeaseRequest, "3", protocol.LeaseRequest{RequestID: "r1", WeeklyPct: 20})
-	leaseEnv, _ := ctrl.ReadEnvelope()
-	leaseResp, _ := protocol.DecodePayload[protocol.LeaseApproval](leaseEnv)
-	if !leaseResp.Approved {
-		t.Fatalf("lease not approved: %+v", leaseResp)
-	}
-
-	openTerm := func(sid string) (*yamux.Stream, *yamux.Stream, launchedInfo) {
-		t.Helper()
-		_ = ctrl.WriteMessage(protocol.MsgSessionOpen, sid, protocol.SessionOpen{
-			LeaseID:   leaseResp.LeaseID,
-			SessionID: sid,
-			Cols:      80,
-			Rows:      24,
-		})
-		ackEnv, err := ctrl.ReadEnvelope()
-		if err != nil {
-			t.Fatalf("read ack %s: %v", sid, err)
-		}
-		ack, _ := protocol.DecodePayload[protocol.SessionOpenAck](ackEnv)
-		if !ack.Accepted {
-			t.Fatalf("session %s rejected: %+v", sid, ack)
-		}
-		ptyS, err := protocol.OpenTypedStream(mux, protocol.StreamHeader{Type: protocol.StreamPTY, SessionID: sid})
-		if err != nil {
-			t.Fatalf("open pty %s: %v", sid, err)
-		}
-		mcpS, err := protocol.OpenTypedStream(mux, protocol.StreamHeader{Type: protocol.StreamMCP, SessionID: sid})
-		if err != nil {
-			t.Fatalf("open mcp %s: %v", sid, err)
-		}
-		select {
-		case info := <-launched:
-			return ptyS, mcpS, info
-		case <-time.After(3 * time.Second):
-			t.Fatalf("timed out waiting for %s launch", sid)
-			return nil, nil, launchedInfo{}
-		}
-	}
-
-	pty1, mcp1, info1 := openTerm("term-1")
-	defer func() { _ = pty1.Close(); _ = mcp1.Close() }()
-	pty2, mcp2, info2 := openTerm("term-2")
-	defer func() { _ = pty2.Close(); _ = mcp2.Close() }()
-
-	// Duplicate active SessionID must be rejected.
-	_ = ctrl.WriteMessage(protocol.MsgSessionOpen, "dup", protocol.SessionOpen{
-		LeaseID:   leaseResp.LeaseID,
-		SessionID: "term-1",
-	})
-	dupEnv, _ := ctrl.ReadEnvelope()
-	dupAck, _ := protocol.DecodePayload[protocol.SessionOpenAck](dupEnv)
-	if dupAck.Accepted {
-		t.Fatalf("expected duplicate active session_id to be rejected")
-	}
-
-	// Close Terminal 1 via MsgSessionClose.
-	_ = ctrl.WriteMessage(protocol.MsgSessionClose, "close-1", protocol.SessionClose{SessionID: "term-1", Reason: "user closed"})
-	select {
-	case <-info1.proc.waitCh:
-	case <-time.After(3 * time.Second):
-		t.Fatalf("term-1 process did not terminate on SessionClose")
-	}
-
-	// Verify Terminal 2's MCP bridge is STILL OPEN and forwards tools/call to mcp2!
-	env2 := envSliceToMap(info2.spec.Env)
-	ipcConn, err := dialLocalIPC(context.Background(), env2[EnvMCPBridgeAddr])
-	if err != nil {
-		t.Fatalf("dial term-2 MCP bridge: %v", err)
-	}
-	defer func() { _ = ipcConn.Close() }()
-	if err := writeIPCAuth(ipcConn, env2[EnvIPCSecret]); err != nil {
-		t.Fatalf("auth term-2 MCP bridge: %v", err)
-	}
-	reqLine := `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"read_file"}}` + "\n"
-	if _, err := io.WriteString(ipcConn, reqLine); err != nil {
-		t.Fatalf("write tools/call to term-2 MCP bridge: %v", err)
-	}
-
-	_ = mcp2.SetReadDeadline(time.Now().Add(3 * time.Second))
-	buf := make([]byte, 256)
-	n, err := mcp2.Read(buf)
-	if err != nil || !strings.Contains(string(buf[:n]), `"id":7`) {
-		t.Fatalf("term-2 borrower MCP stream did not receive forwarded tools/call after term-1 closed: got (%q, %v)", string(buf[:n]), err)
-	}
-
-	// Abruptly disconnect borrower -> term-2 process MUST be terminated (no orphan!).
-	_ = mux.Close()
-	select {
-	case <-info2.proc.waitCh:
-	case <-time.After(3 * time.Second):
-		t.Fatalf("term-2 process remained orphaned after borrower disconnect")
 	}
 }
 

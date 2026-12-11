@@ -23,7 +23,7 @@ func newWorkspaceTestDaemon(t *testing.T, base string) *Daemon {
 		Config:        cfg,
 		Paths:         config.Paths{ConfigDir: filepath.Join(tmp, "cfg"), DataDir: filepath.Join(tmp, "data")},
 		Platform:      &fakePlatform{baseDir: base, outcome: platform.ApprovedOnce},
-		LauncherOpts:  []LauncherOption{WithPTYRunner(&mockPTYRunner{}), WithLaunchStagger(0)},
+		LauncherOpts:  []LauncherOption{WithProcessRunner(newFakeClaude()), WithLaunchStagger(0)},
 		TimerInterval: 50 * time.Millisecond,
 	})
 	if err != nil {
@@ -32,17 +32,35 @@ func newWorkspaceTestDaemon(t *testing.T, base string) *Daemon {
 	return d
 }
 
-func TestDaemon_StopWipesWorkspaceOfActiveLease(t *testing.T) {
+func TestDaemon_StopKeepsActiveWorkspaceWithoutCredentials(t *testing.T) {
 	t.Parallel()
 
-	d := newWorkspaceTestDaemon(t, filepath.Join(t.TempDir(), "eph"))
+	credDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(credDir, credentialsFile), []byte(`{"token":"t"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	base := filepath.Join(t.TempDir(), "eph")
+	cfg := config.DefaultLenderConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	d, err := NewDaemon(DaemonOptions{
+		Config:        cfg,
+		Paths:         config.Paths{ConfigDir: filepath.Join(tmp, "cfg"), DataDir: filepath.Join(tmp, "data")},
+		Platform:      &fakePlatform{baseDir: base, outcome: platform.ApprovedOnce},
+		LauncherOpts:  []LauncherOption{WithProcessRunner(newFakeClaude()), WithLaunchStagger(0), WithCredentialsDir(credDir)},
+		TimerInterval: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon: %v", err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	if err := d.Start(ctx); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 
-	rec, err := d.quota.CreateLease(LeaseCreateParams{ID: "lease-stop", PeerID: "peer-1", WeeklyCapPct: 10})
+	exp := time.Now().UTC().Add(time.Hour)
+	rec, err := d.quota.CreateLease(LeaseCreateParams{ID: "lease-stop", PeerID: "peer-1", WeeklyCapPct: 10, ExpiresAt: &exp})
 	if err != nil {
 		t.Fatalf("CreateLease: %v", err)
 	}
@@ -50,27 +68,29 @@ func TestDaemon_StopWipesWorkspaceOfActiveLease(t *testing.T) {
 	if err != nil {
 		t.Fatalf("getOrCreateLeaseWorkspace: %v", err)
 	}
-	if _, err := os.Stat(ws.Dir.Path); err != nil {
-		t.Fatalf("workspace not created: %v", err)
+	if _, err := os.Stat(filepath.Join(ws.Dir.Path, credentialsFile)); err != nil {
+		t.Fatalf("credentials not linked: %v", err)
 	}
 
 	// The CLI cancels the context (so Start's watcher calls Stop) and then
-	// calls Stop itself. The second call must not return before the wipe.
+	// calls Stop itself. The second call must not return before cleanup.
 	cancel()
 	if err := d.Stop(); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
-	if _, err := os.Lstat(ws.Dir.Path); !os.IsNotExist(err) {
-		t.Fatalf("workspace %s survived Stop (err=%v)", ws.Dir.Path, err)
+	// Active, unexpired lease workspace is preserved for adoption on restart,
+	// but its credentials link/copy must be removed.
+	if _, err := os.Lstat(ws.Dir.Path); err != nil {
+		t.Fatalf("active workspace %s should be preserved across Stop (err=%v)", ws.Dir.Path, err)
+	}
+	if _, err := os.Lstat(filepath.Join(ws.Dir.Path, credentialsFile)); !os.IsNotExist(err) {
+		t.Fatalf("credentials survived Stop (err=%v)", err)
 	}
 	if got, _ := d.quota.GetLease("lease-stop"); got.IsTerminal() {
 		t.Errorf("Stop should keep the lease itself; state = %s", got.State)
 	}
 	if _, err := d.getOrCreateLeaseWorkspace(rec); err == nil {
 		t.Errorf("getOrCreateLeaseWorkspace after Stop succeeded, want an error")
-	}
-	if entries, _ := os.ReadDir(filepath.Dir(ws.Dir.Path)); len(entries) != 0 {
-		t.Errorf("ephemeral base not empty after Stop: %v", entries)
 	}
 }
 
@@ -107,9 +127,13 @@ func TestDaemon_StartSweepsStaleWorkspaces(t *testing.T) {
 		return p
 	}
 
-	exited := exec.Command("true")
+	trueBin := "/usr/bin/true"
+	if _, err := os.Stat(trueBin); err != nil {
+		trueBin = "/bin/true"
+	}
+	exited := exec.Command(trueBin)
 	if err := exited.Run(); err != nil {
-		t.Skipf("cannot run true: %v", err)
+		t.Skipf("cannot run %s: %v", trueBin, err)
 	}
 
 	legacy := plant("agent-lend-lease-legacy-1", 0o700, "", true)

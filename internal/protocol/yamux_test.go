@@ -52,7 +52,7 @@ func TestYamuxSessions_MultiplexTypedStreams(t *testing.T) {
 			return
 		}
 		defer stream.Close()
-		if hdr.Type != StreamPTY || hdr.SessionID != "sess-42" {
+		if hdr.Type != StreamChat || hdr.SessionID != "sess-42" {
 			done <- io.ErrUnexpectedEOF
 			return
 		}
@@ -66,7 +66,7 @@ func TestYamuxSessions_MultiplexTypedStreams(t *testing.T) {
 	}()
 
 	stream, err := OpenTypedStream(clientSess, StreamHeader{
-		Type:      StreamPTY,
+		Type:      StreamChat,
 		SessionID: "sess-42",
 	})
 	if err != nil {
