@@ -221,12 +221,11 @@ func (l *Launcher) StartSession(ctx context.Context, req LaunchRequest) (PTYProc
 	default:
 		return nil, nil, ErrMaxSessionsReached
 	}
-	released := false
+	var releaseOnce sync.Once
 	releaseSlot := func() {
-		if !released {
-			released = true
+		releaseOnce.Do(func() {
 			<-l.sem
-		}
+		})
 	}
 
 	spec, err := l.BuildProcessSpec(req)
@@ -329,7 +328,7 @@ func writeMCPConfig(path, selfExe string) error {
 }
 
 func writeClaudeSettings(path, selfExe string) error {
-	statusCmd := fmt.Sprintf("%q _statusline", selfExe)
+	statusCmd := formatStatusLineCommand(selfExe, runtime.GOOS)
 	settings := map[string]any{
 		"disableAllHooks": true,
 		"permissions": map[string]any{
@@ -343,6 +342,15 @@ func writeClaudeSettings(path, selfExe string) error {
 		},
 	}
 	return config.WriteJSONAtomic(path, settings)
+}
+
+func formatStatusLineCommand(selfExe, goos string) string {
+	if goos == "windows" {
+		escaped := strings.ReplaceAll(selfExe, `"`, `\"`)
+		return `"` + escaped + `" _statusline`
+	}
+	escaped := strings.ReplaceAll(selfExe, `'`, `'\''`)
+	return `'` + escaped + `' _statusline`
 }
 
 func buildIsolatedEnv(baseEnv []string, wsDir string, req LaunchRequest) []string {

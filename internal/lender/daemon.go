@@ -359,6 +359,12 @@ func (d *Daemon) handleQuotaTransition(tr QuotaTransition) {
 	}
 }
 
+func (d *Daemon) isStopped() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.stopped
+}
+
 func (d *Daemon) getOrCreateLeaseGate(leaseID string) *CutoffGate {
 	d.mu.Lock()
 	defer d.mu.Unlock()

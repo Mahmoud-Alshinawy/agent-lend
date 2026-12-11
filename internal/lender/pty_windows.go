@@ -100,6 +100,7 @@ func startPlatformPTY(ctx context.Context, spec ProcessSpec) (PTYProcess, error)
 	if err := resumeProcessThreads(pid); err != nil {
 		_ = windows.TerminateJobObject(job, 1)
 		_ = windows.CloseHandle(job)
+		_ = cmd.Wait()
 		_ = ptmx.Close()
 		return nil, fmt.Errorf("resume suspended process %d: %w", pid, err)
 	}

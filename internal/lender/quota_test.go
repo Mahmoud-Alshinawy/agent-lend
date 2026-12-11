@@ -340,3 +340,37 @@ func TestQuotaEngine_USDFallbackForAPIKeyLender(t *testing.T) {
 		t.Fatalf("reloaded lease mismatch: %+v (ok=%v)", rec, ok)
 	}
 }
+
+func TestQuotaEngine_OmittedResetsAtStillAttributesDeltas(t *testing.T) {
+	t.Parallel()
+
+	eng, err := NewQuotaEngine(nil, 25)
+	if err != nil {
+		t.Fatalf("NewQuotaEngine: %v", err)
+	}
+	_, _ = eng.CreateLease(LeaseCreateParams{ID: "lease-no-reset", PeerID: "p1", WeeklyCapPct: 20, FiveHourCapPct: 15})
+
+	// First sample omits resets_at (zero time) -> establishes baseline at 10% weekly / 20% 5h.
+	_, _ = eng.IngestStatusLine("lease-no-reset", "s1", StatusLinePayload{
+		RateLimits: &RateLimits{
+			FiveHour: &RateLimitWindow{Utilization: 20},
+			SevenDay: &RateLimitWindow{Utilization: 10},
+		},
+	})
+	// Second sample also omits resets_at, incurs cost, and utilization increases +5% weekly / +6% 5h.
+	_, _ = eng.IngestStatusLine("lease-no-reset", "s1", StatusLinePayload{
+		Cost: &StatusLineCost{TotalCostUSD: 1.0},
+		RateLimits: &RateLimits{
+			FiveHour: &RateLimitWindow{Utilization: 26},
+			SevenDay: &RateLimitWindow{Utilization: 15},
+		},
+	})
+
+	rec, _ := eng.GetLease("lease-no-reset")
+	if math.Abs(rec.UsedWeeklyPct-5.0) > 1e-6 {
+		t.Fatalf("UsedWeeklyPct = %.2f, want 5.0", rec.UsedWeeklyPct)
+	}
+	if math.Abs(rec.UsedFiveHourPct-6.0) > 1e-6 {
+		t.Fatalf("UsedFiveHourPct = %.2f, want 6.0", rec.UsedFiveHourPct)
+	}
+}

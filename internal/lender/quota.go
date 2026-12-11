@@ -124,8 +124,10 @@ type QuotaEngine struct {
 	leases          map[string]*LeaseRecord
 	sessionLastCost map[string]float64
 
+	hasFiveHourBaseline  bool
 	lastFiveHourPct      float64
 	lastFiveHourResetsAt time.Time
+	hasSevenDayBaseline  bool
 	lastSevenDayPct      float64
 	lastSevenDayResetsAt time.Time
 }
@@ -197,9 +199,11 @@ func NewQuotaEngine(store *LeaseStore, reservePct int, opts ...QuotaOption) (*Qu
 			if rec.LastResetsAt.After(e.lastSevenDayResetsAt) {
 				e.lastSevenDayResetsAt = rec.LastResetsAt
 				e.lastSevenDayPct = rec.LastPct
+				e.hasSevenDayBaseline = true
 			}
 			if rec.FiveHourResetsAt.After(e.lastFiveHourResetsAt) {
 				e.lastFiveHourResetsAt = rec.FiveHourResetsAt
+				e.hasFiveHourBaseline = true
 			}
 		}
 	}
@@ -475,7 +479,8 @@ func (e *QuotaEngine) applySevenDayLocked(sd *RateLimitWindow, now time.Time) []
 	resetsAt := sd.ResetsAt.Time
 
 	// Detect first observation vs epoch rollover.
-	if e.lastSevenDayResetsAt.IsZero() {
+	if !e.hasSevenDayBaseline {
+		e.hasSevenDayBaseline = true
 		e.lastSevenDayResetsAt = resetsAt
 		e.lastSevenDayPct = sd.Utilization
 		for _, l := range e.leases {
@@ -487,7 +492,7 @@ func (e *QuotaEngine) applySevenDayLocked(sd *RateLimitWindow, now time.Time) []
 		return nil
 	}
 
-	if !resetsAt.IsZero() && resetsAt.After(e.lastSevenDayResetsAt) {
+	if !resetsAt.IsZero() && !e.lastSevenDayResetsAt.IsZero() && resetsAt.After(e.lastSevenDayResetsAt) {
 		// Weekly epoch rolled over!
 		for _, l := range e.leases {
 			if l.IsTerminal() {
@@ -561,7 +566,8 @@ func (e *QuotaEngine) applyFiveHourLocked(fh *RateLimitWindow, now time.Time) []
 	var transitions []QuotaTransition
 	resetsAt := fh.ResetsAt.Time
 
-	if e.lastFiveHourResetsAt.IsZero() {
+	if !e.hasFiveHourBaseline {
+		e.hasFiveHourBaseline = true
 		e.lastFiveHourResetsAt = resetsAt
 		e.lastFiveHourPct = fh.Utilization
 		for _, l := range e.leases {
@@ -569,7 +575,7 @@ func (e *QuotaEngine) applyFiveHourLocked(fh *RateLimitWindow, now time.Time) []
 				l.FiveHourResetsAt = resetsAt
 			}
 		}
-	} else if !resetsAt.IsZero() && resetsAt.After(e.lastFiveHourResetsAt) {
+	} else if !resetsAt.IsZero() && !e.lastFiveHourResetsAt.IsZero() && resetsAt.After(e.lastFiveHourResetsAt) {
 		// 5-hour epoch rolled over: reset burst counters and resume paused leases.
 		e.lastFiveHourPct = 0
 		e.lastFiveHourResetsAt = resetsAt

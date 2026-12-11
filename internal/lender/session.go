@@ -17,7 +17,7 @@ type activeSession struct {
 	id          string
 	leaseID     string
 	peerID      string
-	gate        *CutoffGate
+	sessionGate *CutoffGate
 	proc        PTYProcess
 	ptyStream   io.ReadWriteCloser
 	mcpBridge   *MCPBridgeServer
@@ -34,7 +34,6 @@ type activeSession struct {
 }
 
 func (s *activeSession) start() {
-	s.doneCh = make(chan struct{})
 	go s.run()
 }
 
@@ -52,10 +51,13 @@ func (s *activeSession) run() {
 	var copyWG sync.WaitGroup
 	copyWG.Add(2)
 
-	// Borrower PTY stdin -> Claude PTY
+	// Borrower PTY stdin -> Claude PTY.
+	// If the borrower disconnects or closes the PTY stream, tear down the session
+	// so the Claude process does not remain orphaned holding a concurrency slot.
 	go func() {
 		defer copyWG.Done()
 		_, _ = io.Copy(s.proc, s.ptyStream)
+		s.triggerStop("borrower PTY stream closed")
 	}()
 
 	// Claude PTY stdout -> Borrower PTY stdout (with 401 auth failure scanning)
@@ -127,9 +129,22 @@ func (s *activeSession) Resize(cols, rows uint16) error {
 	return s.proc.Resize(cols, rows)
 }
 
-// Stop trips the MCP cutoff gate immediately (preventing further tool execution),
-// sends a graceful terminate signal to the PTY process group/job, and escalates to Kill
-// if the process does not exit within gracefulShutdownTimeout.
+// triggerStop initiates Stop asynchronously if the session has not already been stopped.
+func (s *activeSession) triggerStop(reason string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	already := s.stopped
+	s.mu.Unlock()
+	if !already {
+		go s.Stop(reason)
+	}
+}
+
+// Stop trips only this session's MCP cutoff gate immediately (without affecting sibling
+// terminals on the same lease), sends a graceful terminate signal to the PTY process
+// group/job, and escalates to Kill if the process does not exit within gracefulShutdownTimeout.
 func (s *activeSession) Stop(reason string) {
 	if s == nil {
 		return
@@ -146,9 +161,9 @@ func (s *activeSession) Stop(reason string) {
 	}
 	s.mu.Unlock()
 
-	// 1. Immediately trip MCP cutoff gate before tearing down PTY.
-	if s.gate != nil {
-		s.gate.Trip(reason)
+	// 1. Immediately trip this session's MCP cutoff gate before tearing down PTY.
+	if s.sessionGate != nil {
+		s.sessionGate.Trip(reason)
 	}
 
 	// 2. Graceful terminate, then wait with deadline before hard kill.

@@ -82,7 +82,7 @@ type MCPBridgeServer struct {
 	ln     *ipcListener
 	secret string
 	remote io.ReadWriteCloser
-	gate   *CutoffGate
+	gates  []*CutoffGate
 
 	remoteWriteMu sync.Mutex
 	localWriteMu  sync.Mutex
@@ -97,15 +97,22 @@ type MCPBridgeServer struct {
 
 // StartMCPBridgeServer starts a per-session authenticated local IPC listener that bridges
 // Claude's stdio MCP traffic to remote (the borrower's Yamux StreamMCP).
-func StartMCPBridgeServer(dir, sessionID, secret string, remote io.ReadWriteCloser, gate *CutoffGate) (*MCPBridgeServer, error) {
+// Tripping any provided CutoffGate immediately rejects tools/call requests and cancels in-flight calls.
+func StartMCPBridgeServer(dir, sessionID, secret string, remote io.ReadWriteCloser, gates ...*CutoffGate) (*MCPBridgeServer, error) {
 	if secret == "" {
 		return nil, errors.New("MCP bridge IPC secret must not be empty")
 	}
 	if remote == nil {
 		return nil, errors.New("remote MCP stream must not be nil")
 	}
-	if gate == nil {
-		gate = NewCutoffGate()
+	var activeGates []*CutoffGate
+	for _, g := range gates {
+		if g != nil {
+			activeGates = append(activeGates, g)
+		}
+	}
+	if len(activeGates) == 0 {
+		activeGates = []*CutoffGate{NewCutoffGate()}
 	}
 	ln, err := listenLocalIPC(dir, "mcp-"+sessionID)
 	if err != nil {
@@ -115,14 +122,25 @@ func StartMCPBridgeServer(dir, sessionID, secret string, remote io.ReadWriteClos
 		ln:       ln,
 		secret:   secret,
 		remote:   remote,
-		gate:     gate,
+		gates:    activeGates,
 		inFlight: make(map[string]json.RawMessage),
 		closedCh: make(chan struct{}),
 	}
-	s.wg.Add(2)
-	go s.watchCutoff()
+	s.wg.Add(len(activeGates) + 1)
+	for _, g := range activeGates {
+		go s.watchCutoff(g)
+	}
 	go s.acceptLoop()
 	return s, nil
+}
+
+func (s *MCPBridgeServer) isTripped() (bool, string) {
+	for _, g := range s.gates {
+		if tripped, reason := g.IsTripped(); tripped {
+			return true, reason
+		}
+	}
+	return false, ""
 }
 
 // Addr returns the local IPC address for AGENT_LEND_MCP_ADDR.
@@ -145,13 +163,13 @@ func (s *MCPBridgeServer) Close() error {
 	return err
 }
 
-func (s *MCPBridgeServer) watchCutoff() {
+func (s *MCPBridgeServer) watchCutoff(g *CutoffGate) {
 	defer s.wg.Done()
 	select {
 	case <-s.closedCh:
 		return
-	case <-s.gate.Done():
-		_, reason := s.gate.IsTripped()
+	case <-g.Done():
+		_, reason := g.IsTripped()
 		s.cancelInFlight(reason)
 	}
 }
@@ -230,7 +248,7 @@ func (s *MCPBridgeServer) bridgeConn(local net.Conn, localReader *bufio.Reader) 
 			line := scanner.Bytes()
 			var probe rpcProbe
 			if err := json.Unmarshal(line, &probe); err == nil && probe.Method == "tools/call" {
-				if tripped, reason := s.gate.IsTripped(); tripped {
+				if tripped, reason := s.isTripped(); tripped {
 					// Only reply with a JSON-RPC error if the request carries an id.
 					// Never reply to notifications (missing/null id).
 					if hasRPCID(probe.ID) {

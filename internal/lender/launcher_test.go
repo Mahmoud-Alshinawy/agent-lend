@@ -316,6 +316,43 @@ func TestDetectAuth401(t *testing.T) {
 	}
 }
 
+func TestFormatStatusLineCommand(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		exe  string
+		goos string
+		want string
+	}{
+		{
+			name: "unix plain path",
+			exe:  "/usr/local/bin/agent-lend",
+			goos: "linux",
+			want: `'/usr/local/bin/agent-lend' _statusline`,
+		},
+		{
+			name: "unix shell metacharacters and single quote",
+			exe:  "/tmp/$HOME/`id`/o'reilly/agent-lend",
+			goos: "darwin",
+			want: `'/tmp/$HOME/` + "`id`" + `/o'\''reilly/agent-lend' _statusline`,
+		},
+		{
+			name: "windows path preserves single backslashes",
+			exe:  `C:\Program Files\agent-lend\agent-lend.exe`,
+			goos: "windows",
+			want: `"C:\Program Files\agent-lend\agent-lend.exe" _statusline`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := formatStatusLineCommand(tt.exe, tt.goos); got != tt.want {
+				t.Fatalf("formatStatusLineCommand(%q, %q) = %q, want %q", tt.exe, tt.goos, got, tt.want)
+			}
+		})
+	}
+}
+
 func envSliceToMap(env []string) map[string]string {
 	m := make(map[string]string, len(env))
 	for _, kv := range env {
