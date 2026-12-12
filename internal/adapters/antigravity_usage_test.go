@@ -351,3 +351,57 @@ func TestAgyProbeUsage(t *testing.T) {
 func readTestdataNoT(name string) ([]byte, error) {
 	return os.ReadFile(filepath.Join("testdata", name))
 }
+
+// agyModelGroups joins real `agy usage --json` output with `agy models`:
+// each group gets its windows and the model ids whose family it lists.
+func TestAgyModelGroupsFromFixtures(t *testing.T) {
+	groups, err := agyModelGroups(readTestdata(t, "agy_usage.json"), readTestdata(t, "agy_models.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(groups) != 2 {
+		t.Fatalf("groups = %+v", groups)
+	}
+	g, c := groups[0], groups[1]
+	if g.Name != "Gemini Models" || strings.Join(g.Models, ",") != "gemini-4-neon-high,gemini-4-neon-low,gemini-4-carbon-medium,gemini-pro-orchestrator" {
+		t.Errorf("gemini group = %q %v", g.Name, g.Models)
+	}
+	if !approx(g.FiveHourUsedPct, f64(70.25)) || !approx(g.SevenDayUsedPct, f64(98.28)) {
+		t.Errorf("gemini windows = %v / %v", deref(g.FiveHourUsedPct), deref(g.SevenDayUsedPct))
+	}
+	if *g.FiveHourResetsAt != *unix(t, "2026-12-12T03:27:50Z") || *g.SevenDayResetsAt != *unix(t, "2026-12-16T17:44:43Z") {
+		t.Errorf("gemini resets = %d / %d", *g.FiveHourResetsAt, *g.SevenDayResetsAt)
+	}
+	if strings.Join(c.Models, ",") != "claude-opus-5-5-high,claude-sonnet-5-5" {
+		t.Errorf("claude group models = %v", c.Models)
+	}
+	// The 5h bucket is disabled once the weekly limit is hit: no reading.
+	if c.FiveHourUsedPct != nil || !approx(c.SevenDayUsedPct, f64(100)) {
+		t.Errorf("claude windows = %v / %v", c.FiveHourUsedPct, deref(c.SevenDayUsedPct))
+	}
+
+	if _, err := agyModelGroups([]byte(`{"status":"ERROR"}`), nil); err == nil {
+		t.Error("a failed usage call must be an error")
+	}
+}
+
+func TestAgyModelGroupsRunsIsolated(t *testing.T) {
+	r := &fakeRunner{handle: func(req runRequest) ([]byte, error) {
+		if home, _ := envValue(req.Env, "HOME"); !strings.Contains(home, leaseDirPrefix) {
+			return nil, fmt.Errorf("must run with a redirected HOME, got %q", home)
+		}
+		switch strings.Join(req.Args, " ") {
+		case "models":
+			return readTestdataNoT("agy_models.txt")
+		case "usage --json":
+			return readTestdataNoT("agy_usage.json")
+		}
+		return nil, errors.New("unexpected")
+	}}
+	a := &Antigravity{Binary: testBinary(t), goos: "linux", run: r.run}
+	var _ ModelLister = a
+	groups, err := a.ModelGroups(context.Background())
+	if err != nil || len(groups) != 2 || len(groups[0].Models) != 4 {
+		t.Fatalf("ModelGroups = %+v, %v", groups, err)
+	}
+}

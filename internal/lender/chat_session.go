@@ -88,7 +88,7 @@ func newChatSession(d *Daemon, pc *peerConn, open protocol.SessionOpen, lease Le
 		leaseID:     lease.ID,
 		peerID:      lease.PeerID,
 		open:        open,
-		model:       strings.TrimSpace(open.Model),
+		model:       nonEmpty(strings.TrimSpace(open.Model), lease.Model),
 		ws:          ws,
 		gate:        NewCutoffGate(),
 		releaseSlot: releaseSlot,

@@ -482,6 +482,12 @@ func (a *app) pickLeaseRequestFrom(req *protocol.LeaseRequest, agentSpecified bo
 		}
 	}
 
+	if agent == "agy" && req.RequestedModel == "" {
+		if err := a.pickAgyModel(req, lendable); err != nil {
+			return err
+		}
+	}
+
 	// Duration (hours).
 	hourPresets := []float64{1, 2, 4, 8, 0}
 	dIdx, err := a.pick("Duration:", "Pick duration", []string{

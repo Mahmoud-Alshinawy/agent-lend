@@ -207,6 +207,11 @@ func (a *app) prepareLease(ctx context.Context, src lendableSource, lenderName s
 	if err := lendable.check(req.Agent, req.Provider); err != nil {
 		return err
 	}
+	// No --model and no picker: take the lender's default, the model whose
+	// quota group has the most headroom (Models[0]).
+	if ag, ok := lendable.find(req.Agent); ok && strings.TrimSpace(req.RequestedModel) == "" && len(ag.Models) > 0 {
+		req.RequestedModel = ag.Models[0].ID
+	}
 	if ag, ok := lendable.find(req.Agent); ok && ag.Name == "opencode" {
 		if req.Provider == "" {
 			return errors.New("opencode: pass --provider (shared: " + strings.Join(ag.Providers, ", ") + ")")
@@ -214,4 +219,47 @@ func (a *app) prepareLease(ctx context.Context, src lendableSource, lenderName s
 		req.Provider = matchProvider(ag.Providers, req.Provider)
 	}
 	return nil
+}
+
+// modelLabel is how the picker shows one lendable model: its id and the
+// current usage of its quota group.
+func modelLabel(m protocol.LendableModel) string {
+	pct := func(p *float64) string {
+		if p == nil {
+			return "–"
+		}
+		return fmt.Sprintf("%.0f%%", *p)
+	}
+	return fmt.Sprintf("%s  5h %s · wk %s", m.ID, pct(m.FiveHourPct), pct(m.WeeklyPct))
+}
+
+// pickAgyModel asks which model to run, from the lender's models with quota
+// left. The default is the first, which has the most headroom. Lenders that
+// don't list models skip the step; the lender then picks.
+func (a *app) pickAgyModel(req *protocol.LeaseRequest, lendable lendableAgents) error {
+	ag, ok := lendable.find("agy")
+	if !ok || len(ag.Models) == 0 {
+		return nil
+	}
+	labels := make([]string, len(ag.Models))
+	for i, m := range ag.Models {
+		labels[i] = modelLabel(m)
+	}
+	idx, err := a.pick("Model:", "Pick a model", labels, 0)
+	if err != nil {
+		return err
+	}
+	req.RequestedModel = ag.Models[idx].ID
+	return nil
+}
+
+// adoptLeaseModel runs the session on the model the lender chose for the
+// lease when the borrower named none.
+func (a *app) adoptLeaseModel(sf *sessionFlags, approval protocol.LeaseApproval) {
+	m := sanitizeMenuText(strings.TrimSpace(approval.Model))
+	if m == "" || sf == nil || sf.model == nil || *sf.model != "" {
+		return
+	}
+	*sf.model = m
+	fmt.Fprintf(a.err, "Model: %s\n", m)
 }

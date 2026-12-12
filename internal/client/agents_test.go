@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -96,5 +97,28 @@ func TestSanitizeLendableAgents(t *testing.T) {
 	}
 	if SanitizeLendableAgents(nil) == nil {
 		t.Error("result must never be nil: nil means an old lender")
+	}
+}
+
+func TestSanitizeLendableModels(t *testing.T) {
+	t.Parallel()
+	hi, nan := 140.0, math.NaN()
+	in := []protocol.LendableModel{
+		{ID: "\x1b[31mgemini-4-neon-low\x1b[0m", Group: "Gemini\r\nFAKE", FiveHourPct: &hi, WeeklyPct: &nan},
+		{ID: "-rm"}, {ID: "has space"}, {ID: ""},
+	}
+	for i := range 20 {
+		in = append(in, protocol.LendableModel{ID: fmt.Sprintf("m%d", i)})
+	}
+	out := SanitizeLendableAgents([]protocol.LendableAgent{{Name: "agy", Models: in}})[0].Models
+	if len(out) != protocol.MaxLendableAgents {
+		t.Fatalf("len = %d", len(out))
+	}
+	m := out[0]
+	if m.ID != "gemini-4-neon-low" || m.Group != "GeminiFAKE" || *m.FiveHourPct != 100 || m.WeeklyPct != nil {
+		t.Fatalf("first = %+v", m)
+	}
+	if out[1].ID != "m0" {
+		t.Fatalf("unsafe ids kept: %+v", out[1])
 	}
 }

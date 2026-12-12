@@ -129,6 +129,9 @@ type LeaseApproval struct {
 	ExpiresAt              *time.Time `json:"expires_at,omitempty"`
 	ResetsAt               *time.Time `json:"resets_at,omitempty"`
 	AllowedModels          []string   `json:"allowed_models,omitempty"`
+	// Model is the model the lender picked for the lease when the request
+	// named none (agy picks the quota group with the most headroom).
+	Model string `json:"model,omitempty"`
 }
 
 // LeaseStatus reports current lease state and quota utilization.

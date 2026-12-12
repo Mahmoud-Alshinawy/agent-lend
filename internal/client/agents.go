@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -68,7 +69,34 @@ func SanitizeLendableAgents(in []protocol.LendableAgent) []protocol.LendableAgen
 			}
 		}
 		a.Providers = providers
+		a.Models = sanitizeLendableModels(a.Models)
 		out = append(out, a)
+	}
+	return out
+}
+
+// sanitizeLendableModels keeps at most protocol.MaxLendableAgents models with
+// a usable id, cleans their strings and clamps percentages to 0..100.
+func sanitizeLendableModels(in []protocol.LendableModel) []protocol.LendableModel {
+	var out []protocol.LendableModel
+	pct := func(p *float64) *float64 {
+		if p == nil || math.IsNaN(*p) {
+			return nil
+		}
+		v := min(max(*p, 0), 100)
+		return &v
+	}
+	for _, m := range in {
+		if len(out) == protocol.MaxLendableAgents {
+			break
+		}
+		m.ID = cleanField(m.ID)
+		if m.ID == "" || strings.HasPrefix(m.ID, "-") || strings.ContainsAny(m.ID, " \t") {
+			continue
+		}
+		m.Group = cleanField(m.Group)
+		m.FiveHourPct, m.WeeklyPct = pct(m.FiveHourPct), pct(m.WeeklyPct)
+		out = append(out, m)
 	}
 	return out
 }

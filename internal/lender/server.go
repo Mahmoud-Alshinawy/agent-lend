@@ -363,6 +363,7 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 	policy := pc.daemon.policyConfig()
 	var ad adapters.Adapter
 	var reading UsageReading
+	var leaseModel string // agy: the model sessions run when they name none
 	if agent == "claude" {
 		if req.MaxTokens > 0 {
 			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
@@ -407,7 +408,14 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 			return
 		}
 		agent = ad.Name()
-		if reason, resetsAt := adapterNoQuotaReason(context.Background(), pc.daemon.quota, ad, req.RequestedModel); reason != "" {
+		var reason string
+		var resetsAt *time.Time
+		if lister, ok := ad.(adapters.ModelLister); ok {
+			leaseModel, reason, resetsAt = chooseLeaseModel(context.Background(), pc.daemon.quota, ad, lister, pc.daemon.cfg.AllowedModels, req.RequestedModel)
+		} else {
+			reason, resetsAt = adapterNoQuotaReason(context.Background(), pc.daemon.quota, ad, req.RequestedModel)
+		}
+		if reason != "" {
 			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
 				RequestID: req.RequestID,
 				Agent:     agent,
@@ -505,6 +513,7 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		PeerID:         pc.peer.ID,
 		Agent:          agent,
 		Provider:       req.Provider,
+		Model:          leaseModel,
 		WeeklyCapPct:   req.WeeklyPct,
 		FiveHourCapPct: req.FiveHourPct,
 		MaxUSD:         req.MaxUSD,
@@ -548,6 +557,7 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		ExpiresAt:              rec.ExpiresAt,
 		ResetsAt:               resetsAt,
 		AllowedModels:          pc.daemon.cfg.AllowedModels,
+		Model:                  rec.Model,
 	})
 	if autoApprovedByPolicy && pc.daemon.plat != nil {
 		peerName, leaseAgent, leaseDur := pc.peer.Name, rec.Agent, dur
@@ -676,6 +686,15 @@ func (pc *peerConn) handleSessionOpen(env protocol.Envelope) {
 			releaseSlot()
 			pc.rejectOpen(env, req.SessionID, err.Error())
 			return
+		}
+		// A session that names another model than the lease's must still
+		// draw on a group with room.
+		if lister, ok := ad.(adapters.ModelLister); ok && req.Model != "" && !strings.EqualFold(strings.TrimSpace(req.Model), rec.Model) {
+			if _, reason, _ := chooseLeaseModel(context.Background(), pc.daemon.quota, ad, lister, pc.daemon.cfg.AllowedModels, req.Model); reason != "" {
+				releaseSlot()
+				pc.rejectOpen(env, req.SessionID, reason)
+				return
+			}
 		}
 	}
 

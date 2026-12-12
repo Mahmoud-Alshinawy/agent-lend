@@ -29,6 +29,7 @@ type LeaseRecord struct {
 	PeerID            string              `json:"peer_id"`
 	Agent             string              `json:"agent,omitempty"`
 	Provider          string              `json:"provider,omitempty"`
+	Model             string              `json:"model,omitempty"` // default model for sessions that name none
 	State             protocol.LeaseState `json:"state"`
 	PauseCause        PauseCause          `json:"pause_cause,omitempty"`
 	Private           bool                `json:"private,omitempty"`

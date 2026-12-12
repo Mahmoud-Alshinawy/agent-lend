@@ -235,6 +235,7 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 		return err
 	}
 	fmt.Fprintf(a.err, "Lease %s approved%s.\n", sanitizeMenuText(approval.LeaseID), untilText(approval.ExpiresAt))
+	a.adoptLeaseModel(sf, approval)
 	return a.runSession(ctx, conn, env, approval.LeaseID, sf)
 }
 

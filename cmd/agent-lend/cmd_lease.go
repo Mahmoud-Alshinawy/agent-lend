@@ -199,7 +199,7 @@ func addSessionFlags(fs *flag.FlagSet) *sessionFlags {
 		exec:    fs.String("exec", "", "run this one prompt and exit instead of opening a chat"),
 		mode:    fs.String("mode", string(gate.ModeAsk), "tool approval: ask, allowlist or auto"),
 		project: fs.String("project", "", "project directory Claude works in (default: current directory)"),
-		model:   fs.String("model", "", "Claude model to request"),
+		model:   fs.String("model", "", "model to request (default: the lender's choice)"),
 	}
 	fs.Var(&sf.allow, "allow", "extra directory the tools may use (repeatable)")
 	return sf
@@ -285,6 +285,7 @@ func cmdRequest(ctx context.Context, a *app, args []string) error {
 		return err
 	}
 	fmt.Fprintf(a.err, "Lease %s approved%s.\n", approval.LeaseID, untilText(approval.ExpiresAt))
+	a.adoptLeaseModel(sf, approval)
 	return a.runSession(ctx, conn, env, approval.LeaseID, sf)
 }
 

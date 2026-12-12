@@ -344,19 +344,7 @@ func isSafeModelName(model string) bool {
 }
 
 func (l *Launcher) isModelAllowed(model string) bool {
-	model = strings.TrimSpace(model)
-	if !isSafeModelName(model) {
-		return false
-	}
-	if len(l.cfg.AllowedModels) == 0 {
-		return true
-	}
-	for _, allowed := range l.cfg.AllowedModels {
-		if strings.EqualFold(strings.TrimSpace(allowed), model) {
-			return true
-		}
-	}
-	return false
+	return modelAllowed(l.cfg.AllowedModels, model)
 }
 
 func writeMCPConfig(path, selfExe string) error {

@@ -214,6 +214,24 @@ type UsageProber interface {
 	ProbeUsage(ctx context.Context, model string) (TelemetrySample, error)
 }
 
+// ModelGroup is a set of models that share one quota, with its current
+// windows. A nil window has no reading (agy disables the 5h bucket once the
+// weekly limit is hit).
+type ModelGroup struct {
+	Name             string
+	Models           []string // model ids, as the agent's --model takes them
+	FiveHourUsedPct  *float64
+	FiveHourResetsAt *int64 // Unix seconds
+	SevenDayUsedPct  *float64
+	SevenDayResetsAt *int64 // Unix seconds
+}
+
+// ModelLister is implemented by adapters whose quota depends on the model,
+// so the lender can offer only models with quota left.
+type ModelLister interface {
+	ModelGroups(ctx context.Context) ([]ModelGroup, error)
+}
+
 // QuotaCapabilities lists the lease caps an adapter's telemetry can enforce.
 type QuotaCapabilities struct {
 	FiveHourPct bool

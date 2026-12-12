@@ -39,6 +39,9 @@ type AgentDetection struct {
 	Experimental bool
 	Limits       adapters.QuotaCapabilities
 	Result       adapters.DetectResult
+	// ModelGroups is set for agents whose quota is per model (agy) when they
+	// are usable and the groups could be read.
+	ModelGroups []adapters.ModelGroup
 }
 
 // AgentAvailability is what the lender can lend for one agent. The embedded
@@ -169,6 +172,15 @@ func BuildAgentAvailability(dets []AgentDetection, cfg config.LenderConfig) []Ag
 			}
 			a.Providers = shared
 		}
+		if det.ModelGroups != nil && len(reasons) == 0 {
+			c := lendableModels(det.ModelGroups, ClampReservePct(cfg.ReservePct), cfg.AllowedModels)
+			if c.Considered && len(c.Models) == 0 {
+				reason, _ := noModelQuotaReason(c.FreesAt)
+				reasons = append(reasons, reason)
+				details = append(details, "every "+det.Name+" model group is inside the reserve or past its weekly limit")
+			}
+			a.Models = c.Models
+		}
 		if det.Experimental && !cfg.AllowExperimentalAgents {
 			addFix("agent-lend config set lender.allow_experimental_agents true")
 		}
@@ -177,6 +189,7 @@ func BuildAgentAvailability(dets []AgentDetection, cfg config.LenderConfig) []Ag
 		if !a.Available {
 			a.Reason = reasons[0]
 			a.Providers = nil
+			a.Models = nil
 		}
 		a.Detail = strings.Join(details, "; ")
 		a.Fixes = fixes
@@ -204,6 +217,12 @@ func detectAgents(ctx context.Context, reg *adapters.Registry, claude func() ada
 		go func(i int, ad adapters.Adapter) {
 			defer wg.Done()
 			out[i+1].Result = ad.Detect(ctx)
+			r := out[i+1].Result
+			if lister, ok := ad.(adapters.ModelLister); ok && r.Binary != "" && r.AuthOK && r.Problem == "" {
+				if groups, err := lister.ModelGroups(ctx); err == nil {
+					out[i+1].ModelGroups = groups
+				}
+			}
 		}(i, ad)
 	}
 	wg.Wait()

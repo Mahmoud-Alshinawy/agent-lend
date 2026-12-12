@@ -135,19 +135,12 @@ func (a *Antigravity) modelFamily(ctx context.Context, bin string, env []string,
 	return agyFamilyOf(out, model)
 }
 
-// agyFamilyOf finds model in `agy models` output ("id\tDisplay Name (Effort)")
-// and returns the display name without the effort suffix.
+// agyFamilyOf finds model in `agy models` output and returns its family.
 func agyFamilyOf(out []byte, model string) string {
-	for _, line := range strings.Split(string(out), "\n") {
-		id, name, ok := strings.Cut(strings.TrimSpace(line), "\t")
-		if !ok || !strings.EqualFold(strings.TrimSpace(id), model) {
-			continue
+	for _, m := range parseAgyModels(out) {
+		if strings.EqualFold(m.ID, model) {
+			return m.Family
 		}
-		name = strings.TrimSpace(name)
-		if i := strings.LastIndex(name, " ("); i > 0 && strings.HasSuffix(name, ")") {
-			name = name[:i]
-		}
-		return name
 	}
 	return ""
 }
@@ -302,4 +295,102 @@ func (t *turnSignal) running() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.active
+}
+
+// agyModel is one line of `agy models`.
+type agyModel struct {
+	ID     string
+	Name   string // display name, e.g. "Gemini 4 Neon (Low)"
+	Family string // display name without the effort suffix
+}
+
+// parseAgyModels reads `agy models` output ("id\tDisplay Name (Effort)").
+func parseAgyModels(out []byte) []agyModel {
+	var models []agyModel
+	for _, line := range strings.Split(string(out), "\n") {
+		id, name, ok := strings.Cut(strings.TrimSpace(line), "\t")
+		id, name = strings.TrimSpace(id), strings.TrimSpace(name)
+		if !ok || id == "" || name == "" {
+			continue
+		}
+		family := name
+		if i := strings.LastIndex(name, " ("); i > 0 && strings.HasSuffix(name, ")") {
+			family = name[:i]
+		}
+		models = append(models, agyModel{ID: id, Name: name, Family: family})
+	}
+	return models
+}
+
+// agyModelGroups joins `agy usage --json` and `agy models`: each quota group
+// with its windows and the model ids that draw on it, in `agy models` order.
+// A disabled bucket has no reading and is left nil.
+func agyModelGroups(usageOut, modelsOut []byte) ([]ModelGroup, error) {
+	var doc agyUsageDoc
+	if err := json.Unmarshal(bytes.TrimSpace(usageOut), &doc); err != nil {
+		return nil, fmt.Errorf("parse agy usage: %w", err)
+	}
+	if doc.Status != "" && doc.Status != "SUCCESS" {
+		return nil, fmt.Errorf("agy usage returned status %s", doc.Status)
+	}
+	models := parseAgyModels(modelsOut)
+	groups := make([]ModelGroup, 0, len(doc.Command.Data.Groups))
+	for _, g := range doc.Command.Data.Groups {
+		mg := ModelGroup{Name: g.Name}
+		for _, b := range g.Buckets {
+			if b.Disabled || b.RemainingFraction == nil {
+				continue
+			}
+			used := min(max((1-*b.RemainingFraction)*100, 0), 100)
+			var reset *int64
+			if t, err := time.Parse(time.RFC3339, b.ResetTime); err == nil {
+				reset = i64(t.Unix())
+			}
+			switch b.Window {
+			case "5h":
+				mg.FiveHourUsedPct, mg.FiveHourResetsAt = f64(used), reset
+			case "weekly":
+				mg.SevenDayUsedPct, mg.SevenDayResetsAt = f64(used), reset
+			}
+		}
+		families := g.models()
+		for _, m := range models {
+			for _, f := range families {
+				// Groups list families ("Gemini 4 Neon") or, where the
+				// parenthesis is part of the name, full names
+				// ("Orchestrator (Carbon)").
+				if strings.EqualFold(f, m.Family) || strings.EqualFold(f, m.Name) {
+					mg.Models = append(mg.Models, m.ID)
+					break
+				}
+			}
+		}
+		groups = append(groups, mg)
+	}
+	return groups, nil
+}
+
+// ModelGroups lists agy's quota groups with their current windows and
+// models, reading `agy usage` and `agy models` with HOME pointed at an empty
+// directory, as during a lease.
+func (a *Antigravity) ModelGroups(ctx context.Context) ([]ModelGroup, error) {
+	bin, err := resolveBinary(a.Binary)
+	if err != nil {
+		return nil, fmt.Errorf("agy is not installed: %w", err)
+	}
+	home, err := os.MkdirTemp("", leaseDirPrefix+"agy-models-*")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = os.RemoveAll(home) }()
+	env := a.isolatedEnv(nil, home, nil)
+	usage, err := a.run(ctx, runRequest{Name: bin, Args: []string{"usage", "--json"}, Env: env, Dir: home, Timeout: agyProbeTimeout})
+	if err != nil {
+		return nil, fmt.Errorf("read agy quota: %w", err)
+	}
+	models, err := a.run(ctx, runRequest{Name: bin, Args: []string{"models"}, Env: env, Dir: home, Timeout: agyProbeTimeout})
+	if err != nil {
+		return nil, fmt.Errorf("list agy models: %w", err)
+	}
+	return agyModelGroups(usage, models)
 }

@@ -127,6 +127,7 @@ type LeaseCreateParams struct {
 	PeerID         string
 	Agent          string
 	Provider       string
+	Model          string
 	WeeklyCapPct   float64
 	FiveHourCapPct float64
 	MaxUSD         float64
@@ -306,6 +307,7 @@ func (e *QuotaEngine) CreateLease(p LeaseCreateParams) (LeaseRecord, error) {
 		PeerID:            p.PeerID,
 		Agent:             agent,
 		Provider:          p.Provider,
+		Model:             p.Model,
 		State:             protocol.LeaseActive,
 		Private:           p.Private,
 		StopAtWeeklyReset: !p.AllowRollover,

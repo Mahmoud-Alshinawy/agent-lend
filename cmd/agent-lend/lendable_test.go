@@ -299,3 +299,118 @@ func TestUse_RefusesUnlendableAgentsBeforeApproval(t *testing.T) {
 		}
 	}
 }
+
+func pct(v float64) *float64 { return &v }
+
+// agyWithModels is a lender's agy entry listing models with quota left,
+// most headroom first.
+var agyWithModels = lendableAgents{{
+	Name: "agy", Available: true, Experimental: true, QuotaKind: protocol.QuotaPercentWindows,
+	Models: []protocol.LendableModel{
+		{ID: "gemini-4-neon-high", Group: "Gemini Models", FiveHourPct: pct(70.25), WeeklyPct: pct(98.28)},
+		{ID: "gemini-4-neon-low", Group: "Gemini Models", FiveHourPct: pct(70.25), WeeklyPct: pct(98.28)},
+		{ID: "gpt-x", Group: "Other", WeeklyPct: pct(40)},
+	},
+}}
+
+func TestPickAgyModel(t *testing.T) {
+	t.Parallel()
+
+	t.Run("enter takes the default with the most headroom", func(t *testing.T) {
+		t.Parallel()
+		a, errBuf := lineApp("\n\n\n\n\n")
+		req := protocol.LeaseRequest{Agent: "agy"}
+		if err := a.pickLeaseRequestFrom(&req, true, agyWithModels); err != nil {
+			t.Fatal(err)
+		}
+		if req.RequestedModel != "gemini-4-neon-high" {
+			t.Fatalf("model = %q", req.RequestedModel)
+		}
+		out := errBuf.String()
+		for _, want := range []string{"Model:", "1) gemini-4-neon-high  5h 70% · wk 98%", "3) gpt-x  5h – · wk 40%", "% of 5h window"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("picker output missing %q:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("another model can be picked", func(t *testing.T) {
+		t.Parallel()
+		a, _ := lineApp("2\n")
+		req := protocol.LeaseRequest{Agent: "agy"}
+		if err := a.pickAgyModel(&req, agyWithModels); err != nil || req.RequestedModel != "gemini-4-neon-low" {
+			t.Fatalf("model = %q, %v", req.RequestedModel, err)
+		}
+	})
+
+	t.Run("no list or --model skips the step", func(t *testing.T) {
+		t.Parallel()
+		a, errBuf := lineApp("\n\n\n\n")
+		req := protocol.LeaseRequest{Agent: "agy"}
+		noModels := lendableAgents{{Name: "agy", Available: true, QuotaKind: protocol.QuotaPercentWindows}}
+		if err := a.pickLeaseRequestFrom(&req, true, noModels); err != nil || req.RequestedModel != "" {
+			t.Fatalf("model = %q, %v", req.RequestedModel, err)
+		}
+		a2, errBuf2 := lineApp("\n\n\n\n")
+		req = protocol.LeaseRequest{Agent: "agy", RequestedModel: "gemini-4-neon-low"}
+		if err := a2.pickLeaseRequestFrom(&req, true, agyWithModels); err != nil || req.RequestedModel != "gemini-4-neon-low" {
+			t.Fatalf("model = %q, %v", req.RequestedModel, err)
+		}
+		if strings.Contains(errBuf.String()+errBuf2.String(), "Model:") {
+			t.Errorf("model step shown:\n%s%s", errBuf.String(), errBuf2.String())
+		}
+	})
+}
+
+func TestPrepareLeaseAgyModel(t *testing.T) {
+	t.Parallel()
+
+	t.Run("non-interactive without --model takes the default", func(t *testing.T) {
+		t.Parallel()
+		a, _ := lineApp("")
+		req := protocol.LeaseRequest{Agent: "agy"}
+		if err := a.prepareLease(context.Background(), fakeSource{list: agyWithModels}, "alice", &req, true, false); err != nil {
+			t.Fatal(err)
+		}
+		if req.RequestedModel != "gemini-4-neon-high" {
+			t.Fatalf("model = %q, want the default", req.RequestedModel)
+		}
+	})
+
+	t.Run("--model is kept", func(t *testing.T) {
+		t.Parallel()
+		a, _ := lineApp("")
+		req := protocol.LeaseRequest{Agent: "agy", RequestedModel: "gpt-x"}
+		if err := a.prepareLease(context.Background(), fakeSource{list: agyWithModels}, "alice", &req, true, false); err != nil || req.RequestedModel != "gpt-x" {
+			t.Fatalf("model = %q, %v", req.RequestedModel, err)
+		}
+	})
+
+	t.Run("every group exhausted refuses with the reset time", func(t *testing.T) {
+		t.Parallel()
+		a, _ := lineApp("")
+		exhausted := []protocol.LendableAgent{{Name: "agy", QuotaKind: protocol.QuotaPercentWindows,
+			Reason: "Lender has no quota to lend for any model until 03:27."}}
+		req := protocol.LeaseRequest{Agent: "agy"}
+		err := a.prepareLease(context.Background(), fakeSource{list: exhausted}, "alice", &req, true, false)
+		if err == nil || !strings.Contains(err.Error(), "until 03:27") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+
+	t.Run("the lender's choice becomes the session model", func(t *testing.T) {
+		t.Parallel()
+		a, errBuf := lineApp("")
+		model := ""
+		sf := &sessionFlags{model: &model}
+		a.adoptLeaseModel(sf, protocol.LeaseApproval{Model: "gemini-4-neon-high"})
+		if model != "gemini-4-neon-high" || !strings.Contains(errBuf.String(), "Model: gemini-4-neon-high") {
+			t.Fatalf("model = %q, out = %q", model, errBuf.String())
+		}
+		model = "mine"
+		a.adoptLeaseModel(sf, protocol.LeaseApproval{Model: "gemini-4-neon-high"})
+		if model != "mine" {
+			t.Fatalf("--model overridden: %q", model)
+		}
+	})
+}

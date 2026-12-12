@@ -42,6 +42,21 @@ type LendableAgent struct {
 	// Providers lists, for OpenCode, the integrations the lender both allows
 	// and holds an API key for. Names only, never credentials.
 	Providers []string `json:"providers,omitempty"`
+	// Models lists, for agents whose quota depends on the model (agy), the
+	// models whose quota group still has room, most headroom first. The first
+	// entry is the default. Absent when the lender can't tell.
+	Models []LendableModel `json:"models,omitempty"`
+}
+
+// LendableModel is one model an agent can be lent with, and the current
+// usage of the quota group it draws on.
+type LendableModel struct {
+	ID    string `json:"id"`
+	Group string `json:"group,omitempty"`
+	// FiveHourPct and WeeklyPct are the group's used percentages; nil when
+	// the window has no reading.
+	FiveHourPct *float64 `json:"five_hour_pct,omitempty"`
+	WeeklyPct   *float64 `json:"weekly_pct,omitempty"`
 }
 
 // AgentsListResponse answers AgentsListRequest.
