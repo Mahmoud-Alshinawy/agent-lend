@@ -90,16 +90,15 @@ type contentBlock struct {
 }
 
 // parseStreamJSON reads stream-json lines from r until EOF and dispatches
-// them to h. Non-JSON lines are ignored apart from 401 detection.
+// them to h. Non-JSON lines are inspected for 401 auth errors; valid JSON lines
+// only trigger auth401 via error `result` events so normal assistant/tool text
+// mentioning "401" cannot spoof an auth failure or bypass turn accounting.
 func parseStreamJSON(r io.Reader, h streamHandlers) {
 	br := bufio.NewReaderSize(r, 64*1024)
 	sawDelta := false
 	for {
 		line, err := readStreamLine(br)
 		if len(line) > 0 {
-			if msg, ok := DetectAuth401(line); ok && h.auth401 != nil {
-				h.auth401(msg)
-			}
 			sawDelta = dispatchStreamEvent(line, h, sawDelta)
 		}
 		if err != nil {
@@ -113,6 +112,9 @@ func parseStreamJSON(r io.Reader, h streamHandlers) {
 func dispatchStreamEvent(raw []byte, h streamHandlers, sawDelta bool) bool {
 	var ev streamEvent
 	if json.Unmarshal(raw, &ev) != nil {
+		if msg, ok := DetectAuth401(raw); ok && h.auth401 != nil {
+			h.auth401(msg)
+		}
 		return sawDelta
 	}
 	switch ev.Type {

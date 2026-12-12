@@ -249,6 +249,9 @@ func NewQuotaEngine(store *LeaseStore, reservePct int, opts ...QuotaOption) (*Qu
 		for i := range records {
 			rec := records[i]
 			e.leases[rec.ID] = &rec
+			if !isClaudeLease(&rec) {
+				continue
+			}
 			if rec.LastResetsAt.After(e.lastSevenDayResetsAt) {
 				e.lastSevenDayResetsAt = rec.LastResetsAt
 				e.lastSevenDayPct = rec.LastPct
@@ -311,17 +314,27 @@ func (e *QuotaEngine) CreateLease(p LeaseCreateParams) (LeaseRecord, error) {
 		MaxUSD:            p.MaxUSD,
 		MaxTurns:          p.MaxTurns,
 		MaxTokens:         p.MaxTokens,
-		LastPct:           e.lastSevenDayPct,
-		LastResetsAt:      e.lastSevenDayResetsAt,
-		FiveHourResetsAt:  e.lastFiveHourResetsAt,
 		CreatedAt:         now,
 		UpdatedAt:         now,
 		ExpiresAt:         cloneTimePtr(p.ExpiresAt),
 	}
-	// If lender reserve is already breached, start paused immediately.
-	if e.isReserveBreachedLocked() {
-		rec.State = protocol.LeasePaused
-		rec.PauseCause = PauseLenderReserve
+	if isClaudeLease(rec) {
+		rec.LastPct = e.lastSevenDayPct
+		rec.LastResetsAt = e.lastSevenDayResetsAt
+		rec.FiveHourResetsAt = e.lastFiveHourResetsAt
+		// If Claude's lender reserve is already breached, start paused immediately.
+		if e.isReserveBreachedLocked() {
+			rec.State = protocol.LeasePaused
+			rec.PauseCause = PauseLenderReserve
+		}
+	} else if st := e.agentWindows[agent]; st != nil {
+		rec.LastPct = st.lastSevenDayPct
+		rec.LastResetsAt = st.lastSevenDayResetsAt
+		rec.FiveHourResetsAt = st.lastFiveHourResetsAt
+		if st.hasFiveHourBaseline && st.lastFiveHourPct >= float64(100-e.reservePct)-1e-9 {
+			rec.State = protocol.LeasePaused
+			rec.PauseCause = PauseLenderReserve
+		}
 	}
 	e.leases[rec.ID] = rec
 	cp := *rec

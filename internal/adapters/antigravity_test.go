@@ -261,8 +261,9 @@ func TestHandleAgyHook(t *testing.T) {
 		{"PreInvocation paused", hookPayload("PreInvocation", "", nil, &zero), paused, `{"injectSteps":[{"errorMessage":{"userMessage":"agent-lend: the lender paused the lease"}}],"terminationBehavior":"terminate"}`, false},
 		{"Stop", hookPayload("Stop", "", nil, nil), paused, `{}`, false},
 		{"PostToolUse", hookPayload("PostToolUse", "mcp_remote_read_file", nil, nil), active, `{}`, false},
-		{"malformed", `{"hookEventName":`, active, `"decision":"deny"`, true},
-		{"oversized", `{"x":"` + strings.Repeat("a", maxAgyHookInput) + `"}`, active, `"decision":"deny"`, true},
+		{"unknown event", hookPayload("FutureDangerousEvent", "", nil, nil), active, `"decision":"deny"`, false},
+		{"malformed", `{"hookEventName":`, active, `"decision":"deny"`, false},
+		{"oversized", `{"x":"` + strings.Repeat("a", maxAgyHookInput) + `"}`, active, `"decision":"deny"`, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -314,7 +315,8 @@ func TestAgyTurnTracker(t *testing.T) {
 		{ev("a", 0), true, 1},
 		{ev("a", 1), false, 0},
 		{ev("a", 0), true, 2},
-		{ev("b", 0), true, 1},
+		// Switching to a new conversation must not reset the cumulative turn count.
+		{ev("b", 0), true, 3},
 		{AgyHookEvent{Event: "Stop", ConversationID: "a"}, false, 0},
 	}
 	for i, s := range steps {

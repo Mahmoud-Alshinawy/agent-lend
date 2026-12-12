@@ -107,87 +107,82 @@ func cmdWatch(ctx context.Context, a *app, args []string) error {
 			if !ok {
 				return nil
 			}
-			if confirmRevokeID != "" {
-				if data[0] == 'y' || data[0] == 'Y' {
-					rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-					resp, rerr := service.Call(rctx, paths, service.ControlRequest{
-						Op:      service.OpRevoke,
-						LeaseID: confirmRevokeID,
-						Reason:  "revoked from lender dashboard",
-					})
-					cancel()
-					if rerr != nil {
-						notice = "Revoke failed: " + rerr.Error()
+			for len(data) > 0 {
+				var key string
+				key, data = consumeKey(data)
+				if confirmRevokeID != "" {
+					if key == "y" || key == "Y" {
+						rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+						resp, rerr := service.Call(rctx, paths, service.ControlRequest{
+							Op:      service.OpRevoke,
+							LeaseID: confirmRevokeID,
+							Reason:  "revoked from lender dashboard",
+						})
+						cancel()
+						if rerr != nil {
+							notice = "Revoke failed: " + rerr.Error()
+						} else {
+							notice = fmt.Sprintf("Revoked lease for %s.", sanitizeMenuText(resp.Lease.Peer))
+						}
+						if next, ferr := fetch(); ferr == nil {
+							st = next
+						}
+					} else if key != "" {
+						notice = "Revoke cancelled."
 					} else {
-						notice = fmt.Sprintf("Revoked lease for %s.", resp.Lease.Peer)
+						continue
 					}
-					if next, ferr := fetch(); ferr == nil {
-						st = next
-					}
-				} else {
-					notice = "Revoke cancelled."
+					confirmRevokeID = ""
+					confirmLabel = ""
+					redraw()
+					continue
 				}
-				confirmRevokeID = ""
-				confirmLabel = ""
-				redraw()
-				continue
-			}
 
-			switch {
-			case data[0] == 'q' || data[0] == 'Q' || data[0] == 0x03 || data[0] == 0x04:
-				return nil
-			case data[0] == 0x1b && len(data) >= 3 && (data[1] == '[' || data[1] == 'O'):
-				active := activeWatchLeases(st)
-				if len(active) > 0 {
-					switch data[2] {
-					case 'A':
+				switch key {
+				case "q", "Q", "\x03", "\x04":
+					return nil
+				case "up", "k", "K":
+					if active := activeWatchLeases(st); len(active) > 0 {
 						cursor = (cursor - 1 + len(active)) % len(active)
-					case 'B':
+					}
+					redraw()
+				case "down", "j", "J":
+					if active := activeWatchLeases(st); len(active) > 0 {
 						cursor = (cursor + 1) % len(active)
 					}
-				}
-				redraw()
-			case data[0] == 'k' || data[0] == 'K':
-				if active := activeWatchLeases(st); len(active) > 0 {
-					cursor = (cursor - 1 + len(active)) % len(active)
-				}
-				redraw()
-			case data[0] == 'j' || data[0] == 'J':
-				if active := activeWatchLeases(st); len(active) > 0 {
-					cursor = (cursor + 1) % len(active)
-				}
-				redraw()
-			case data[0] == 'r' || data[0] == 'R':
-				active := activeWatchLeases(st)
-				if len(active) == 0 {
-					notice = "No active lease to revoke."
-				} else {
-					if cursor >= len(active) {
-						cursor = len(active) - 1
-					}
-					sel := active[cursor]
-					confirmRevokeID = sel.ID
-					confirmLabel = formatLentOption(sel, false)
-					notice = ""
-				}
-				redraw()
-			case data[0] == 'i' || data[0] == 'I':
-				ictx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				resp, ierr := service.Call(ictx, paths, service.ControlRequest{Op: service.OpPair})
-				cancel()
-				if ierr != nil {
-					notice = "Invite failed: " + ierr.Error()
-				} else if resp.Pair != nil {
-					if resp.Pair.LAN != "" || resp.Pair.Tailscale != "" {
-						tok := encodeInviteToken(resp.Pair)
-						notice = fmt.Sprintf("Invite ready (until %s) — Code: %s  |  Run: agent-lend join %s",
-							resp.Pair.ExpiresAt.Local().Format("15:04"), resp.Pair.Code, tok)
+					redraw()
+				case "r", "R":
+					active := activeWatchLeases(st)
+					if len(active) == 0 {
+						notice = "No active lease to revoke."
 					} else {
-						notice = fmt.Sprintf("Invite code: %s (until %s) — no LAN/Tailscale IP detected; pass --lan and --pin %s",
-							resp.Pair.Code, resp.Pair.ExpiresAt.Local().Format("15:04"), resp.Pair.SPKIPin)
+						if cursor >= len(active) {
+							cursor = len(active) - 1
+						}
+						sel := active[cursor]
+						confirmRevokeID = sel.ID
+						confirmLabel = formatLentOption(sel, false)
+						notice = ""
 					}
+					redraw()
+				case "i", "I":
+					ictx, cancel := context.WithTimeout(ctx, 5*time.Second)
+					resp, ierr := service.Call(ictx, paths, service.ControlRequest{Op: service.OpPair})
+					cancel()
+					if ierr != nil {
+						notice = "Invite failed: " + ierr.Error()
+					} else if resp.Pair != nil {
+						if resp.Pair.LAN != "" || resp.Pair.Tailscale != "" {
+							tok := encodeInviteToken(resp.Pair)
+							notice = fmt.Sprintf("Invite ready (until %s) — Code: %s  |  Run: agent-lend join %s",
+								resp.Pair.ExpiresAt.Local().Format("15:04"), resp.Pair.Code, tok)
+						} else {
+							notice = fmt.Sprintf("Invite code: %s (until %s) — no LAN/Tailscale IP detected; pass --lan and --pin %s",
+								resp.Pair.Code, resp.Pair.ExpiresAt.Local().Format("15:04"), resp.Pair.SPKIPin)
+						}
+					}
+					redraw()
 				}
-				redraw()
 			}
 		}
 	}

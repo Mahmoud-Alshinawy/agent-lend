@@ -31,12 +31,12 @@ const (
 	sub = 0x1a
 )
 
-// Sanitizer filters terminal output from the remote PTY before it reaches the
-// borrower's terminal. It removes sequences that can read or write the
-// clipboard, spoof the window title, query the terminal (whose replies would
-// be injected as keyboard input), or carry device control strings, while
-// passing colors, cursor motion, alternate screen and other rendering
-// sequences through unchanged.
+// Sanitizer filters terminal output from the remote agent before it reaches the
+// borrower's terminal. It uses a strict allowlist appropriate for streamed chat
+// output: printable UTF-8, tabs/newlines, SGR styling (CSI ... m), and OSC 8
+// hyperlinks (http/https/file). All cursor motion, screen erases, terminal
+// resets, device queries, private mode changes, clipboard writes, title spoofs,
+// and device control strings are dropped.
 //
 // It is a byte-level state machine, so sequences split across Write calls are
 // handled exactly as if they had arrived in one piece. It is not safe for
@@ -119,7 +119,9 @@ func (s *Sanitizer) ground(dst []byte, b byte) []byte {
 	case b == esc:
 		s.begin(b)
 		return dst
-	case b < 0x80:
+	case b == '\t' || b == '\n' || b == '\r':
+		return append(dst, b)
+	case b >= 0x20 && b < 0x7f:
 		return append(dst, b)
 	case b >= 0xc2 && b <= 0xdf:
 		s.startUTF8(b, 1)
@@ -128,8 +130,9 @@ func (s *Sanitizer) ground(dst []byte, b byte) []byte {
 	case b >= 0xf0 && b <= 0xf4:
 		s.startUTF8(b, 3)
 	}
-	// Anything else is a stray continuation byte, a raw C1 control
-	// (0x80-0x9f) or a byte that never appears in UTF-8: drop it.
+	// Anything else is a C0 control (e.g. ENQ/BEL/BS/SO/SI), DEL, a stray
+	// continuation byte, a raw C1 control (0x80-0x9f), or a byte that never
+	// appears in UTF-8: drop it.
 	return dst
 }
 
@@ -194,8 +197,12 @@ func (s *Sanitizer) control(dst []byte, b byte) ([]byte, bool) {
 		return dst, true
 	}
 	if b < 0x20 {
-		// VT parsers execute C0 controls in the middle of a sequence.
-		return append(dst, b), true
+		// VT parsers execute C0 controls in the middle of a sequence; only allow
+		// harmless whitespace controls and drop ENQ/SO/SI/BEL/BS/etc.
+		if b == '\t' || b == '\n' || b == '\r' {
+			return append(dst, b), true
+		}
+		return dst, true
 	}
 	return dst, false
 }
@@ -228,10 +235,8 @@ func (s *Sanitizer) escape(dst []byte, b byte) []byte {
 		s.collect(b)
 		return dst
 	case b >= 0x30 && b <= 0x7e:
-		s.collect(b)
-		if !s.overflow {
-			dst = append(dst, s.seq...)
-		}
+		// Drop all non-CSI/OSC ESC sequences (including ESC c RIS, ESC Z DECID,
+		// charset designation ESC ( 0, cursor save/restore, etc.) in chat mode.
 		s.reset()
 		return dst
 	}
@@ -266,37 +271,23 @@ func (s *Sanitizer) csi(dst []byte, b byte) []byte {
 	return dst
 }
 
-// csiAllowed decides whether a complete CSI sequence (starting "ESC [") may
-// reach the local terminal. It blocks queries whose replies the terminal
-// would type back into the session, and window manipulation.
+// csiAllowed permits only pure SGR styling sequences ("ESC [ <digits;:> m").
+// All cursor motion, screen/line erases, private mode toggles, terminal queries
+// (DSR, DA, DECRQM, XTWINOPS, Kitty ?u, DECREQTPARM x, XTSMGRAPHICS ?S,
+// DECRQCRA *y), and intermediate-bearing sequences are rejected.
 func csiAllowed(seq []byte) bool {
+	if len(seq) < 3 {
+		return false
+	}
 	body := seq[2:]
 	final := body[len(body)-1]
-	body = body[:len(body)-1]
-
-	var private, intermediates bool
-	for _, c := range body {
-		switch {
-		case c >= 0x20 && c <= 0x2f:
-			intermediates = true
-		case c >= 0x3c && c <= 0x3f:
-			private = true
-		}
+	if final != 'm' {
+		return false
 	}
-
-	switch final {
-	case 'n': // DSR, DECXCPR
-		return false
-	case 'c': // DA1, DA2 (>c), DA3 (=c)
-		return false
-	case 't': // XTWINOPS: resize, move, report title or geometry
-		return false
-	case 'p': // DECRQM ($p); DECSTR (!p) and others stay
-		return !strings.Contains(string(body), "$")
-	case 'q': // DECSCUSR, DECSCA, XTVERSION (>q)
-		return !intermediates && !private
-	case 'w', 'u': // DECRQPSR ($w), DECRQTSR ($u)
-		return !strings.Contains(string(body), "$")
+	for _, c := range body[:len(body)-1] {
+		if (c < '0' || c > '9') && c != ';' && c != ':' {
+			return false
+		}
 	}
 	return true
 }

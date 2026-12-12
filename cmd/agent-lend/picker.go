@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -42,6 +44,10 @@ func (a *app) canUseRawPicker() bool {
 }
 
 func (a *app) pickRaw(t client.Terminal, header string, options []string, defaultIdx int) (int, error) {
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	restore, err := t.MakeRaw()
 	if err != nil {
 		return a.pickLine(header, "Pick an option", options, defaultIdx)
@@ -94,71 +100,136 @@ func (a *app) pickRaw(t client.Terminal, header string, options []string, defaul
 				fmt.Fprintf(&b, "    \x1b[2m%s\x1b[0m%s\r\n", prefix, label)
 			}
 		}
-		_, _ = fmt.Fprint(a.err, b.String())
+		_, _ = io.WriteString(t, b.String())
 		rowsDrawn = len(display) + 1
 	}
 	clearMenu := func(chosen string) {
 		if rowsDrawn > 0 {
-			fmt.Fprintf(a.err, "\r\x1b[%dA\x1b[J", rowsDrawn)
+			_, _ = fmt.Fprintf(t, "\r\x1b[%dA\x1b[J", rowsDrawn)
 		}
 		if chosen != "" {
-			fmt.Fprintf(a.err, "\x1b[2m%s ›\x1b[0m %s\r\n", title, chosen)
+			_, _ = fmt.Fprintf(t, "\x1b[2m%s ›\x1b[0m %s\r\n", title, chosen)
 		}
 	}
 
-	render()
-	buf := make([]byte, 16)
-	for {
-		n, rerr := t.Read(buf)
-		if rerr != nil || n == 0 {
-			clearMenu("")
-			return -1, errPickCancelled
+	readDone := make(chan struct{})
+	defer close(readDone)
+	keys := make(chan []byte, 4)
+	go func() {
+		buf := make([]byte, 16)
+		for {
+			n, rerr := t.Read(buf)
+			if n > 0 {
+				cp := append([]byte(nil), buf[:n]...)
+				select {
+				case keys <- cp:
+				case <-readDone:
+					return
+				case <-ctx.Done():
+					return
+				}
+			}
+			if rerr != nil {
+				close(keys)
+				return
+			}
 		}
-		data := buf[:n]
-		switch {
-		case data[0] == '\r' || data[0] == '\n':
-			if destructive && cursor == len(clean) {
-				clearMenu("")
-				return -1, errPickCancelled
-			}
-			clearMenu(clean[cursor])
-			return cursor, nil
-		case data[0] == 0x03 || data[0] == 0x04 || data[0] == 'q' || data[0] == 'Q':
+	}()
+
+	render()
+	for {
+		select {
+		case <-ctx.Done():
 			clearMenu("")
-			return -1, errPickCancelled
-		case data[0] == 0x1b:
-			if n == 1 {
+			return -1, ctx.Err()
+		case data, ok := <-keys:
+			if !ok {
 				clearMenu("")
 				return -1, errPickCancelled
 			}
-			if n >= 3 && (data[1] == '[' || data[1] == 'O') {
-				switch data[2] {
-				case 'A': // Up
+			for len(data) > 0 {
+				var key string
+				key, data = consumeKey(data)
+				switch key {
+				case "\r", "\n":
+					if destructive && cursor == len(clean) {
+						clearMenu("")
+						return -1, errPickCancelled
+					}
+					clearMenu(clean[cursor])
+					return cursor, nil
+				case "\x03", "\x04", "q", "Q", "esc":
+					clearMenu("")
+					return -1, errPickCancelled
+				case "up", "k", "K":
 					cursor = (cursor - 1 + len(display)) % len(display)
 					render()
-				case 'B': // Down
+				case "down", "j", "J":
 					cursor = (cursor + 1) % len(display)
 					render()
-				}
-			}
-		case data[0] == 'k' || data[0] == 'K':
-			cursor = (cursor - 1 + len(display)) % len(display)
-			render()
-		case data[0] == 'j' || data[0] == 'J':
-			cursor = (cursor + 1) % len(display)
-			render()
-		case data[0] >= '1' && data[0] <= '9':
-			idx := int(data[0] - '1')
-			if idx < len(clean) {
-				if destructive {
-					cursor = idx
-					render()
-				} else {
-					clearMenu(clean[idx])
-					return idx, nil
+				default:
+					if len(key) == 1 && key[0] >= '1' && key[0] <= '9' {
+						idx := int(key[0] - '1')
+						if idx < len(clean) {
+							if destructive {
+								cursor = idx
+								render()
+							} else {
+								clearMenu(clean[idx])
+								return idx, nil
+							}
+						}
+					}
 				}
 			}
 		}
+	}
+}
+
+// consumeKey parses one keystroke or escape sequence from raw terminal input.
+func consumeKey(data []byte) (string, []byte) {
+	if len(data) == 0 {
+		return "", nil
+	}
+	if data[0] != 0x1b {
+		return string(data[:1]), data[1:]
+	}
+	if len(data) == 1 {
+		return "esc", nil
+	}
+	switch data[1] {
+	case '[':
+		end := 2
+		for end < len(data) && (data[end] < 0x40 || data[end] > 0x7e) {
+			end++
+		}
+		if end >= len(data) {
+			return "", nil
+		}
+		final := data[end]
+		rest := data[end+1:]
+		if end == 2 {
+			switch final {
+			case 'A':
+				return "up", rest
+			case 'B':
+				return "down", rest
+			}
+		}
+		return "", rest
+	case 'O':
+		if len(data) < 3 {
+			return "", nil
+		}
+		switch data[2] {
+		case 'A':
+			return "up", data[3:]
+		case 'B':
+			return "down", data[3:]
+		}
+		return "", data[3:]
+	default:
+		return "", data[2:]
 	}
 }
 
@@ -228,16 +299,49 @@ func (a *app) pickLine(header, promptText string, options []string, defaultIdx i
 func sanitizeMenuText(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
-	esc := false
+	const (
+		stNormal = iota
+		stEsc
+		stCSI
+		stOSC
+		stOSCEsc
+	)
+	state := stNormal
 	for _, r := range s {
-		if esc {
-			if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') {
-				esc = false
+		switch state {
+		case stEsc:
+			switch r {
+			case '[':
+				state = stCSI
+			case ']':
+				state = stOSC
+			default:
+				state = stNormal
+			}
+			continue
+		case stCSI:
+			if r >= 0x40 && r <= 0x7e {
+				state = stNormal
+			}
+			continue
+		case stOSC:
+			switch r {
+			case 0x07:
+				state = stNormal
+			case 0x1b:
+				state = stOSCEsc
+			}
+			continue
+		case stOSCEsc:
+			if r == '\\' {
+				state = stNormal
+			} else {
+				state = stOSC
 			}
 			continue
 		}
 		if r == 0x1b {
-			esc = true
+			state = stEsc
 			continue
 		}
 		if unicode.IsControl(r) {

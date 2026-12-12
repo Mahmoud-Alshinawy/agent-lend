@@ -57,23 +57,26 @@ func TestLinuxPlatform_RequestApprovalFallbackAndThreeButtons(t *testing.T) {
 			wantBackend: "notify-send",
 		},
 		{
-			name:      "notify-send unsupported falls back to kdialog 3-button always",
+			name:      "notify-send unsupported falls back to kdialog 2-button fail-closed",
 			available: []string{"notify-send", "kdialog"},
 			req: ApprovalRequest{
 				Title:            "Run command",
-				Body:             "npm test",
+				Body:             "<b>npm test</b>\nline2",
 				AllowAlwaysLabel: "Always Allow npm",
 			},
 			run: func(_ context.Context, name string, args ...string) linuxCmdResult {
 				if name == "/bin/notify-send" {
 					return linuxCmdResult{exitCode: 1, err: errors.New("unknown option --action")}
 				}
-				if !slices.Contains(args, "--yesnocancel") {
-					t.Errorf("expected --yesnocancel for 3-button kdialog, got %v", args)
+				if !slices.Contains(args, "--yesno") {
+					t.Errorf("expected fail-closed --yesno for kdialog, got %v", args)
+				}
+				if !slices.Contains(args, "<qt>&lt;b&gt;npm test&lt;/b&gt;<br>line2</qt>") {
+					t.Errorf("expected HTML-escaped Qt body in kdialog args, got %v", args)
 				}
 				return linuxCmdResult{exitCode: 1}
 			},
-			wantOutcome: ApprovedAlways,
+			wantOutcome: Denied,
 			wantBackend: "kdialog",
 		},
 		{
@@ -95,8 +98,8 @@ func TestLinuxPlatform_RequestApprovalFallbackAndThreeButtons(t *testing.T) {
 				AllowAlwaysLabel: "Always Allow cargo",
 			},
 			run: func(_ context.Context, name string, args ...string) linuxCmdResult {
-				if !slices.Contains(args, "--no-markup") {
-					t.Errorf("expected --no-markup in zenity args: %v", args)
+				if !slices.Contains(args, "--no-markup") || !slices.Contains(args, "--default-cancel") {
+					t.Errorf("expected --no-markup and --default-cancel in zenity args: %v", args)
 				}
 				return linuxCmdResult{stdout: "Always Allow cargo", exitCode: 1}
 			},

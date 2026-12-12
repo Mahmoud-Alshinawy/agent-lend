@@ -13,7 +13,7 @@ switch ($RawArch.ToUpperInvariant()) {
 }
 
 if (-not $Version) {
-    $Release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "agent-lend-installer" }
+    $Release = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "agent-lend-installer" }
     $Version = $Release.tag_name
     if (-not $Version) {
         throw "Could not determine latest release for $Repo"
@@ -33,8 +33,8 @@ try {
     $ChecksumsPath = Join-Path $TempDir "checksums.txt"
 
     Write-Host "Downloading agent-lend $Version (windows/$Arch)..."
-    Invoke-WebRequest -Uri "$BaseUrl/$Archive" -OutFile $ArchivePath
-    Invoke-WebRequest -Uri "$BaseUrl/checksums.txt" -OutFile $ChecksumsPath
+    Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/$Archive" -OutFile $ArchivePath
+    Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/checksums.txt" -OutFile $ChecksumsPath
 
     $ExpectedLine = Get-Content $ChecksumsPath | Where-Object { $_ -match ("^\s*[0-9a-fA-F]{64}\s+" + [regex]::Escape($Archive) + "$") } | Select-Object -First 1
     if (-not $ExpectedLine) {

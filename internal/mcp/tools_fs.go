@@ -81,7 +81,7 @@ func (s *Server) registerFSTools() {
 	}, s.listDirectory)
 }
 
-func (s *Server) readFile(_ context.Context, _ *mcp.CallToolRequest, in readFileInput) (*mcp.CallToolResult, any, error) {
+func (s *Server) readFile(ctx context.Context, _ *mcp.CallToolRequest, in readFileInput) (*mcp.CallToolResult, any, error) {
 	if in.Offset < 0 || in.Limit < 0 {
 		return nil, nil, errors.New("offset and limit must be positive")
 	}
@@ -126,23 +126,58 @@ func (s *Server) readFile(_ context.Context, _ *mcp.CallToolRequest, in readFile
 	if limit == 0 {
 		limit = defaultReadLines
 	}
-	text, err := readLines(io.MultiReader(bytes.NewReader(head), f), offset, limit)
+	text, err := readLines(ctx, io.MultiReader(bytes.NewReader(head), f), offset, limit)
 	if err != nil {
 		return nil, nil, err
 	}
 	return textResult(text), nil, nil
 }
 
+const maxScanAfterCap = 4 << 20 // cap extra line-counting bytes scanned after output is full
+
+// readBoundedLine reads one line from br, retaining at most maxKeep bytes in
+// memory and discarding any remainder until '\n' or EOF so huge single-line
+// files cannot OOM the borrower process.
+func readBoundedLine(br *bufio.Reader, maxKeep int) (line string, truncated bool, bytesRead int, err error) {
+	var b strings.Builder
+	for {
+		chunk, sliceErr := br.ReadSlice('\n')
+		bytesRead += len(chunk)
+		if b.Len() < maxKeep {
+			remain := maxKeep - b.Len()
+			if len(chunk) > remain {
+				b.Write(chunk[:remain])
+				truncated = true
+			} else {
+				b.Write(chunk)
+			}
+		} else if len(chunk) > 0 {
+			truncated = true
+		}
+		if !errors.Is(sliceErr, bufio.ErrBufferFull) {
+			return b.String(), truncated, bytesRead, sliceErr
+		}
+	}
+}
+
 // readLines returns lines [offset, offset+limit) numbered like `cat -n`, capped at
 // maxReadBytes, with a trailing note telling the caller how to continue.
-func readLines(r io.Reader, offset, limit int) (string, error) {
+func readLines(ctx context.Context, r io.Reader, offset, limit int) (string, error) {
 	br := bufio.NewReaderSize(r, 64<<10)
 	var out strings.Builder
 	lineNo, shown, lastShown := 0, 0, 0
-	byteCapped := false
+	byteCapped, scanCapped := false, false
+	extraScanned := 0
 	for {
-		line, err := br.ReadString('\n')
-		if line == "" && err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		keep := maxLineChars + 2
+		if lineNo+1 < offset || shown >= limit || byteCapped {
+			keep = 0
+		}
+		line, truncated, n, err := readBoundedLine(br, keep)
+		if n == 0 && err != nil {
 			if errors.Is(err, io.EOF) {
 				break
 			}
@@ -150,14 +185,24 @@ func readLines(r io.Reader, offset, limit int) (string, error) {
 		}
 		lineNo++
 		if lineNo < offset || shown >= limit || byteCapped {
+			if shown >= limit || byteCapped {
+				extraScanned += n
+				if extraScanned >= maxScanAfterCap {
+					scanCapped = true
+					break
+				}
+			}
 			if err != nil {
 				break
 			}
 			continue
 		}
 		line = strings.TrimRight(line, "\r\n")
-		if len(line) > maxLineChars {
-			line = line[:maxLineChars] + "… [line truncated]"
+		if truncated || len(line) > maxLineChars {
+			if len(line) > maxLineChars {
+				line = line[:maxLineChars]
+			}
+			line += "… [line truncated]"
 		}
 		entry := fmt.Sprintf("%6d\t%s\n", lineNo, line)
 		if out.Len()+len(entry) > maxReadBytes && shown > 0 {
@@ -177,6 +222,8 @@ func readLines(r io.Reader, offset, limit int) (string, error) {
 		return "(empty file)", nil
 	case offset > total:
 		return "", fmt.Errorf("offset %d is past the end of the file (%d lines)", offset, total)
+	case scanCapped:
+		fmt.Fprintf(&out, "\n[Showing lines %d-%d (%d+ lines in file). Call read_file with offset=%d to continue.]", offset, lastShown, total, lastShown+1)
 	case lastShown < total:
 		fmt.Fprintf(&out, "\n[Showing lines %d-%d of %d. Call read_file with offset=%d to continue.]", offset, lastShown, total, lastShown+1)
 	}

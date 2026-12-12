@@ -171,9 +171,15 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 						return a.runSession(ctx, conn, env, chosen.LeaseID, sf)
 					}
 					_ = conn.Close()
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					if stErr != nil && !strings.Contains(strings.ToLower(stErr.Error()), "lease not found") {
+						return stErr
+					}
 					// Stale lease on lender; remove from local book and request a fresh one.
 					_ = env.book.Remove(chosen.LeaseID)
-					fmt.Fprintf(a.err, "Previous %s lease on %s has ended; starting a new one.\n", chosen.EffectiveAgent(), peer.Name)
+					fmt.Fprintf(a.err, "Previous %s lease on %s has ended; starting a new one.\n", sanitizeMenuText(chosen.EffectiveAgent()), sanitizeMenuText(peer.Name))
 					if !agentSpecified {
 						agentName = chosen.EffectiveAgent()
 					}
@@ -214,7 +220,7 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 	}
 	defer func() { _ = conn.Close() }()
 
-	fmt.Fprintf(a.err, "Waiting for %s to approve the %s lease...\n", env.peer.Name, canonicalAgent(req.Agent))
+	fmt.Fprintf(a.err, "Waiting for %s to approve the %s lease...\n", sanitizeMenuText(env.peer.Name), canonicalAgent(req.Agent))
 	approval, err := conn.RequestLease(ctx, req)
 	if err != nil {
 		return err
@@ -229,7 +235,7 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 	}); err != nil {
 		return err
 	}
-	fmt.Fprintf(a.err, "Lease %s approved%s.\n", approval.LeaseID, untilText(approval.ExpiresAt))
+	fmt.Fprintf(a.err, "Lease %s approved%s.\n", sanitizeMenuText(approval.LeaseID), untilText(approval.ExpiresAt))
 	return a.runSession(ctx, conn, env, approval.LeaseID, sf)
 }
 

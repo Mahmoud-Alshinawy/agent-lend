@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -92,9 +91,9 @@ func HandleAgyHook(ctx context.Context, stdin io.Reader, stdout io.Writer, lease
 		readErr = json.Unmarshal(raw, &in)
 	}
 	if readErr != nil {
-		// The event is unknown; a deny is the only answer that blocks a
-		// PreToolUse, and other events ignore it.
-		return errors.Join(writeJSON(stdout, agyToolDecision{Decision: "deny", Reason: "agent-lend could not read the hook payload"}), fmt.Errorf("read agy hook payload: %w", readErr))
+		// Antigravity treats a non-zero exit as fail-open ("allow"), so emit a
+		// valid deny JSON on stdout and return nil when the write succeeds.
+		return writeJSON(stdout, agyToolDecision{Decision: "deny", Reason: "agent-lend could not read the hook payload"})
 	}
 	ev := agyEvent(in)
 
@@ -117,9 +116,12 @@ func HandleAgyHook(ctx context.Context, stdin io.Reader, stdout io.Writer, lease
 			return writeJSON(stdout, agyInvocationResult{InjectSteps: []agyErrorStep{step}, TerminationBehavior: "terminate"})
 		}
 		return writeJSON(stdout, agyInvocationResult{})
-	default:
+	case "PostToolUse", "Stop":
 		_, _ = callLeaseStatus(ctx, leaseStatus, ev)
 		return writeJSON(stdout, struct{}{})
+	default:
+		_, _ = callLeaseStatus(ctx, leaseStatus, ev)
+		return writeJSON(stdout, agyToolDecision{Decision: "deny", Reason: "agent-lend: unknown hook event"})
 	}
 }
 
@@ -188,11 +190,12 @@ func writeJSON(w io.Writer, v any) error {
 	return err
 }
 
-// AgyTurnTracker counts user turns per Antigravity conversation from hook
-// events, for the daemon side of `_agy-hook`. It is safe for concurrent use.
+// AgyTurnTracker counts user turns monotonically across a session from hook
+// events, for the daemon side of `_agy-hook`. Counting session-wide prevents
+// NewConversation from resetting the counter below the QuotaEngine watermark.
 type AgyTurnTracker struct {
-	mu    sync.Mutex
-	turns map[string]int64
+	mu         sync.Mutex
+	totalTurns int64
 }
 
 // Observe records ev. It returns a sample when ev starts a new user turn
@@ -203,9 +206,6 @@ func (t *AgyTurnTracker) Observe(ev AgyHookEvent) (TelemetrySample, bool) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.turns == nil {
-		t.turns = make(map[string]int64)
-	}
-	t.turns[ev.ConversationID]++
-	return TelemetrySample{Turns: t.turns[ev.ConversationID]}, true
+	t.totalTurns++
+	return TelemetrySample{Turns: t.totalTurns}, true
 }

@@ -70,9 +70,15 @@ var nonPublicPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("64:ff9b:1::/48"),
 }
 
+var nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
+
 // isPublicAddr reports whether addr is a globally routable unicast address.
-// IPv4-mapped IPv6 addresses are judged by their IPv4 form.
+// IPv4-mapped IPv6 addresses are judged by their IPv4 form and IPv6 zones are
+// rejected as non-public.
 func isPublicAddr(addr netip.Addr) bool {
+	if addr.Zone() != "" {
+		return false
+	}
 	addr = addr.Unmap()
 	if !addr.IsValid() || addr.IsLoopback() || addr.IsPrivate() || addr.IsUnspecified() ||
 		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsInterfaceLocalMulticast() ||
@@ -88,10 +94,20 @@ func isPublicAddr(addr netip.Addr) bool {
 }
 
 func isHardBlocked(addr netip.Addr) bool {
-	addr = addr.Unmap()
+	addr = addr.Unmap().WithZone("")
 	for _, b := range hardBlockedAddrs {
 		if addr == b {
 			return true
+		}
+	}
+	// Also hard-block NAT64-embedded cloud metadata IPv4 addresses (64:ff9b::169.254.169.254).
+	if addr.Is6() && nat64WellKnownPrefix.Contains(addr) {
+		b := addr.As16()
+		embedded := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+		for _, hb := range hardBlockedAddrs {
+			if embedded == hb {
+				return true
+			}
 		}
 	}
 	return false
@@ -127,7 +143,8 @@ func (s *Server) webFetch(ctx context.Context, _ *mcp.CallToolRequest, in webFet
 		if err := s.gate.CheckWebFetch(ctx, u.String(), target); err != nil {
 			return nil, nil, toolError(fmt.Errorf("%v: %w", private, err))
 		}
-		resp, body, err = s.doFetch(context.WithValue(ctx, privateApprovalKey{}, true), u.String())
+		// Bind the retry approval strictly to the exact private IP the borrower approved.
+		resp, body, err = s.doFetch(context.WithValue(ctx, privateApprovalKey{}, private.addr.Unmap().WithZone("")), u.String())
 	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("fetch %s: %w", u, err)
@@ -167,9 +184,9 @@ func (s *Server) fetchClient() *http.Client {
 		resolve = defaultResolver
 	}
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	allowPrivate := func(ctx context.Context) bool {
-		approved, _ := ctx.Value(privateApprovalKey{}).(bool)
-		return approved
+	allowPrivate := func(ctx context.Context, ip netip.Addr) bool {
+		approved, ok := ctx.Value(privateApprovalKey{}).(netip.Addr)
+		return ok && approved.IsValid() && ip.Zone() == "" && ip.Unmap().WithZone("") == approved
 	}
 	transport := &http.Transport{
 		Proxy: nil,
@@ -192,7 +209,10 @@ func (s *Server) fetchClient() *http.Client {
 				if isHardBlocked(ip) {
 					return nil, fmt.Errorf("%s resolves to cloud metadata address %s, which is always blocked", host, ip)
 				}
-				if !isPublicAddr(ip) && !allowPrivate(ctx) {
+				if ip.Zone() != "" {
+					return nil, fmt.Errorf("%s uses an IPv6 zone identifier (%s), which is not allowed", host, ip)
+				}
+				if !isPublicAddr(ip) && !allowPrivate(ctx, ip) {
 					return nil, &errPrivateAddress{host: host, addr: ip.Unmap()}
 				}
 			}

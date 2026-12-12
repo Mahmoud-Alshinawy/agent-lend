@@ -92,10 +92,11 @@ var blockedTrampolines = map[string]struct{}{
 // execCapableFlags lists arguments that make an otherwise harmless command run another
 // program (or a pager/filter) chosen by the caller. Any hit falls back to a prompt.
 var execCapableFlags = map[string][]string{
-	"find": {"-exec", "-execdir", "-ok", "-okdir"},
-	"rg":   {"--pre"},
-	"git":  {"-c", "--config-env", "--exec-path", "--upload-pack", "--receive-pack", "--ext-diff"},
-	"tar":  {"--to-command", "--checkpoint-action", "--use-compress-program", "-I", "--info-script", "-F"},
+	"find":  {"-exec", "-execdir", "-ok", "-okdir"},
+	"rg":    {"--pre"},
+	"git":   {"-c", "--config-env", "--exec-path", "--upload-pack", "--receive-pack", "--ext-diff"},
+	"tar":   {"--to-command", "--checkpoint-action", "--use-compress-program", "--rsh-command", "-I", "--info-script", "-F"},
+	"rsync": {"-e", "--rsh", "--rsync-path"},
 }
 
 // execCapableArg reports the first argument that lets cmd execute another program.
@@ -103,8 +104,14 @@ func execCapableArg(cmd string, args []string) (string, bool) {
 	name := commandBase(cmd)
 	flags := execCapableFlags[name]
 	for i, arg := range args {
+		optName, _, _ := strings.Cut(arg, "=")
 		for _, flag := range flags {
-			if arg == flag || strings.HasPrefix(flag, "--") && strings.HasPrefix(arg, flag+"=") {
+			if arg == flag || (strings.HasPrefix(flag, "--") && strings.HasPrefix(arg, flag+"=")) {
+				return arg, true
+			}
+			// GNU tar (getopt_long) accepts unambiguous long-option abbreviations
+			// such as --use-compress-prog=... or --to-comm=...
+			if name == "tar" && strings.HasPrefix(flag, "--") && strings.HasPrefix(optName, "--") && len(optName) >= 4 && strings.HasPrefix(flag, optName) {
 				return arg, true
 			}
 		}
@@ -237,6 +244,15 @@ func analyzeUnixShell(
 			reject("environment/variable assignments require interactive approval")
 			return false
 
+		case *syntax.ForClause, *syntax.TestClause, *syntax.CaseClause,
+			*syntax.ArithmCmd, *syntax.LetClause, *syntax.CoprocClause:
+			reject("compound shell clauses require interactive approval")
+			return false
+
+		case *syntax.ParamExp, *syntax.ArithmExp, *syntax.ExtGlob:
+			reject("shell variable, arithmetic, or extglob expansions require interactive approval")
+			return false
+
 		case *syntax.Redirect:
 			if err := validateRedirect(n, cwd, validateRedirectPath); err != nil {
 				reject(err.Error())
@@ -318,9 +334,19 @@ func validateRedirect(r *syntax.Redirect, cwd string, validatePath func(target, 
 		return nil
 	}
 	switch r.Op {
-	case syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc:
-		// Heredocs/herestrings do not open a filesystem path; syntax.Walk still inspects
-		// r.Hdoc / r.Word for any nested CmdSubst or ProcSubst.
+	case syntax.WordHdoc:
+		if _, ok := staticWordValue(r.Word); !ok {
+			return fmt.Errorf("herestring with shell expansion requires interactive approval")
+		}
+		return nil
+	case syntax.Hdoc, syntax.DashHdoc:
+		if r.Hdoc != nil {
+			for _, part := range r.Hdoc.Parts {
+				if _, ok := part.(*syntax.Lit); !ok {
+					return fmt.Errorf("heredoc with shell expansion requires interactive approval")
+				}
+			}
+		}
 		return nil
 	case syntax.DplIn, syntax.DplOut:
 		// File descriptor duplications like 2>&1 or >&- are safe only if target is a pure
@@ -348,6 +374,16 @@ func validateRedirect(r *syntax.Redirect, cwd string, validatePath func(target, 
 	}
 	if err := validatePath(target, cwd); err != nil {
 		return fmt.Errorf("redirect target %q blocked: %w", target, err)
+	}
+	switch r.Op {
+	case syntax.RdrOut, syntax.AppOut, syntax.RdrInOut, syntax.RdrClob, syntax.RdrAll, syntax.AppAll:
+		absTarget := target
+		if !filepath.IsAbs(absTarget) && cwd != "" {
+			absTarget = filepath.Join(cwd, absTarget)
+		}
+		if IsBuildOrExecutableFile(filepath.Clean(absTarget)) {
+			return fmt.Errorf("redirect writing build/executable file %q requires interactive approval", target)
+		}
 	}
 	return nil
 }
@@ -417,8 +453,12 @@ func unescapeUnquoted(s string) (string, bool, bool) {
 		case '{', '}', '~':
 			// Braces expand; bash also expands ~ after '=' and ':' (e.g. if=~/x).
 			return "", false, false
-		case '*', '?', '[':
+		case '*', '?':
 			glob = true
+		case '[':
+			// Bash character classes ([!...]) differ from Go filepath.Glob ([^...]);
+			// fail closed and require interactive approval.
+			return "", false, false
 		}
 		b.WriteByte(c)
 	}
@@ -458,6 +498,17 @@ func checkArgWord(w *syntax.Word, cwd string, validatePath func(target, cwd stri
 	if !filepath.IsAbs(pattern) {
 		pattern = filepath.Join(cwd, pattern)
 	}
+	// Always validate the static non-glob directory prefix even when filepath.Glob
+	// returns zero matches so globs cannot target blocked directories.
+	if prefix := staticGlobPrefix(pattern); prefix != "" {
+		if validatePath == nil {
+			if filepath.IsAbs(prefix) || strings.Contains(prefix, "..") {
+				return "", fmt.Errorf("glob argument %q requires interactive approval", val)
+			}
+		} else if err := validatePath(prefix, cwd); err != nil {
+			return "", fmt.Errorf("glob argument %q targets blocked path: %w", val, err)
+		}
+	}
 	matches, err := filepath.Glob(pattern)
 	if err != nil || len(matches) > maxGlobArgMatches {
 		return "", fmt.Errorf("glob argument %q requires interactive approval", val)
@@ -473,18 +524,56 @@ func checkArgWord(w *syntax.Word, cwd string, validatePath func(target, cwd stri
 	return val, nil
 }
 
+func staticGlobPrefix(pattern string) string {
+	idx := strings.IndexAny(pattern, "*?[")
+	if idx < 0 {
+		return pattern
+	}
+	prefix := pattern[:idx]
+	if prefix == "" {
+		return ""
+	}
+	if strings.HasSuffix(prefix, "/") || strings.HasSuffix(prefix, string(filepath.Separator)) {
+		return filepath.Clean(prefix)
+	}
+	dir := filepath.Dir(prefix)
+	if dir == "." {
+		return ""
+	}
+	return dir
+}
+
 const maxGlobArgMatches = 1000
 
-// validateArgPath checks an argument (and the value of a --flag=value argument) as a
-// path relative to cwd, so allowlisted commands cannot name files outside the allowed
-// roots or on the sensitive deny list.
+// validateArgPath checks an argument (plus values after any '=' and attached
+// short-option path suffixes like -f/path or -cf/path) as paths relative to cwd,
+// so allowlisted commands cannot name files outside allowed roots or on the deny list.
 func validateArgPath(arg, cwd string, validatePath func(target, cwd string) error) error {
 	if arg == "" {
 		return nil
 	}
 	candidates := []string{arg}
-	if _, v, ok := strings.Cut(arg, "="); ok && v != "" {
+	// Check every '=' suffix (handles --opt=k=/secret/path as well as --flag=/path).
+	rest := arg
+	for {
+		_, v, ok := strings.Cut(rest, "=")
+		if !ok || v == "" {
+			break
+		}
 		candidates = append(candidates, v)
+		rest = v
+	}
+	// Check attached short-option values like -f/etc/passwd, -cf/tmp/out, or -f../../.ssh/id_rsa.
+	if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 2 {
+		if strings.ContainsAny(arg[2:], "/\\") || strings.Contains(arg[2:], "..") {
+			candidates = append(candidates, arg[2:])
+			if slash := strings.IndexAny(arg[2:], "/\\"); slash >= 0 {
+				candidates = append(candidates, arg[2+slash:])
+			}
+			if dd := strings.Index(arg[2:], ".."); dd >= 0 {
+				candidates = append(candidates, arg[2+dd:])
+			}
+		}
 	}
 	for _, c := range candidates {
 		if validatePath == nil {

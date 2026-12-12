@@ -22,7 +22,8 @@ func listenLocalIPC(dir, name string) (*ipcListener, error) {
 		return nil, fmt.Errorf("chmod IPC dir %q: %w", dir, err)
 	}
 
-	sockPath := filepath.Join(dir, name+".sock")
+	safeName := sanitizeFilename(name)
+	sockPath := filepath.Join(dir, safeName+".sock")
 	var cleanupDir string
 	if len(sockPath) > maxUnixSocketPathLen {
 		shortDir, err := os.MkdirTemp("", "al-*")
@@ -34,7 +35,7 @@ func listenLocalIPC(dir, name string) (*ipcListener, error) {
 			return nil, fmt.Errorf("chmod short IPC dir %q: %w", shortDir, err)
 		}
 		cleanupDir = shortDir
-		sockPath = filepath.Join(shortDir, sanitizeFilename(name)+".sock")
+		sockPath = filepath.Join(shortDir, safeName+".sock")
 	}
 	_ = os.Remove(sockPath)
 

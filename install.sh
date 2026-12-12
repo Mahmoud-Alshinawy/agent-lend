@@ -91,14 +91,15 @@ PATH_UPDATED=0
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
   *)
-    LINE="export PATH=\"${INSTALL_DIR}:\$PATH\""
+    ESCAPED_DIR="$(printf '%s' "${INSTALL_DIR}" | sed "s/'/'\\\\''/g")"
+    LINE="export PATH='${ESCAPED_DIR}':\"\$PATH\""
     SHELL_NAME="$(basename "${SHELL:-sh}")"
     case "$SHELL_NAME" in
       zsh)  RC_FILE="$HOME/.zshrc" ;;
       bash) RC_FILE="$HOME/.bashrc" ;;
       *)    RC_FILE="$HOME/.profile" ;;
     esac
-    if [ ! -f "$RC_FILE" ] || ! grep -Fq "${INSTALL_DIR}" "$RC_FILE"; then
+    if [ ! -f "$RC_FILE" ] || ! grep -Fq -- "${INSTALL_DIR}" "$RC_FILE"; then
       printf '\n# Added by agent-lend installer\n%s\n' "$LINE" >> "$RC_FILE"
       PATH_UPDATED=1
     fi

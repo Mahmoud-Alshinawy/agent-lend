@@ -15,6 +15,7 @@ const (
 // DefaultYamuxConfig returns the shared Yamux configuration (15s keepalive, 30s timeouts).
 func DefaultYamuxConfig() *yamux.Config {
 	cfg := yamux.DefaultConfig()
+	cfg.AcceptBacklog = 32
 	cfg.EnableKeepAlive = true
 	cfg.KeepAliveInterval = DefaultKeepAliveInterval
 	cfg.ConnectionWriteTimeout = DefaultStreamTimeout

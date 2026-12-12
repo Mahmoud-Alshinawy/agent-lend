@@ -201,6 +201,11 @@ func cmdConfig(_ context.Context, a *app, args []string) error {
 			if err := setField(&cfg, field, pos[2]); err != nil {
 				return usageError{err.Error()}
 			}
+			if field == "reserve_pct" {
+				if err := lender.ValidateReservePct(cfg.ReservePct); err != nil {
+					return usageError{err.Error()}
+				}
+			}
 			return config.SaveLenderConfig(paths.LenderConfigPath(), cfg)
 		}
 		cfg, err := loadBorrower(paths)

@@ -108,11 +108,15 @@ func (s *AgyHookServer) handleConn(conn net.Conn) {
 		return
 	}
 
-	if sample, ok := s.tracker.Observe(ev); ok {
-		_, _ = s.quota.ingestAdapterSampleForSession(s.leaseID, s.sessionID, sample)
-	}
-
+	// Check current status BEFORE recording a PreInvocation turn increment so
+	// MaxTurns=N permits N full turns (and blocks turn N+1) instead of killing
+	// turn N before it runs.
 	status := s.currentStatus()
+	if status.Active {
+		if sample, ok := s.tracker.Observe(ev); ok {
+			_, _ = s.quota.ingestAdapterSampleForSession(s.leaseID, s.sessionID, sample)
+		}
+	}
 	resp, _ := json.Marshal(status)
 	_, _ = conn.Write(append(resp, '\n'))
 }

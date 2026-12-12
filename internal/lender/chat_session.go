@@ -49,6 +49,7 @@ type chatSession struct {
 	claudeID      string
 	resumable     bool // claudeID names a conversation that exists
 	model         string
+	turnSeq       int64
 	turn          *chatTurn
 	paused        *protocol.TurnEvent
 	closing       bool
@@ -57,6 +58,7 @@ type chatSession struct {
 	authNoted     bool
 	adapter       adapters.Adapter
 	adapterModel  string
+	adapterInstID string
 	adapterSpec   *adapters.LaunchSpec
 	adapterParser adapters.ExecStreamParser
 	adapterSecret string
@@ -69,6 +71,7 @@ type chatSession struct {
 
 type chatTurn struct {
 	id          string
+	seq         int64
 	done        chan struct{}
 	doneOnce    sync.Once
 	mu          sync.Mutex
@@ -191,8 +194,27 @@ func (s *chatSession) rejectTurn(turnID, msg string) {
 	s.send(protocol.TurnEvent{TurnID: turnID, Kind: protocol.TurnEnd, IsError: true})
 }
 
+func isValidTurnID(id string) bool {
+	if len(id) == 0 || len(id) > 128 || strings.Contains(id, "..") {
+		return false
+	}
+	for i, r := range id {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case i > 0 && (r == '.' || r == '_' || r == '-'):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func (s *chatSession) startTurn(req protocol.TurnRequest) {
 	if req.TurnID == "" {
+		return
+	}
+	if !isValidTurnID(req.TurnID) {
+		s.rejectTurn(req.TurnID, "invalid turn_id")
 		return
 	}
 	if len(req.Prompt) > protocol.MaxPromptBytes {
@@ -230,7 +252,8 @@ func (s *chatSession) startTurn(req protocol.TurnRequest) {
 		s.send(protocol.TurnEvent{TurnID: req.TurnID, Kind: protocol.TurnEnd, IsError: true})
 		return
 	}
-	t := &chatTurn{id: req.TurnID, done: make(chan struct{})}
+	s.turnSeq++
+	t := &chatTurn{id: req.TurnID, seq: s.turnSeq, done: make(chan struct{})}
 	s.turn = t
 	s.turnWG.Add(1)
 	s.mu.Unlock()
@@ -269,17 +292,29 @@ func (s *chatSession) mcpSlot(turnID string) chan io.ReadWriteCloser {
 	return ch
 }
 
-// deliverMCP hands a turn its MCP stream. It refuses streams for turns that
-// are not running or that already have one.
+// deliverMCP hands a turn its MCP stream. It refuses streams for invalid
+// turn IDs, closed sessions, or when too many unclaimed slots are pending.
 func (s *chatSession) deliverMCP(turnID string, stream io.ReadWriteCloser) bool {
+	if !isValidTurnID(turnID) {
+		return false
+	}
 	s.mu.Lock()
-	if s.closing || len(s.mcp) > 4 && s.mcp[turnID] == nil {
+	if s.closing {
 		s.mu.Unlock()
 		return false
 	}
+	ch, ok := s.mcp[turnID]
+	if !ok {
+		if len(s.mcp) >= 4 {
+			s.mu.Unlock()
+			return false
+		}
+		ch = make(chan io.ReadWriteCloser, 1)
+		s.mcp[turnID] = ch
+	}
 	s.mu.Unlock()
 	select {
-	case s.mcpSlot(turnID) <- stream:
+	case ch <- stream:
 		return true
 	default:
 		return false
@@ -390,7 +425,9 @@ func (s *chatSession) runTurn(t *chatTurn, req protocol.TurnRequest) {
 
 	var result *streamResult
 	auth := ""
-	costKey := s.id + "#" + t.id
+	// Key cost tracking with a server-side monotonic turn sequence so a borrower
+	// cannot reset or skip cost attribution by reusing TurnID.
+	costKey := fmt.Sprintf("%s#%d", s.id, t.seq)
 	parseStreamJSON(proc.Stdout(), streamHandlers{
 		init: func(id string) {
 			s.mu.Lock()

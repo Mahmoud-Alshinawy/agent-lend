@@ -197,8 +197,8 @@ func (p *windowsPlatform) approveTaskDialog(ctx context.Context, req ApprovalReq
 	runtime.KeepAlive(packedButtons)
 	runtime.KeepAlive(cfgBytes)
 
-	if hr != 0 {
-		return ApprovalResult{}, fmt.Errorf("TaskDialogIndirect failed: HRESULT 0x%x", hr)
+	if int32(hr) != 0 {
+		return ApprovalResult{}, fmt.Errorf("TaskDialogIndirect failed: HRESULT 0x%x", uint32(hr))
 	}
 	if st.timedOut.Load() {
 		return ApprovalResult{Outcome: TimedOut, Backend: "TaskDialogIndirect"}, nil
@@ -247,6 +247,9 @@ func (p *windowsPlatform) approveMessageBox(ctx context.Context, req ApprovalReq
 		runtime.KeepAlive(titleUTF16)
 		runtime.KeepAlive(bodyUTF16)
 
+		if ctx.Err() != nil {
+			return ApprovalResult{Outcome: Denied, Backend: "MessageBoxTimeoutW"}, nil
+		}
 		switch int(ret) {
 		case idYes:
 			return ApprovalResult{Outcome: ApprovedOnce, Backend: "MessageBoxTimeoutW"}, nil
@@ -269,6 +272,9 @@ func (p *windowsPlatform) approveMessageBox(ctx context.Context, req ApprovalReq
 	runtime.KeepAlive(titleUTF16)
 	runtime.KeepAlive(bodyUTF16)
 
+	if ctx.Err() != nil {
+		return ApprovalResult{Outcome: Denied, Backend: "MessageBoxW"}, nil
+	}
 	if int(ret) == idYes {
 		return ApprovalResult{Outcome: ApprovedOnce, Backend: "MessageBoxW"}, nil
 	}

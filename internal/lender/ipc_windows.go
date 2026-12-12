@@ -21,7 +21,11 @@ func listenLocalIPC(_, name string) (*ipcListener, error) {
 	if _, err := rand.Read(rnd[:]); err != nil {
 		return nil, fmt.Errorf("generate pipe suffix: %w", err)
 	}
-	pipePath := fmt.Sprintf(`\\.\pipe\agent-lend-%s-%s`, name, hex.EncodeToString(rnd[:]))
+	safeName := sanitizeFilename(name)
+	if safeName == "" {
+		safeName = "ipc"
+	}
+	pipePath := fmt.Sprintf(`\\.\pipe\agent-lend-%s-%s`, safeName, hex.EncodeToString(rnd[:]))
 	cfg := &winio.PipeConfig{
 		SecurityDescriptor: ownerOnlyPipeSDDL,
 		InputBufferSize:    64 * 1024,

@@ -165,21 +165,36 @@ func cmdPeersRemove(ctx context.Context, a *app, args []string) error {
 
 	var target config.Peer
 	if len(pos) == 1 {
-		found := false
+		var matches []config.Peer
 		for _, p := range active {
-			if strings.EqualFold(p.Name, pos[0]) || p.ID == pos[0] {
-				target = p
-				found = true
+			if p.ID == pos[0] {
+				matches = []config.Peer{p}
 				break
 			}
+			if strings.EqualFold(p.Name, pos[0]) {
+				matches = append(matches, p)
+			}
 		}
-		if !found {
+		switch len(matches) {
+		case 0:
 			return fmt.Errorf("no paired peer named %q", pos[0])
+		case 1:
+			target = matches[0]
+		default:
+			opts := make([]string, len(matches))
+			for i, p := range matches {
+				opts[i] = fmt.Sprintf("[%s] %s (%s)", p.Role, sanitizeMenuText(p.Name), p.ID)
+			}
+			idx, err := a.pick("Multiple peers match "+sanitizeMenuText(pos[0])+":", "Pick a peer to remove", opts, -1)
+			if err != nil {
+				return err
+			}
+			target = matches[idx]
 		}
 	} else {
 		opts := make([]string, len(active))
 		for i, p := range active {
-			opts[i] = fmt.Sprintf("[%s] %s", p.Role, p.Name)
+			opts[i] = fmt.Sprintf("[%s] %s", p.Role, sanitizeMenuText(p.Name))
 		}
 		idx, err := a.pick("Paired peers:", "Pick a peer to remove", opts, -1)
 		if err != nil {
@@ -198,21 +213,33 @@ func cmdPeersRemove(ctx context.Context, a *app, args []string) error {
 			if !errors.Is(callErr, service.ErrDaemonNotRunning) {
 				return callErr
 			}
-			target.Revoked = true
-			target.AutoApprove = nil
-			if err := store.Upsert(target); err != nil {
+			// Reload right before mutating to avoid clobbering concurrent peer writes.
+			fresh, err := loadPeersOrEmpty(paths.PeersPath())
+			if err != nil {
 				return err
 			}
-			if err := config.SavePeers(paths.PeersPath(), store); err != nil {
+			if cur, ok := fresh.GetByID(target.ID); ok {
+				target = cur
+			}
+			target.Revoked = true
+			target.AutoApprove = nil
+			if err := fresh.Upsert(target); err != nil {
+				return err
+			}
+			if err := config.SavePeers(paths.PeersPath(), fresh); err != nil {
 				return err
 			}
 		}
-		fmt.Fprintf(a.out, "Removed borrower %s (access revoked).\n", target.Name)
+		fmt.Fprintf(a.out, "Removed borrower %s (access revoked).\n", sanitizeMenuText(target.Name))
 		return nil
 	}
 
-	store.Remove(target.ID)
-	if err := config.SavePeers(paths.PeersPath(), store); err != nil {
+	fresh, err := loadPeersOrEmpty(paths.PeersPath())
+	if err != nil {
+		return err
+	}
+	fresh.Remove(target.ID)
+	if err := config.SavePeers(paths.PeersPath(), fresh); err != nil {
 		return err
 	}
 	if bcfg, err := loadBorrower(paths); err == nil && strings.EqualFold(bcfg.DefaultPeer, target.Name) {
@@ -227,7 +254,7 @@ func cmdPeersRemove(ctx context.Context, a *app, args []string) error {
 			}
 		}
 	}
-	fmt.Fprintf(a.out, "Unpaired lender %s.\n", target.Name)
+	fmt.Fprintf(a.out, "Unpaired lender %s.\n", sanitizeMenuText(target.Name))
 	return nil
 }
 
@@ -343,14 +370,23 @@ func cmdPeersTrust(a *app, args []string) error {
 		return usageError{err.Error()}
 	}
 
-	target.AutoApprove = policy
-	if err := store.Upsert(target); err != nil {
+	// Reload peers.json right before saving so interactive wait doesn't overwrite concurrent changes.
+	fresh, err := loadPeersOrEmpty(paths.PeersPath())
+	if err != nil {
 		return err
 	}
-	if err := config.SavePeers(paths.PeersPath(), store); err != nil {
+	cur, ok := fresh.GetByID(target.ID)
+	if !ok || cur.Revoked {
+		return fmt.Errorf("borrower %q is no longer active", target.Name)
+	}
+	cur.AutoApprove = policy
+	if err := fresh.Upsert(cur); err != nil {
 		return err
 	}
-	fmt.Fprintf(a.out, "Trusted %s: %s (active immediately).\n", target.Name, formatAutoApprove(policy))
+	if err := config.SavePeers(paths.PeersPath(), fresh); err != nil {
+		return err
+	}
+	fmt.Fprintf(a.out, "Trusted %s: %s (active immediately).\n", sanitizeMenuText(cur.Name), formatAutoApprove(policy))
 	return nil
 }
 
@@ -407,13 +443,21 @@ func cmdPeersUntrust(a *app, args []string) error {
 		target = trusted[idx]
 	}
 
-	target.AutoApprove = nil
-	if err := store.Upsert(target); err != nil {
+	fresh, err := loadPeersOrEmpty(paths.PeersPath())
+	if err != nil {
 		return err
 	}
-	if err := config.SavePeers(paths.PeersPath(), store); err != nil {
+	cur, ok := fresh.GetByID(target.ID)
+	if !ok || cur.Revoked {
+		return fmt.Errorf("borrower %q is no longer active", target.Name)
+	}
+	cur.AutoApprove = nil
+	if err := fresh.Upsert(cur); err != nil {
 		return err
 	}
-	fmt.Fprintf(a.out, "Disabled auto-approve for %s (popup approval required).\n", target.Name)
+	if err := config.SavePeers(paths.PeersPath(), fresh); err != nil {
+		return err
+	}
+	fmt.Fprintf(a.out, "Disabled auto-approve for %s (popup approval required).\n", sanitizeMenuText(cur.Name))
 	return nil
 }

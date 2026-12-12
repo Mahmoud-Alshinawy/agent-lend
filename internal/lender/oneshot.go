@@ -56,15 +56,20 @@ func (l *Launcher) RunOneShot(ctx context.Context, prompt string) (oneShot, erro
 	}
 
 	var (
-		mu     sync.Mutex
-		out    oneShot
-		text   strings.Builder
-		failed string
+		mu      sync.Mutex
+		stdinMu sync.Mutex
+		out     oneShot
+		text    strings.Builder
+		failed  string
 	)
+	stderrDone := make(chan struct{})
+	go func() {
+		defer close(stderrDone)
+		_, _ = io.Copy(io.Discard, proc.Stderr())
+	}()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		go func() { _, _ = io.Copy(io.Discard, proc.Stderr()) }()
 		parseStreamJSON(proc.Stdout(), streamHandlers{
 			textDelta:     func(t string) { mu.Lock(); text.WriteString(t); mu.Unlock() },
 			assistantText: func(t string) { mu.Lock(); text.WriteString(t); mu.Unlock() },
@@ -85,12 +90,17 @@ func (l *Launcher) RunOneShot(ctx context.Context, prompt string) (oneShot, erro
 					failed = firstLine(r.Text, 200)
 				}
 				mu.Unlock()
+				stdinMu.Lock()
 				_ = proc.Stdin().Close()
+				stdinMu.Unlock()
 			},
 		})
 	}()
 
-	if err := writeUserMessage(proc.Stdin(), prompt); err != nil {
+	stdinMu.Lock()
+	werr := writeUserMessage(proc.Stdin(), prompt)
+	stdinMu.Unlock()
+	if werr != nil {
 		_ = proc.Kill()
 	}
 	select {
@@ -99,6 +109,7 @@ func (l *Launcher) RunOneShot(ctx context.Context, prompt string) (oneShot, erro
 		_ = proc.Kill()
 		<-done
 	}
+	<-stderrDone
 	_, _ = proc.Wait()
 
 	mu.Lock()

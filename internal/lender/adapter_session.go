@@ -2,7 +2,6 @@ package lender
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -36,17 +35,22 @@ func buildAdapterRegistry(cfg config.LenderConfig) *adapters.Registry {
 	return reg
 }
 
-func isOpenCodeProviderAllowed(allowed []string, provider string) bool {
+func canonicalOpenCodeProvider(allowed []string, provider string) string {
 	p := strings.TrimSpace(provider)
 	if p == "" {
-		return false
+		return ""
 	}
 	for _, entry := range allowed {
-		if strings.EqualFold(strings.TrimSpace(entry), p) {
-			return true
+		trimmed := strings.TrimSpace(entry)
+		if strings.EqualFold(trimmed, p) {
+			return trimmed
 		}
 	}
-	return false
+	return ""
+}
+
+func isOpenCodeProviderAllowed(allowed []string, provider string) bool {
+	return canonicalOpenCodeProvider(allowed, provider) != ""
 }
 
 // validateAdapterLeaseRequest resolves a non-Claude agent, enforces OpenCode's
@@ -107,6 +111,12 @@ func (s *chatSession) ensureAdapterPrepared(ctx context.Context, model string) e
 	s.stopTelemetry = nil
 	s.agyHook = nil
 	s.adapterSpec = nil
+	if oldSpec != nil {
+		// Changing model tears down the old adapter workspace, so prior
+		// conversation resume IDs inside that ephemeral dir are no longer valid.
+		s.claudeID = ""
+		s.resumable = false
+	}
 	s.mu.Unlock()
 	if oldStop != nil {
 		oldStop()
@@ -122,12 +132,16 @@ func (s *chatSession) ensureAdapterPrepared(ctx context.Context, model string) e
 	if err != nil {
 		return err
 	}
+	instID, err := randomID("inst")
+	if err != nil {
+		return err
+	}
 
 	ipcEnv := []string{EnvIPCSecret + "=" + secret}
 	var agySrv *AgyHookServer
 	if s.adapter.Name() == "agy" {
 		leaseGate := s.d.getOrCreateLeaseGate(s.leaseID)
-		agySrv, err = StartAgyHookServer(s.ws.Dir.Path, s.leaseID, s.id, secret, s.d.quota, leaseGate, s.gate)
+		agySrv, err = StartAgyHookServer(s.ws.Dir.Path, s.leaseID, instID, secret, s.d.quota, leaseGate, s.gate)
 		if err != nil {
 			return fmt.Errorf("start agy hook IPC: %w", err)
 		}
@@ -156,7 +170,7 @@ func (s *chatSession) ensureAdapterPrepared(ctx context.Context, model string) e
 
 	parser := spec.NewParser()
 	stopTel, telErr := s.adapter.StartTelemetry(ctx, spec, func(sample adapters.TelemetrySample) {
-		_, _ = s.d.quota.ingestAdapterSampleForSession(s.leaseID, s.id, sample)
+		_, _ = s.d.quota.ingestAdapterSampleForSession(s.leaseID, instID, sample)
 		s.emitSampleUsage("", sample)
 	})
 	if telErr != nil {
@@ -166,6 +180,7 @@ func (s *chatSession) ensureAdapterPrepared(ctx context.Context, model string) e
 	s.mu.Lock()
 	s.adapterSecret = secret
 	s.adapterModel = model
+	s.adapterInstID = instID
 	s.adapterSpec = spec
 	s.adapterParser = parser
 	s.agyHook = agySrv
@@ -243,8 +258,22 @@ func (s *chatSession) runAdapterTurn(t *chatTurn, req protocol.TurnRequest) {
 	s.relay.add("user", req.Prompt)
 	s.mu.Unlock()
 
-	if err := s.ensureAdapterPrepared(context.Background(), model); err != nil {
-		failed = fmt.Sprintf("could not prepare %s on the lender: %v", s.adapter.Name(), err)
+	prepCtx, prepCancel := context.WithCancel(context.Background())
+	prepDone := make(chan struct{})
+	go func() {
+		select {
+		case <-s.gate.Done():
+			prepCancel()
+		case <-s.d.stopCh:
+			prepCancel()
+		case <-prepDone:
+		}
+	}()
+	prepErr := s.ensureAdapterPrepared(prepCtx, model)
+	close(prepDone)
+	prepCancel()
+	if prepErr != nil {
+		failed = fmt.Sprintf("could not prepare %s on the lender: %v", s.adapter.Name(), prepErr)
 		return
 	}
 
@@ -262,6 +291,7 @@ func (s *chatSession) runAdapterTurn(t *chatTurn, req protocol.TurnRequest) {
 	spec := s.adapterSpec
 	parser := s.adapterParser
 	secret := s.adapterSecret
+	instID := s.adapterInstID
 	s.mu.Unlock()
 
 	var mcpStream io.ReadWriteCloser
@@ -321,11 +351,11 @@ func (s *chatSession) runAdapterTurn(t *chatTurn, req protocol.TurnRequest) {
 		_ = proc.Kill()
 	}
 
-	var stderr bytes.Buffer
+	stderr := &tailBuffer{max: maxStderrBytes}
 	stderrDone := make(chan struct{})
 	go func() {
 		defer close(stderrDone)
-		_, _ = io.Copy(&stderr, io.LimitReader(proc.Stderr(), 16*1024))
+		_, _ = io.Copy(stderr, proc.Stderr())
 	}()
 
 	handleEvents := func(evs []adapters.ExecEvent) {
@@ -345,7 +375,7 @@ func (s *chatSession) runAdapterTurn(t *chatTurn, req protocol.TurnRequest) {
 				s.send(protocol.TurnEvent{TurnID: t.id, Kind: protocol.TurnToolResult, Tool: ev.ToolName, Text: ev.ToolBrief, IsError: ev.IsError})
 			case adapters.EventUsage:
 				if ev.Sample != nil {
-					_, _ = s.d.quota.ingestAdapterSampleForSession(s.leaseID, s.id, *ev.Sample)
+					_, _ = s.d.quota.ingestAdapterSampleForSession(s.leaseID, instID, *ev.Sample)
 					s.emitSampleUsage(t.id, *ev.Sample)
 				}
 			case adapters.EventError:
@@ -371,8 +401,8 @@ func (s *chatSession) runAdapterTurn(t *chatTurn, req protocol.TurnRequest) {
 		}
 	}
 
-	exitCode, waitErr := proc.Wait()
 	<-stderrDone
+	exitCode, waitErr := proc.Wait()
 	if parser != nil {
 		handleEvents(parser.Finish())
 	}

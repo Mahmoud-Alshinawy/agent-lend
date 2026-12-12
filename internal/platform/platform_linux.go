@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"math"
 	"os"
 	"os/exec"
@@ -107,7 +108,7 @@ func (p *linuxPlatform) approveNotifySend(ctx context.Context, bin string, req A
 		"--action=deny="+req.DenyLabel,
 		"--",
 		req.Title,
-		req.Body,
+		html.EscapeString(req.Body),
 	)
 
 	res := p.run(ctx, bin, args...)
@@ -136,22 +137,16 @@ func (p *linuxPlatform) approveNotifySend(ctx context.Context, bin string, req A
 }
 
 func (p *linuxPlatform) approveKDialog(ctx context.Context, bin string, req ApprovalRequest) (ApprovalResult, bool) {
-	var args []string
-	if req.AllowAlwaysLabel != "" {
-		args = []string{
-			"--title", req.Title,
-			"--yesnocancel", req.Body,
-			"--yes-label", req.ApproveLabel,
-			"--no-label", req.AllowAlwaysLabel,
-			"--cancel-label", req.DenyLabel,
-		}
-	} else {
-		args = []string{
-			"--title", req.Title,
-			"--yesno", req.Body,
-			"--yes-label", req.ApproveLabel,
-			"--no-label", req.DenyLabel,
-		}
+	// kdialog exits 1 both for the second button and for CLI/runtime failures,
+	// so only offer two buttons (Approve / Deny) so exit 1 always fails closed.
+	// Wrap the HTML-escaped body in <qt>...</qt> so Qt never interprets raw HTML
+	// from untrusted commands or lease messages.
+	safeBody := "<qt>" + strings.ReplaceAll(html.EscapeString(req.Body), "\n", "<br>") + "</qt>"
+	args := []string{
+		"--title", req.Title,
+		"--yesno", safeBody,
+		"--yes-label", req.ApproveLabel,
+		"--no-label", req.DenyLabel,
 	}
 
 	res := p.run(ctx, bin, args...)
@@ -167,12 +162,7 @@ func (p *linuxPlatform) approveKDialog(ctx context.Context, bin string, req Appr
 	switch res.exitCode {
 	case 0:
 		return ApprovalResult{Outcome: ApprovedOnce, Backend: "kdialog"}, true
-	case 1:
-		if req.AllowAlwaysLabel != "" {
-			return ApprovalResult{Outcome: ApprovedAlways, Backend: "kdialog"}, true
-		}
-		return ApprovalResult{Outcome: Denied, Backend: "kdialog"}, true
-	case 2:
+	case 1, 2:
 		return ApprovalResult{Outcome: Denied, Backend: "kdialog"}, true
 	default:
 		return ApprovalResult{}, false
@@ -187,6 +177,7 @@ func (p *linuxPlatform) approveZenity(ctx context.Context, bin string, req Appro
 	args := []string{
 		"--question",
 		"--no-markup",
+		"--default-cancel",
 		"--title", req.Title,
 		"--text", req.Body,
 		"--ok-label", req.ApproveLabel,
@@ -229,7 +220,7 @@ func (p *linuxPlatform) Notify(ctx context.Context, n Notification) error {
 		return ErrNoNotificationBackend
 	}
 	urgency := string(n.Urgency)
-	res := p.run(ctx, bin, "--app-name=agent-lend", "--urgency="+urgency, "--", n.Title, n.Body)
+	res := p.run(ctx, bin, "--app-name=agent-lend", "--urgency="+urgency, "--", n.Title, html.EscapeString(n.Body))
 	if res.err != nil {
 		return fmt.Errorf("notify-send failed: %w", res.err)
 	}

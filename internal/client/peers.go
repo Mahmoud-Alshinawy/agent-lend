@@ -38,9 +38,9 @@ func Join(ctx context.Context, ep Endpoints, code, myName, alias string, opts Di
 	if err != nil {
 		return config.Peer{}, err
 	}
-	name := strings.TrimSpace(alias)
+	name := strings.TrimSpace(stripControls(alias))
 	if name == "" {
-		name = stripControls(resp.PeerName)
+		name = strings.TrimSpace(stripControls(resp.PeerName))
 	}
 	if name == "" {
 		name = "lender"

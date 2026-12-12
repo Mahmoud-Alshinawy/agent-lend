@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os/exec"
 	"sync"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -48,49 +49,78 @@ func StartProcessTree(cmd *exec.Cmd) (*ProcessTree, error) {
 		return nil, fmt.Errorf("configure job object: %w", err)
 	}
 
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_SUSPENDED
+
 	if err := cmd.Start(); err != nil {
 		_ = windows.CloseHandle(job)
 		return nil, err
 	}
 
-	const statusPending uint32 = 259 // STILL_ACTIVE
+	pid := uint32(cmd.Process.Pid)
+	fail := func(err error) (*ProcessTree, error) {
+		_ = windows.TerminateJobObject(job, 1)
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		_ = windows.CloseHandle(job)
+		return nil, err
+	}
 
 	procHandle, err := windows.OpenProcess(
-		windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION,
+		windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE,
 		false,
-		uint32(cmd.Process.Pid),
+		pid,
 	)
 	if err != nil {
-		// Fast child process already exited before OpenProcess ran.
-		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
-			_ = windows.CloseHandle(job)
-			return &ProcessTree{cmd: cmd}, nil
-		}
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		_ = windows.CloseHandle(job)
-		return nil, fmt.Errorf("open child process %d: %w", cmd.Process.Pid, err)
+		return fail(fmt.Errorf("open child process %d: %w", pid, err))
 	}
 	assignErr := windows.AssignProcessToJobObject(job, procHandle)
-	if assignErr != nil {
-		var exitCode uint32
-		if getErr := windows.GetExitCodeProcess(procHandle, &exitCode); getErr == nil && exitCode != statusPending {
-			_ = windows.CloseHandle(procHandle)
-			_ = windows.CloseHandle(job)
-			return &ProcessTree{cmd: cmd}, nil
-		}
-		_ = windows.CloseHandle(procHandle)
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		_ = windows.CloseHandle(job)
-		return nil, fmt.Errorf("assign process %d to job object: %w", cmd.Process.Pid, assignErr)
-	}
 	_ = windows.CloseHandle(procHandle)
+	if assignErr != nil {
+		return fail(fmt.Errorf("assign process %d to job object: %w", pid, assignErr))
+	}
+	if err := resumeProcessThreads(pid); err != nil {
+		return fail(fmt.Errorf("resume process %d: %w", pid, err))
+	}
 
 	return &ProcessTree{
 		cmd:   cmd,
 		state: procTreeState{job: job},
 	}, nil
+}
+
+func resumeProcessThreads(pid uint32) error {
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPTHREAD, 0)
+	if err != nil {
+		return fmt.Errorf("snapshot threads: %w", err)
+	}
+	defer func() { _ = windows.CloseHandle(snap) }()
+
+	var entry windows.ThreadEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	if err := windows.Thread32First(snap, &entry); err != nil {
+		return fmt.Errorf("enumerate threads: %w", err)
+	}
+	resumed := 0
+	for {
+		if entry.OwnerProcessID == pid {
+			if th, err := windows.OpenThread(windows.THREAD_SUSPEND_RESUME, false, entry.ThreadID); err == nil {
+				if _, err := windows.ResumeThread(th); err == nil {
+					resumed++
+				}
+				_ = windows.CloseHandle(th)
+			}
+		}
+		if err := windows.Thread32Next(snap, &entry); err != nil {
+			break
+		}
+	}
+	if resumed == 0 {
+		return fmt.Errorf("no suspended thread found for pid %d", pid)
+	}
+	return nil
 }
 
 // Terminate terminates the Job Object and all descendant processes.

@@ -155,6 +155,9 @@ func (s *Server) startCommand(ctx context.Context, _ *mcp.CallToolRequest, in co
 	if err != nil {
 		return nil, nil, err
 	}
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
 	j, err := s.jobs.start(cmdReq, true)
 	if err != nil {
 		return nil, nil, err
@@ -208,6 +211,7 @@ func writeStream(out *strings.Builder, name string, data streamChunk) {
 // polled and torn down when the session ends.
 type jobManager struct {
 	mu      sync.Mutex
+	closed  bool
 	maxJobs int
 	nextID  int
 	jobs    map[string]*job
@@ -220,6 +224,9 @@ func newJobManager(maxJobs int) *jobManager {
 func (m *jobManager) start(req gate.CommandRequest, background bool) (*job, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return nil, errors.New("session closed; cannot start new commands")
+	}
 	running := 0
 	for _, j := range m.jobs {
 		if j.running() {
@@ -277,6 +284,7 @@ func (m *jobManager) remove(id string) {
 
 func (m *jobManager) stopAll() {
 	m.mu.Lock()
+	m.closed = true
 	all := make([]*job, 0, len(m.jobs))
 	for _, j := range m.jobs {
 		all = append(all, j)

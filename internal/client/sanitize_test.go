@@ -22,9 +22,13 @@ func TestSanitizer_Filter(t *testing.T) {
 		{"plain text", "hello\r\nworld", "hello\r\nworld"},
 		{"utf8 text", "héllo ✓ 🚀", "héllo ✓ 🚀"},
 		{"sgr colors", "\x1b[1;38;2;255;0;0mred\x1b[0m", "\x1b[1;38;2;255;0;0mred\x1b[0m"},
-		{"cursor motion", "\x1b[10;5H\x1b[2K\x1b[3A\x1b[?25l", "\x1b[10;5H\x1b[2K\x1b[3A\x1b[?25l"},
-		{"alt screen and bracketed paste", "\x1b[?1049h\x1b[?2004h\x1b[?2026h", "\x1b[?1049h\x1b[?2004h\x1b[?2026h"},
-		{"save restore cursor and charset", "\x1b7\x1b8\x1b(B\x1bM", "\x1b7\x1b8\x1b(B\x1bM"},
+		{"sgr colon subparams", "\x1b[4:3;38:2::255:0:0munder\x1b[0m", "\x1b[4:3;38:2::255:0:0munder\x1b[0m"},
+		{"sgr private or intermediate dropped", "\x1b[?1m\x1b[>4;2m\x1b[1 mhello", "hello"},
+		{"cursor motion dropped", "\x1b[10;5H\x1b[2K\x1b[3A\x1b[?25lok", "ok"},
+		{"alt screen and bracketed paste dropped", "\x1b[?1049h\x1b[?2004h\x1b[?2026hok", "ok"},
+		{"save restore cursor and charset dropped", "\x1b7\x1b8\x1b(B\x1bM\x1bcok", "ok"},
+		{"c0 controls enq so si bs bel dropped", "a\x05\x07\x08\x0e\x0f\x7fb\t\r\nc", "ab\t\r\nc"},
+		{"kitty keyboard and terminal queries dropped", "\x1b[?u\x1b[x\x1b[?1;1;0S\x1b[1;2;3;4;5;6*yok", "ok"},
 		{"osc 52 clipboard write bel", "a\x1b]52;c;ZXZpbA==\x07b", "ab"},
 		{"osc 52 clipboard read st", "a\x1b]52;c;?\x1b\\b", "ab"},
 		{"osc 0 title", "\x1b]0;evil\x07ok", "ok"},
@@ -41,17 +45,18 @@ func TestSanitizer_Filter(t *testing.T) {
 		{"decrqm", "\x1b[?2026$p\x1b[4$pok", "ok"},
 		{"xtwinops", "\x1b[8;100;100t\x1b[21t\x1b[22;0tok", "ok"},
 		{"q with intermediates or private", "\x1b[2 q\x1b[1\"q\x1b[>qok", "ok"},
-		{"decstr kept", "\x1b[!p", "\x1b[!p"},
+		{"decstr dropped", "\x1b[!pok", "ok"},
 		{"decid dropped", "a\x1bZb", "ab"},
-		{"esc z after intermediate kept", "\x1b#Z", "\x1b#Z"},
+		{"esc z after intermediate dropped", "\x1b#Zok", "ok"},
 		{"raw c1 csi dropped", "a\x9b6nb", "a6nb"},
-		{"raw c1 osc dropped", "a\x9d52;c;?\x07b", "a52;c;?\x07b"},
+		{"raw c1 osc dropped", "a\x9d52;c;?\x07b", "a52;c;?b"},
 		{"stray continuation", "a\x80\xbfb", "ab"},
 		{"overlong and surrogate", "a\xc0\xafb\xed\xa0\x80c", "abc"},
 		{"truncated utf8 before esc", "a\xe2\x9c\x1b[1mb", "a\x1b[1mb"},
 		{"can aborts osc", "\x1b]52;c;\x18ok", "ok"},
 		{"esc restarts sequence", "\x1b[12\x1b[1mok", "\x1b[1mok"},
 		{"c0 inside csi executes", "\x1b[1\nm", "\n\x1b[1m"},
+		{"enq inside csi dropped", "\x1b[1\x05m", "\x1b[1m"},
 		{"unterminated osc held", "ok\x1b]52;c;abc", "ok"},
 		{"oversized csi discarded", "\x1b[" + strings.Repeat("1", maxEscapeLen+10) + "mok", "ok"},
 		{"oversized osc 8 discarded", "\x1b]8;;https://" + strings.Repeat("a", maxEscapeLen) + "\x07ok", "ok"},
@@ -101,17 +106,36 @@ func checkSafe(t *testing.T, out []byte) {
 	if !utf8.Valid(out) {
 		t.Fatalf("output is not valid UTF-8: %q", out)
 	}
+	for i := 0; i < len(out); i++ {
+		if b := out[i]; b < 0x20 && b != '\t' && b != '\n' && b != '\r' && b != esc {
+			t.Fatalf("unsafe C0 byte 0x%02x survived: %q", b, out)
+		}
+		if out[i] == 0x7f {
+			t.Fatalf("DEL byte survived: %q", out)
+		}
+	}
 	for i := 0; i+1 < len(out); i++ {
 		if out[i] != esc {
 			continue
 		}
 		switch out[i+1] {
-		case 'P', '_', '^', 'X':
-			t.Fatalf("string introducer ESC %c survived: %q", out[i+1], out)
+		case '[':
+			// Every surviving CSI must be pure SGR ending in 'm'.
+			j := i + 2
+			for j < len(out) && ((out[j] >= '0' && out[j] <= '9') || out[j] == ';' || out[j] == ':') {
+				j++
+			}
+			if j >= len(out) || out[j] != 'm' {
+				t.Fatalf("non-SGR CSI survived: %q", out[i:])
+			}
 		case ']':
 			if !bytes.HasPrefix(out[i+2:], []byte("8;")) {
 				t.Fatalf("non-hyperlink OSC survived: %q", out)
 			}
+		case '\\':
+			// ST terminator of an allowed OSC 8.
+		default:
+			t.Fatalf("non-allowlisted ESC %q survived: %q", out[i+1], out)
 		}
 	}
 	if bytes.Contains(out, []byte("\x1b]52")) {

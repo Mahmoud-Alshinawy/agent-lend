@@ -135,7 +135,11 @@ func TestVerifyPeerCertificate_RejectsEmptyCerts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewClientTLSConfig() error = %v", err)
 	}
-	if err := cfg.VerifyPeerCertificate(nil, nil); !errors.Is(err, ErrNoPeerCertificate) {
-		t.Errorf("VerifyPeerCertificate(nil) = %v, want ErrNoPeerCertificate", err)
+	if err := cfg.VerifyConnection(tls.ConnectionState{}); !errors.Is(err, ErrNoPeerCertificate) {
+		t.Errorf("VerifyConnection(empty) = %v, want ErrNoPeerCertificate", err)
+	}
+	srvCfg := NewServerTLSConfig(cert)
+	if !srvCfg.SessionTicketsDisabled {
+		t.Errorf("expected SessionTicketsDisabled = true on server TLS config")
 	}
 }

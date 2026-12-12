@@ -148,6 +148,10 @@ func NewLauncher(cfg config.LenderConfig, plat platform.Platform, opts ...Launch
 // PrepareLeaseWorkspace creates the ephemeral RAM-backed CLAUDE_CONFIG_DIR for a lease
 // and links/copies `.credentials.json` if present.
 func (l *Launcher) PrepareLeaseWorkspace(leaseID string, private bool) (*LeaseWorkspace, error) {
+	return l.prepareLeaseWorkspaceForAgent(leaseID, private, true)
+}
+
+func (l *Launcher) prepareLeaseWorkspaceForAgent(leaseID string, private, linkClaudeCreds bool) (*LeaseWorkspace, error) {
 	dir, err := l.plat.CreateEphemeralDir("agent-lend-" + sanitizeFilename(leaseID))
 	if err != nil {
 		return nil, fmt.Errorf("create ephemeral lease dir: %w", err)
@@ -156,9 +160,11 @@ func (l *Launcher) PrepareLeaseWorkspace(leaseID string, private bool) (*LeaseWo
 		_ = dir.Cleanup()
 		return nil, fmt.Errorf("mark lease dir owner: %w", err)
 	}
-	if err := l.linkCredentials(dir.Path); err != nil {
-		_ = dir.Cleanup()
-		return nil, err
+	if linkClaudeCreds {
+		if err := l.linkCredentials(dir.Path); err != nil {
+			_ = dir.Cleanup()
+			return nil, err
+		}
 	}
 	return &LeaseWorkspace{
 		LeaseID: leaseID,

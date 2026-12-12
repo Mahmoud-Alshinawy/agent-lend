@@ -73,8 +73,8 @@ func (p *ProcessTree) signal(sig syscall.Signal) error {
 		return nil
 	}
 	p.state.mu.Lock()
+	defer p.state.mu.Unlock()
 	pgid := p.state.pgid
-	p.state.mu.Unlock()
 	if pgid <= 0 {
 		return nil
 	}

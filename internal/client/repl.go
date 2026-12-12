@@ -226,6 +226,7 @@ func (s *session) runREPL(ctx context.Context) error {
 
 	ui := &replUI{s: s}
 	ui.show()
+	resizes := s.t.Resizes(ctx)
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for {
@@ -239,6 +240,14 @@ func (s *session) runREPL(ctx context.Context) error {
 			}
 			s.res.Disconnected = true
 			return ctx.Err()
+		case _, ok := <-resizes:
+			if !ok {
+				resizes = nil
+				continue
+			}
+			if ui.shown {
+				ui.redraw()
+			}
 		case <-tick.C:
 			if s.turnID == "" {
 				ui.refreshBanner()
@@ -328,12 +337,13 @@ func (u *replUI) area() (string, int) {
 	var b strings.Builder
 	rows := 0
 	addLine := func(text string, style string) {
+		clean := stripControls(text)
 		if style != "" {
-			b.WriteString("\x1b[" + style + "m" + text + "\x1b[0m\r\n")
+			b.WriteString("\x1b[" + style + "m" + clean + "\x1b[0m\r\n")
 		} else {
-			b.WriteString(text + "\r\n")
+			b.WriteString(clean + "\r\n")
 		}
-		rows += rowsFor(text, cols)
+		rows += rowsFor(clean, cols)
 	}
 	if u.s.paused != nil {
 		u.banner = pauseLine(u.s.paused, u.s.opts.Now())
@@ -362,9 +372,9 @@ func (u *replUI) area() (string, int) {
 		if i < len(lines)-1 {
 			b.WriteString("\r\n")
 			rows += rowsFor(text, cols)
-		} else {
-			// The cursor sits after the last character; a full row wraps.
-			rows += (utf8.RuneCountInString(text)) / cols
+		} else if n := utf8.RuneCountInString(text); n > 0 {
+			// VT terminals defer wrap at exact column boundary until another glyph arrives.
+			rows += (n - 1) / cols
 		}
 	}
 	return b.String(), rows

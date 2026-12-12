@@ -50,6 +50,7 @@ type app struct {
 	daemon func(*service.DaemonOptions)
 
 	stdin *bufio.Reader
+	ctx   context.Context
 }
 
 func newApp(s streams) *app {
@@ -108,6 +109,7 @@ func run(args []string, s streams) int {
 }
 
 func (a *app) run(ctx context.Context, args []string) int {
+	a.ctx = ctx
 	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
 		a.usage(a.out)
 		return exitOK
@@ -131,7 +133,7 @@ func (a *app) run(ctx context.Context, args []string) int {
 		err := c.run(ctx, a, args[1:])
 		return a.exitCode(ctx, err)
 	}
-	fmt.Fprintf(a.err, "agent-lend: unknown command %q\n", args[0])
+	fmt.Fprintf(a.err, "agent-lend: unknown command %q\n", sanitizeMenuText(args[0]))
 	if sug := suggestCommand(args[0]); sug != "" {
 		fmt.Fprintf(a.err, "\nDid you mean '%s'?\n", sug)
 	}
@@ -192,12 +194,12 @@ func (a *app) exitCode(ctx context.Context, err error) int {
 	case errors.As(err, &es):
 		return es.code
 	case errors.As(err, &ue):
-		fmt.Fprintf(a.err, "agent-lend: %v\n", err)
+		fmt.Fprintf(a.err, "agent-lend: %s\n", sanitizeMenuText(err.Error()))
 		return exitUsage
 	case ctx.Err() != nil:
 		return exitInterrupted
 	}
-	fmt.Fprintf(a.err, "agent-lend: %v\n", err)
+	fmt.Fprintf(a.err, "agent-lend: %s\n", sanitizeMenuText(err.Error()))
 	return exitError
 }
 
@@ -213,26 +215,44 @@ func (a *app) flags(name, args string) *flag.FlagSet {
 }
 
 // parse accepts flags before and after positional arguments, which the
-// standard library alone does not.
+// standard library alone does not, while honoring POSIX "--" termination.
 func parse(fs *flag.FlagSet, args []string) ([]string, error) {
 	var positional []string
-	for {
-		if err := fs.Parse(args); err != nil {
+	for len(args) > 0 {
+		arg := args[0]
+		if arg == "--" {
+			return append(positional, args[1:]...), nil
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			positional = append(positional, arg)
+			args = args[1:]
+			continue
+		}
+		name := strings.TrimPrefix(arg, "-")
+		name = strings.TrimPrefix(name, "-")
+		hasEq := strings.Contains(name, "=")
+		if hasEq {
+			name, _, _ = strings.Cut(name, "=")
+		}
+		take := 1
+		if !hasEq {
+			if f := fs.Lookup(name); f != nil {
+				if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); !ok || !bf.IsBoolFlag() {
+					if len(args) >= 2 {
+						take = 2
+					}
+				}
+			}
+		}
+		if err := fs.Parse(args[:take]); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				return nil, err
 			}
 			return nil, usageError{err.Error()}
 		}
-		args = fs.Args()
-		if len(args) == 0 {
-			return positional, nil
-		}
-		if args[0] == "--" {
-			return append(positional, args[1:]...), nil
-		}
-		positional = append(positional, args[0])
-		args = args[1:]
+		args = args[take:]
 	}
+	return positional, nil
 }
 
 func (a *app) resolvePaths() (config.Paths, error) {

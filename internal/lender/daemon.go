@@ -67,6 +67,7 @@ type Daemon struct {
 
 	mu          sync.Mutex
 	listener    net.Listener
+	starting    bool
 	started     bool
 	stopped     bool
 	stopCh      chan struct{}
@@ -232,28 +233,48 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 // Start binds the TLS 1.3 listener and begins accepting borrower connections.
 func (d *Daemon) Start(ctx context.Context) error {
 	d.mu.Lock()
-	if d.started {
+	if d.started || d.starting {
 		d.mu.Unlock()
 		return errors.New("daemon already started")
 	}
+	if d.stopped {
+		d.mu.Unlock()
+		return errors.New("daemon already stopped")
+	}
+	d.starting = true
+	d.mu.Unlock()
+
 	// Expire leases that ended while the daemon was down, take back the
 	// workspaces of leases still running, then wipe every other workspace
 	// (and its credentials link) a stopped or killed daemon left behind.
-	// Workspaces whose owning daemon is still running are left alone.
+	// Run outside d.mu because CheckTimers (via handleQuotaTransition) and
+	// adoptWorkspaces acquire d.mu.
 	d.quota.CheckTimers()
 	bases := ephemeralBaseDirs(d.plat)
 	d.adoptWorkspaces(bases, time.Now())
 	sweepStaleWorkspaces(bases, time.Now())
+
 	rawLn, err := net.Listen("tcp", d.cfg.ListenAddr)
 	if err != nil {
+		d.mu.Lock()
+		d.starting = false
 		d.mu.Unlock()
 		return fmt.Errorf("listen %s: %w", d.cfg.ListenAddr, err)
 	}
+
+	d.mu.Lock()
+	if d.stopped {
+		d.starting = false
+		d.mu.Unlock()
+		_ = rawLn.Close()
+		return errors.New("daemon stopped during startup")
+	}
 	d.listener = tls.NewListener(rawLn, d.tlsConfig)
+	d.starting = false
 	d.started = true
+	d.wg.Add(2)
 	d.mu.Unlock()
 
-	d.wg.Add(2)
 	go d.acceptLoop()
 	go d.timerLoop()
 
@@ -344,15 +365,15 @@ func (d *Daemon) RevokePeer(peerID, reason string) error {
 }
 
 // lookupLivePeer returns the latest stored peer record (reloading peers.json
-// when available so CLI changes like `peers trust` take effect immediately).
+// when available so CLI changes like `peers trust` or `peers remove` take effect
+// immediately). When peers.json loads cleanly, a deleted peer is not resurrected
+// from stale in-memory state.
 func (d *Daemon) lookupLivePeer(peerID string) (config.Peer, bool) {
 	d.peersMu.RLock()
 	defer d.peersMu.RUnlock()
 	if d.paths.PeersPath() != "" {
 		if fresh, err := config.LoadPeers(d.paths.PeersPath()); err == nil {
-			if p, fok := fresh.GetByID(peerID); fok {
-				return p, true
-			}
+			return fresh.GetByID(peerID)
 		}
 	}
 	return d.peers.GetByID(peerID)
@@ -456,9 +477,11 @@ func (d *Daemon) adoptWorkspaces(bases []string, now time.Time) {
 		if err := writeWorkspaceOwner(path); err != nil {
 			continue
 		}
-		if err := d.launcher.linkCredentials(path); err != nil {
-			d.logf("lease %s: could not link credentials into its workspace: %v", rec.ID, err)
-			continue
+		if isClaudeLease(&rec) {
+			if err := d.launcher.linkCredentials(path); err != nil {
+				d.logf("lease %s: could not link credentials into its workspace: %v", rec.ID, err)
+				continue
+			}
 		}
 		d.mu.Lock()
 		if _, exists := d.workspaces[rec.ID]; !exists {
@@ -627,6 +650,9 @@ func (d *Daemon) resetLeaseGate(leaseID string) {
 }
 
 func (d *Daemon) getOrCreateLeaseWorkspace(lease LeaseRecord) (*LeaseWorkspace, error) {
+	if cur, ok := d.quota.GetLease(lease.ID); !ok || cur.IsTerminal() {
+		return nil, errors.New("lease has ended")
+	}
 	d.mu.Lock()
 	if ws, ok := d.workspaces[lease.ID]; ok {
 		d.mu.Unlock()
@@ -634,7 +660,7 @@ func (d *Daemon) getOrCreateLeaseWorkspace(lease LeaseRecord) (*LeaseWorkspace, 
 	}
 	d.mu.Unlock()
 
-	ws, err := d.launcher.PrepareLeaseWorkspace(lease.ID, lease.Private)
+	ws, err := d.launcher.prepareLeaseWorkspaceForAgent(lease.ID, lease.Private, isClaudeLease(&lease))
 	if err != nil {
 		return nil, err
 	}
@@ -645,6 +671,11 @@ func (d *Daemon) getOrCreateLeaseWorkspace(lease LeaseRecord) (*LeaseWorkspace, 
 		d.mu.Unlock()
 		_ = ws.Cleanup()
 		return nil, errors.New("lender daemon is shutting down")
+	}
+	if cur, ok := d.quota.GetLease(lease.ID); !ok || cur.IsTerminal() {
+		d.mu.Unlock()
+		_ = ws.Cleanup()
+		return nil, errors.New("lease has ended")
 	}
 	if existing, ok := d.workspaces[lease.ID]; ok {
 		d.mu.Unlock()
@@ -811,7 +842,8 @@ func (d *Daemon) unregisterPeerConn(peerID string, pc *peerConn) {
 }
 
 // verifyPeerToken derives the authenticated peer strictly from the bearer token hash
-// in PeerStore (never trusting client-claimed names).
+// in PeerStore (never trusting client-claimed names). Reloads peers.json when
+// available so out-of-band CLI revocations take effect immediately.
 func (d *Daemon) verifyPeerToken(req protocol.AuthRequest) (config.Peer, bool) {
 	if req.Token == "" {
 		return config.Peer{}, false
@@ -819,7 +851,13 @@ func (d *Daemon) verifyPeerToken(req protocol.AuthRequest) (config.Peer, bool) {
 	d.peersMu.RLock()
 	defer d.peersMu.RUnlock()
 
-	for _, p := range d.peers.Peers {
+	store := d.peers
+	if d.paths.PeersPath() != "" {
+		if fresh, err := config.LoadPeers(d.paths.PeersPath()); err == nil {
+			store = fresh
+		}
+	}
+	for _, p := range store.Peers {
 		if p.Revoked || p.Role != config.RoleBorrower || p.TokenHash == "" {
 			continue
 		}
@@ -868,11 +906,11 @@ func (d *Daemon) addPairedPeer(name, spki string, endpoints protocol.EndpointInf
 func (d *Daemon) touchPeerLastSeen(peerID string) {
 	_ = d.upsertPeer(func(fresh *config.PeerStore) (config.Peer, bool) {
 		p, ok := fresh.GetByID(peerID)
-		if !ok {
-			p, ok = d.peers.GetByID(peerID)
+		if !ok || p.Revoked {
+			return config.Peer{}, false
 		}
 		p.LastSeenAt = time.Now().UTC()
-		return p, ok
+		return p, true
 	})
 }
 

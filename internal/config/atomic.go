@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"time"
 )
 
 const (
@@ -51,7 +52,7 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 		return fmt.Errorf("close temp file: %w", err)
 	}
 
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := renameAtomic(tmpPath, path); err != nil {
 		return fmt.Errorf("rename temp file to %q: %w", path, err)
 	}
 	cleanup = false
@@ -64,6 +65,22 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 		}
 	}
 	return nil
+}
+
+// renameAtomic retries briefly on Windows where concurrent readers without
+// FILE_SHARE_DELETE or antivirus scans can transiently block os.Rename.
+func renameAtomic(src, dst string) error {
+	err := os.Rename(src, dst)
+	if err == nil || runtime.GOOS != "windows" {
+		return err
+	}
+	for i := 0; i < 8; i++ {
+		time.Sleep(time.Duration(i+1) * 10 * time.Millisecond)
+		if err = os.Rename(src, dst); err == nil {
+			return nil
+		}
+	}
+	return err
 }
 
 // WriteSecretFileAtomic writes data atomically with 0600 permissions.

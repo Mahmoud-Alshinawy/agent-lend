@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"strings"
 	"sync"
@@ -327,20 +328,23 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 	pc.daemon.quota.CheckTimers()
 	snap := pc.daemon.quota.Snapshot()
 
-	// Determine requested duration bounded by lender config.
+	// Determine requested duration bounded by lender config. Clamp in float64
+	// before converting to time.Duration so huge values cannot overflow int64.
 	dur := pc.daemon.cfg.DefaultLeaseDuration.Duration
-	if req.MaxHours > 0 {
-		requested := time.Duration(req.MaxHours * float64(time.Hour))
-		if requested < dur || dur == 0 {
+	maxDur := pc.daemon.cfg.MaxLeaseDuration.Duration
+	if req.MaxHours > 0 && !math.IsNaN(req.MaxHours) && !math.IsInf(req.MaxHours, 0) {
+		maxHours := maxDur.Hours()
+		hours := req.MaxHours
+		if maxHours > 0 && hours > maxHours {
+			hours = maxHours
+		}
+		requested := time.Duration(hours * float64(time.Hour))
+		if requested > 0 {
 			dur = requested
-		} else if requested <= pc.daemon.cfg.MaxLeaseDuration.Duration {
-			dur = requested
-		} else {
-			dur = pc.daemon.cfg.MaxLeaseDuration.Duration
 		}
 	}
-	if dur > pc.daemon.cfg.MaxLeaseDuration.Duration {
-		dur = pc.daemon.cfg.MaxLeaseDuration.Duration
+	if maxDur > 0 && dur > maxDur {
+		dur = maxDur
 	}
 
 	agent := strings.ToLower(strings.TrimSpace(req.Agent))
@@ -351,6 +355,15 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 	var ad adapters.Adapter
 	var reading UsageReading
 	if agent == "claude" {
+		if req.MaxTokens > 0 {
+			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
+				RequestID: req.RequestID,
+				Agent:     agent,
+				Approved:  false,
+				Reason:    "claude does not support --tokens caps (use --5h, --weekly, --usd, --turns, or --hours)",
+			})
+			return
+		}
 		// Refuse, without a popup, a lease that would start inside the reserve.
 		reading = pc.daemon.currentUsage(pc.closeCh)
 		if reason, resetsAt := pc.daemon.quota.noQuotaReason(reading); reason != "" {
@@ -376,25 +389,26 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 			return
 		}
 		agent = ad.Name()
+		if agent == "opencode" {
+			req.Provider = canonicalOpenCodeProvider(pc.daemon.cfg.AllowedOpenCodeProviders, req.Provider)
+		}
+	}
+
+	livePeer, peerOK := pc.daemon.lookupLivePeer(pc.peer.ID)
+	if !peerOK || livePeer.Revoked {
+		_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
+			RequestID: req.RequestID,
+			Approved:  false,
+			Reason:    "peer access has been revoked",
+		})
+		return
 	}
 
 	approved := pc.daemon.cfg.AutoApproveTrusted
 	autoApprovedByPolicy := false
-	if !approved {
-		if livePeer, ok := pc.daemon.lookupLivePeer(pc.peer.ID); ok {
-			if livePeer.Revoked {
-				_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
-					RequestID: req.RequestID,
-					Approved:  false,
-					Reason:    "peer access has been revoked",
-				})
-				return
-			}
-			if livePeer.AutoApprove.Allows(agent, ad != nil && ad.Experimental(), req.AllowRollover, dur, req.FiveHourPct, req.WeeklyPct, req.MaxUSD, req.MaxTurns) {
-				approved = true
-				autoApprovedByPolicy = true
-			}
-		}
+	if !approved && livePeer.AutoApprove.Allows(agent, ad != nil && ad.Experimental(), req.AllowRollover, dur, req.FiveHourPct, req.WeeklyPct, req.MaxUSD, req.MaxTurns) {
+		approved = true
+		autoApprovedByPolicy = true
 	}
 	denyReason := ""
 
@@ -432,6 +446,17 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 			RequestID: req.RequestID,
 			Approved:  false,
 			Reason:    denyReason,
+		})
+		return
+	}
+
+	// Re-check peer revocation and connection liveness after any blocking popup
+	// so a concurrent RevokePeer cannot miss a newly created lease.
+	if livePeer, ok := pc.daemon.lookupLivePeer(pc.peer.ID); !ok || livePeer.Revoked || pc.isClosed() {
+		_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
+			RequestID: req.RequestID,
+			Approved:  false,
+			Reason:    "peer access has been revoked",
 		})
 		return
 	}

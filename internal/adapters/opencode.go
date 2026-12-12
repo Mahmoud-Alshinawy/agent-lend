@@ -169,7 +169,7 @@ func (o *OpenCode) Prepare(ctx context.Context, opts PrepareOpts) (*LaunchSpec, 
 
 	drop := func(name string) bool {
 		_, isXDG := xdgDirs[name]
-		return isXDG || name == "HOME" || name == "USERPROFILE" || strings.HasPrefix(name, "OPENCODE_") || isAgentLendVar(name)
+		return isXDG || name == "HOME" || name == "USERPROFILE" || strings.HasPrefix(name, "OPENCODE_") || isAgentLendVar(name) || isThirdPartyAPIKeyVar(name)
 	}
 	// HOME is redirected because OpenCode reads ~/.claude/CLAUDE.md and other
 	// home-dir files. The DISABLE variables stop the Claude Code
@@ -211,8 +211,14 @@ func (o *OpenCode) Prepare(ctx context.Context, opts PrepareOpts) (*LaunchSpec, 
 	}
 
 	model := opts.Model
-	if model != "" && !strings.Contains(model, "/") {
-		model = provider + "/" + model
+	if model != "" {
+		if prefix, _, hasSlash := strings.Cut(model, "/"); hasSlash {
+			if !strings.EqualFold(prefix, provider) {
+				return nil, fmt.Errorf("opencode model %q does not match allowed provider %q", model, provider)
+			}
+		} else {
+			model = provider + "/" + model
+		}
 	}
 	var once sync.Once
 	var cleanupErr error
@@ -644,4 +650,43 @@ func (p *opencodeParser) Finish() []ExecEvent {
 	p.inTurn = false
 	p.announced = nil
 	return []ExecEvent{{Kind: EventTurnEnd, SessionID: p.sessionID}}
+}
+
+// isThirdPartyAPIKeyVar reports whether an environment variable looks like an
+// LLM or cloud provider credential inherited from the lender's shell that
+// OpenCode could silently pick up outside the approved provider integration.
+func isThirdPartyAPIKeyVar(name string) bool {
+	u := strings.ToUpper(name)
+	if strings.HasSuffix(u, "_API_KEY") || strings.HasSuffix(u, "_ACCESS_KEY") || strings.HasSuffix(u, "_SECRET_KEY") {
+		return true
+	}
+	for _, prefix := range []string{
+		"ANTHROPIC_",
+		"OPENAI_",
+		"GEMINI_",
+		"GOOGLE_AI_",
+		"GOOGLE_API_",
+		"GOOGLE_GENERATIVE_",
+		"GOOGLE_APPLICATION_CREDENTIALS",
+		"OPENROUTER_",
+		"AZURE_OPENAI_",
+		"AWS_",
+		"XAI_",
+		"GROQ_",
+		"DEEPSEEK_",
+		"MISTRAL_",
+		"COHERE_",
+		"TOGETHER_",
+		"FIREWORKS_",
+		"PERPLEXITY_",
+		"CEREBRAS_",
+		"SAMBANOVA_",
+		"BEDROCK_",
+		"VERTEX_",
+	} {
+		if strings.HasPrefix(u, prefix) {
+			return true
+		}
+	}
+	return false
 }

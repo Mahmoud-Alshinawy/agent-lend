@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 )
@@ -52,10 +53,17 @@ type AutoApprovePolicy struct {
 	AllowedAgents  []string `json:"allowed_agents,omitempty"`
 }
 
+func invalidFloat(v float64) bool {
+	return math.IsNaN(v) || math.IsInf(v, 0)
+}
+
 // Validate checks AutoApprovePolicy bounds.
 func (p *AutoApprovePolicy) Validate() error {
 	if p == nil {
 		return nil
+	}
+	if invalidFloat(p.MaxHours) || invalidFloat(p.MaxFiveHourPct) || invalidFloat(p.MaxWeeklyPct) || invalidFloat(p.MaxUSD) {
+		return errors.New("auto_approve limits must be finite numbers")
 	}
 	if p.MaxHours < 0 || p.MaxUSD < 0 || p.MaxTurns < 0 {
 		return errors.New("auto_approve limits must not be negative")
@@ -77,9 +85,14 @@ func (p *AutoApprovePolicy) Allows(agent string, experimental, allowRollover boo
 	if p == nil || !p.Enabled || allowRollover {
 		return false
 	}
+	if p.Validate() != nil || dur <= 0 || invalidFloat(fiveHourPct) || invalidFloat(weeklyPct) || invalidFloat(maxUSD) {
+		return false
+	}
 	agent = strings.ToLower(strings.TrimSpace(agent))
 	if agent == "" {
 		agent = "claude"
+	} else if agent == "antigravity" {
+		agent = "agy"
 	}
 	if len(p.AllowedAgents) > 0 {
 		matched := false
@@ -99,19 +112,19 @@ func (p *AutoApprovePolicy) Allows(agent string, experimental, allowRollover boo
 	} else if experimental {
 		return false
 	}
-	if p.MaxHours > 0 && dur.Hours() > p.MaxHours+1e-9 {
+	if p.MaxHours > 0 && !(dur.Hours() > 0 && dur.Hours() <= p.MaxHours+1e-9) {
 		return false
 	}
-	if p.MaxFiveHourPct > 0 && (fiveHourPct <= 0 || fiveHourPct > p.MaxFiveHourPct+1e-9) {
+	if p.MaxFiveHourPct > 0 && !(fiveHourPct > 0 && fiveHourPct <= p.MaxFiveHourPct+1e-9) {
 		return false
 	}
-	if p.MaxWeeklyPct > 0 && (weeklyPct <= 0 || weeklyPct > p.MaxWeeklyPct+1e-9) {
+	if p.MaxWeeklyPct > 0 && !(weeklyPct > 0 && weeklyPct <= p.MaxWeeklyPct+1e-9) {
 		return false
 	}
-	if p.MaxUSD > 0 && (maxUSD <= 0 || maxUSD > p.MaxUSD+1e-9) {
+	if p.MaxUSD > 0 && !(maxUSD > 0 && maxUSD <= p.MaxUSD+1e-9) {
 		return false
 	}
-	if p.MaxTurns > 0 && (maxTurns <= 0 || maxTurns > p.MaxTurns) {
+	if p.MaxTurns > 0 && !(maxTurns > 0 && maxTurns <= p.MaxTurns) {
 		return false
 	}
 	return true
@@ -181,10 +194,15 @@ func LoadPeers(path string) (*PeerStore, error) {
 	if store.Peers == nil {
 		store.Peers = []Peer{}
 	}
+	seen := make(map[string]struct{}, len(store.Peers))
 	for i, p := range store.Peers {
 		if err := p.Validate(); err != nil {
 			return nil, fmt.Errorf("invalid peer at index %d: %w", i, err)
 		}
+		if _, dup := seen[p.ID]; dup {
+			return nil, fmt.Errorf("duplicate peer id %q at index %d", p.ID, i)
+		}
+		seen[p.ID] = struct{}{}
 	}
 	return store, nil
 }
@@ -197,10 +215,15 @@ func SavePeers(path string, store *PeerStore) error {
 	if store.Version == 0 {
 		store.Version = PeersSchemaVersion
 	}
+	seen := make(map[string]struct{}, len(store.Peers))
 	for i, p := range store.Peers {
 		if err := p.Validate(); err != nil {
 			return fmt.Errorf("invalid peer at index %d: %w", i, err)
 		}
+		if _, dup := seen[p.ID]; dup {
+			return fmt.Errorf("duplicate peer id %q at index %d", p.ID, i)
+		}
+		seen[p.ID] = struct{}{}
 	}
 	return WriteJSONAtomic(path, store)
 }
@@ -225,13 +248,14 @@ func (s *PeerStore) GetByName(name string) (Peer, bool) {
 	return Peer{}, false
 }
 
-// GetBySPKI finds a peer by exact SPKI pin.
+// GetBySPKI finds a peer by case-insensitive SPKI pin.
 func (s *PeerStore) GetBySPKI(pin string) (Peer, bool) {
+	pin = strings.TrimSpace(pin)
 	if pin == "" {
 		return Peer{}, false
 	}
 	for _, p := range s.Peers {
-		if p.SPKIPin == pin {
+		if strings.EqualFold(strings.TrimSpace(p.SPKIPin), pin) {
 			return p, true
 		}
 	}

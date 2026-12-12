@@ -201,9 +201,13 @@ func (s *Server) grepRipgrep(ctx context.Context, rg string, rp gate.ResolvedPat
 	if in.Glob != "" {
 		args = append(args, "--glob", in.Glob)
 	}
+	globFlag := "--glob"
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		globFlag = "--iglob"
+	}
 	for _, denied := range s.gate.SensitivePaths() {
 		if rel, ok := relativeUnder(rp.AbsPath, denied); ok {
-			args = append(args, "--glob", "!"+rel, "--glob", "!"+rel+"/**")
+			args = append(args, globFlag, "!"+rel, globFlag, "!"+rel+"/**")
 		}
 	}
 	args = append(args, "--regexp", in.Pattern, "--", ".")

@@ -370,7 +370,7 @@ func (s *session) handleHandoff(env protocol.Envelope) {
 
 // pauseLine renders the pause notice with a countdown to resets_at.
 func pauseLine(ev *protocol.TurnEvent, now time.Time) string {
-	reason := ev.Text
+	reason := strings.TrimSpace(stripControls(ev.Text))
 	if reason == "" {
 		reason = "the 5-hour quota is used up"
 	}
@@ -598,6 +598,20 @@ func (s *session) runExec(ctx context.Context) error {
 				default:
 					if s.renderTurnEvent(ev) {
 						if waiting {
+							if s.paused == nil {
+								// TurnResumed already arrived while we were waiting for TurnEnd.
+								waiting = false
+								next := continuePrompt
+								if !progressed {
+									next = prompt
+								}
+								id, err := s.ch.startTurn(next)
+								if err != nil {
+									return err
+								}
+								s.turnID = id
+								s.turnFailed = false
+							}
 							continue
 						}
 						if s.turnFailed {

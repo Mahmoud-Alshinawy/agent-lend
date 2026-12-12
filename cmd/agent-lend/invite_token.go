@@ -45,11 +45,7 @@ func isInviteToken(s string) bool {
 // extractInviteToken pulls an alend1:... token from either a bare token or a
 // pasted command like "agent-lend join alend1:...".
 func extractInviteToken(s string) string {
-	s = strings.TrimSpace(s)
-	if strings.HasPrefix(s, inviteTokenPrefix) {
-		return s
-	}
-	for _, field := range strings.Fields(s) {
+	for _, field := range strings.Fields(strings.TrimSpace(s)) {
 		cleaned := strings.Trim(field, `"'`)
 		if strings.HasPrefix(cleaned, inviteTokenPrefix) {
 			return cleaned

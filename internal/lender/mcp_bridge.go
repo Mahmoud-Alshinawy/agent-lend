@@ -87,6 +87,9 @@ type MCPBridgeServer struct {
 	remoteWriteMu sync.Mutex
 	localWriteMu  sync.Mutex
 
+	activeMu   sync.Mutex
+	activeConn net.Conn
+
 	inFlightMu sync.Mutex
 	inFlight   map[string]json.RawMessage
 
@@ -158,6 +161,11 @@ func (s *MCPBridgeServer) Close() error {
 			_ = dl.SetReadDeadline(time.Now())
 		}
 		_ = s.remote.Close()
+		s.activeMu.Lock()
+		if s.activeConn != nil {
+			_ = s.activeConn.Close()
+		}
+		s.activeMu.Unlock()
 		s.wg.Wait()
 	})
 	return err
@@ -219,12 +227,31 @@ func (s *MCPBridgeServer) acceptLoop() {
 }
 
 func (s *MCPBridgeServer) bridgeConn(local net.Conn, localReader *bufio.Reader) {
+	s.activeMu.Lock()
+	select {
+	case <-s.closedCh:
+		s.activeMu.Unlock()
+		_ = local.Close()
+		return
+	default:
+		s.activeConn = local
+	}
+	s.activeMu.Unlock()
+	defer func() {
+		s.activeMu.Lock()
+		if s.activeConn == local {
+			s.activeConn = nil
+		}
+		s.activeMu.Unlock()
+	}()
+
 	var pumpWG sync.WaitGroup
 	pumpWG.Add(2)
 
 	// Remote (borrower MCP server) -> Local (Claude)
 	go func() {
 		defer pumpWG.Done()
+		defer func() { _ = local.Close() }()
 		scanner := newLineScanner(s.remote)
 		for scanner.Scan() {
 			line := scanner.Bytes()
@@ -246,24 +273,29 @@ func (s *MCPBridgeServer) bridgeConn(local net.Conn, localReader *bufio.Reader) 
 		scanner := newLineScanner(localReader)
 		for scanner.Scan() {
 			line := scanner.Bytes()
-			var probe rpcProbe
-			if err := json.Unmarshal(line, &probe); err == nil && probe.Method == "tools/call" {
-				if tripped, reason := s.isTripped(); tripped {
-					// Only reply with a JSON-RPC error if the request carries an id.
-					// Never reply to notifications (missing/null id).
-					if hasRPCID(probe.ID) {
-						errResp, mErr := marshalCutoffError(probe.ID, reason)
-						if mErr == nil {
-							_ = s.writeLocalLine(local, errResp)
-						}
-					}
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 && trimmed[0] == '[' {
+				if tripped, _ := s.isTripped(); tripped {
 					continue
 				}
+			}
+			var probe rpcProbe
+			if err := json.Unmarshal(trimmed, &probe); err == nil && probe.Method == "tools/call" {
 				if hasRPCID(probe.ID) {
 					idCopy := append(json.RawMessage(nil), bytes.TrimSpace(probe.ID)...)
+					key := rpcIDKey(idCopy)
 					s.inFlightMu.Lock()
-					s.inFlight[rpcIDKey(idCopy)] = idCopy
+					if tripped, reason := s.isTripped(); tripped {
+						s.inFlightMu.Unlock()
+						if errResp, mErr := marshalCutoffError(probe.ID, reason); mErr == nil {
+							_ = s.writeLocalLine(local, errResp)
+						}
+						continue
+					}
+					s.inFlight[key] = idCopy
 					s.inFlightMu.Unlock()
+				} else if tripped, _ := s.isTripped(); tripped {
+					continue
 				}
 			}
 			if err := s.writeRemoteLine(line); err != nil {

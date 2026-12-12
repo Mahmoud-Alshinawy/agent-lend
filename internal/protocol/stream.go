@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/hashicorp/yamux"
 )
+
+const streamHeaderReadTimeout = 10 * time.Second
 
 const (
 	ProtocolVersion uint8 = 1
@@ -138,16 +141,19 @@ func OpenTypedStream(sess *yamux.Session, h StreamHeader) (*yamux.Stream, error)
 	return stream, nil
 }
 
-// AcceptTypedStream accepts a Yamux stream and reads its StreamHeader.
+// AcceptTypedStream accepts a Yamux stream and reads its StreamHeader with a
+// bounded read deadline so a stalled peer cannot wedge the accept loop.
 func AcceptTypedStream(sess *yamux.Session) (*yamux.Stream, StreamHeader, error) {
 	stream, err := sess.AcceptStream()
 	if err != nil {
 		return nil, StreamHeader{}, err
 	}
+	_ = stream.SetReadDeadline(time.Now().Add(streamHeaderReadTimeout))
 	hdr, err := ReadStreamHeader(stream)
 	if err != nil {
 		_ = stream.Close()
 		return nil, StreamHeader{}, err
 	}
+	_ = stream.SetReadDeadline(time.Time{})
 	return stream, hdr, nil
 }

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/agent-lend/agent-lend/internal/config"
 )
@@ -39,6 +40,8 @@ type ResolvedPath struct {
 }
 
 type fsPolicy struct {
+	mu         sync.RWMutex
+	closed     bool
 	projectDir string
 	goos       string
 	roots      []rootEntry
@@ -114,6 +117,9 @@ func newFSPolicy(projectDir string, allowDirs []string, homeDir string, appPaths
 }
 
 func (p *fsPolicy) Close() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.closed = true
 	var errs []error
 	for i := range p.roots {
 		if p.roots[i].root != nil {
@@ -234,8 +240,17 @@ func (p *fsPolicy) matchesDenyList(absPath string) bool {
 }
 
 func (p *fsPolicy) matchRoot(absPath string) (rootEntry, string, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.closed {
+		return rootEntry{}, "", false
+	}
 	norm := normalizeForCompare(absPath, p.goos)
+	slashed := filepath.ToSlash(filepath.Clean(absPath))
 	for _, entry := range p.roots {
+		if entry.root == nil {
+			continue
+		}
 		if norm == entry.normKey {
 			return entry, ".", true
 		}
@@ -245,10 +260,16 @@ func (p *fsPolicy) matchRoot(absPath string) (rootEntry, string, bool) {
 		}
 		if strings.HasPrefix(norm, prefix) {
 			rel, err := filepath.Rel(entry.absPath, absPath)
-			if err != nil {
-				continue
+			if err == nil {
+				rel = filepath.ToSlash(filepath.Clean(rel))
 			}
-			rel = filepath.ToSlash(filepath.Clean(rel))
+			if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+				if len(slashed) > len(prefix) && normalizeForCompare(slashed[:len(prefix)], p.goos) == prefix {
+					rel = filepath.ToSlash(filepath.Clean(slashed[len(prefix):]))
+				} else {
+					continue
+				}
+			}
 			if rel == ".." || strings.HasPrefix(rel, "../") {
 				continue
 			}
@@ -355,6 +376,7 @@ func buildDenyList(homeDir string, appPaths config.Paths, goos string) []string 
 			".bash_profile",
 			".zprofile",
 			".claude",
+			".claude.json",
 			".aws",
 			".kube",
 			filepath.Join(".docker", "config.json"),
