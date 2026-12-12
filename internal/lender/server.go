@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"io"
 	"math"
 	"net"
@@ -361,6 +362,18 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 	}
 
 	policy := pc.daemon.policyConfig()
+	proxyMode := req.Mode == protocol.ModeProxy
+	if proxyMode {
+		if reason := proxyLeaseProblem(agent, req); reason != "" {
+			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
+				RequestID: req.RequestID,
+				Agent:     agent,
+				Approved:  false,
+				Reason:    reason,
+			})
+			return
+		}
+	}
 	var ad adapters.Adapter
 	var reading UsageReading
 	var leaseModel string // agy: the model sessions run when they name none
@@ -384,7 +397,13 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 			return
 		}
 		// Refuse, without a popup, a lease that would start inside the reserve.
-		reading = pc.daemon.currentUsage(pc.closeCh)
+		if proxyMode {
+			// Proxy mode runs nothing on the lender, not even a probe: the
+			// first proxied response carries the windows.
+			reading = pc.daemon.quota.Reading(freshReadingAge)
+		} else {
+			reading = pc.daemon.currentUsage(pc.closeCh)
+		}
 		if reason, resetsAt := pc.daemon.quota.noQuotaReason(reading); reason != "" {
 			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
 				RequestID: req.RequestID,
@@ -427,6 +446,17 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		}
 		if agent == "opencode" {
 			req.Provider = canonicalOpenCodeProvider(policy.AllowedOpenCodeProviders, req.Provider)
+			if proxyMode {
+				if _, err := apiproxy.OpenCodeUpstream(req.Provider, policy.OpenCodeProviderEndpoints); err != nil {
+					_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
+						RequestID: req.RequestID,
+						Agent:     agent,
+						Approved:  false,
+						Reason:    err.Error() + " (or use --chat)",
+					})
+					return
+				}
+			}
 		}
 	}
 
@@ -521,6 +551,7 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		MaxTokens:      req.MaxTokens,
 		AllowRollover:  req.AllowRollover,
 		Private:        req.Private,
+		Mode:           leaseMode(proxyMode),
 		ExpiresAt:      &expiresAt,
 	})
 	if err != nil {
@@ -532,7 +563,9 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		return
 	}
 
-	if _, err := pc.daemon.getOrCreateLeaseWorkspace(rec); err != nil {
+	if proxyMode {
+		// No workspace: nothing of the borrower's runs here.
+	} else if _, err := pc.daemon.getOrCreateLeaseWorkspace(rec); err != nil {
 		_, _ = pc.daemon.quota.RevokeLease(rec.ID, "failed to prepare lease workspace")
 		_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
 			RequestID: req.RequestID,
@@ -558,6 +591,7 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		ResetsAt:               resetsAt,
 		AllowedModels:          pc.daemon.cfg.AllowedModels,
 		Model:                  rec.Model,
+		Mode:                   leaseMode(proxyMode),
 	})
 	if autoApprovedByPolicy && pc.daemon.plat != nil {
 		peerName, leaseAgent, leaseDur := pc.peer.Name, rec.Agent, dur
@@ -610,7 +644,11 @@ func (pc *peerConn) handleLeaseStatus(env protocol.Envelope) {
 		})
 		return
 	}
-	_ = pc.codec.WriteMessage(protocol.MsgLeaseStatus, env.ID, pc.daemon.leaseStatus(rec))
+	st := pc.daemon.leaseStatus(rec)
+	if rec.Mode == protocol.ModeProxy {
+		st = pc.daemon.proxyLeaseStatus(rec)
+	}
+	_ = pc.codec.WriteMessage(protocol.MsgLeaseStatus, env.ID, st)
 }
 
 func (pc *peerConn) rejectOpen(env protocol.Envelope, sessionID, reason string) {
@@ -649,6 +687,10 @@ func (pc *peerConn) handleSessionOpen(env protocol.Envelope) {
 	}
 	if rec.State != protocol.LeaseActive && rec.State != protocol.LeasePaused {
 		pc.rejectOpen(env, req.SessionID, fmt.Sprintf("lease is %s", rec.State))
+		return
+	}
+	if rec.Mode == protocol.ModeProxy {
+		pc.rejectOpen(env, req.SessionID, "this is a proxy-mode lease; run `agent-lend use` (or request a new lease with --chat)")
 		return
 	}
 	if req.Model != "" && !pc.daemon.launcher.isModelAllowed(req.Model) {
@@ -780,6 +822,16 @@ func (pc *peerConn) acceptDataStreams() {
 			if s == nil || !s.attach(stream) {
 				_ = stream.Close()
 			}
+		case protocol.StreamAPI:
+			if pc.daemon.proxy == nil {
+				_ = stream.Close()
+				continue
+			}
+			pc.daemon.wg.Add(1)
+			go func(st net.Conn, leaseID string) {
+				defer pc.daemon.wg.Done()
+				pc.daemon.proxy.handleStream(pc, st, leaseID)
+			}(stream, hdr.SessionID)
 		case protocol.StreamMCP:
 			sid, turnID, ok := strings.Cut(hdr.SessionID, "/")
 			s := pc.session(sid)
@@ -818,6 +870,9 @@ func buildApprovalPopup(peerName, agent string, experimental bool, req protocol.
 		fmt.Fprintf(&b, "Agent: %s (provider: %s)\n", agent, req.Provider)
 	} else {
 		fmt.Fprintf(&b, "Agent: %s\n", agent)
+	}
+	if req.Mode == protocol.ModeProxy {
+		b.WriteString("Mode: proxy (the borrower runs the agent on their machine; only API calls use your login)\n")
 	}
 	if experimental {
 		b.WriteString("WARNING: EXPERIMENTAL agent — tool lockdown is hook-enforced, not flag-verified.\n")
@@ -863,4 +918,27 @@ func buildApprovalPopup(peerName, agent string, experimental bool, req protocol.
 		DenyLabel:    "Deny",
 		Timeout:      timeout,
 	}
+}
+
+func leaseMode(proxy bool) string {
+	if proxy {
+		return protocol.ModeProxy
+	}
+	return ""
+}
+
+// proxyLeaseProblem refuses proxy-mode requests the proxy can't honour.
+func proxyLeaseProblem(agent string, req protocol.LeaseRequest) string {
+	switch agent {
+	case "claude", "codex", "opencode":
+	default:
+		return agent + " can't be lent in proxy mode; use `agent-lend use " + agent + " --chat`"
+	}
+	if req.MaxUSD > 0 {
+		return "--usd caps aren't supported in proxy mode (use --5h, --weekly or --tokens)"
+	}
+	if req.MaxTurns > 0 {
+		return "--turns caps aren't supported in proxy mode: a turn is many API requests (use --5h, --weekly or --tokens)"
+	}
+	return ""
 }

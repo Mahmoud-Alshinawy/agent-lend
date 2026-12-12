@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,6 +43,10 @@ type DaemonOptions struct {
 	HandshakeTimeout time.Duration
 	MaxUnauthConns   int
 	TimerInterval    time.Duration
+	// ProxyTransport replaces the proxy-mode upstream transport. Tests only:
+	// the upstream host is fixed in code, so a test transport is the only
+	// way to reach a fake upstream.
+	ProxyTransport http.RoundTripper
 	// Logger receives operational notices (adopted workspaces, outdated
 	// clients, login failures). Nil discards them.
 	Logger *log.Logger
@@ -87,6 +92,7 @@ type Daemon struct {
 	wg             sync.WaitGroup
 
 	logger        *log.Logger
+	proxy         *apiProxy
 	conversations *conversationStore
 	probeMu       sync.Mutex
 
@@ -246,6 +252,7 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 		return nil, fmt.Errorf("init quota engine: %w", err)
 	}
 	d.quota = quota
+	d.proxy = newAPIProxy(d, opts.ProxyTransport)
 
 	return d, nil
 }
@@ -590,6 +597,10 @@ func (d *Daemon) handleQuotaTransition(tr QuotaTransition) {
 		})
 	case protocol.LeaseRevoked, protocol.LeaseExpired, protocol.LeaseReleased:
 		d.tripLeaseGate(tr.LeaseID, tr.Reason)
+		if d.proxy != nil {
+			// Revoke and expiry cut in-flight proxied streams; a pause doesn't.
+			d.proxy.closeLease(tr.LeaseID)
+		}
 		withSummary := d.cfg.SummaryOnCutoff
 		if tr.NewState == protocol.LeaseReleased {
 			withSummary = withSummary && d.takeReleaseSummary(tr.LeaseID)

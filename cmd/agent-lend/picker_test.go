@@ -114,7 +114,7 @@ func TestUse_PickerListsMultipleActiveLeasesAndLenders(t *testing.T) {
 	}
 
 	// Bare `agent-lend use` with 2 active leases shows both + "Start a new session..."
-	code := h.run(t, "q\n", "use")
+	code := h.run(t, "q\n", "use", "--chat")
 	if code != exitOK {
 		t.Fatalf("use cancel exit = %d, stderr:\n%s", code, h.stderr.String())
 	}

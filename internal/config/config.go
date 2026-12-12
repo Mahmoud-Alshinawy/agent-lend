@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"time"
+
+	"github.com/agent-lend/agent-lend/internal/apiproxy"
 )
 
 const (
@@ -73,8 +75,16 @@ type LenderConfig struct {
 	AntigravityBinary        string   `json:"antigravity_binary,omitempty"`
 	AllowExperimentalAgents  bool     `json:"allow_experimental_agents"`
 	AllowedOpenCodeProviders []string `json:"allowed_opencode_providers,omitempty"`
-	AutoApproveTrusted       bool     `json:"auto_approve_trusted"`
-	AllowedModels            []string `json:"allowed_models,omitempty"`
+	// OpenCodeProviderEndpoints adds or overrides proxy-mode upstreams for
+	// OpenCode providers ({id: {base_url, wire}}, https only). anthropic,
+	// openai, deepseek and openrouter are built in.
+	OpenCodeProviderEndpoints map[string]apiproxy.Endpoint `json:"opencode_provider_endpoints,omitempty"`
+	AutoApproveTrusted        bool                         `json:"auto_approve_trusted"`
+	// AllowedModels, when set, is the only models any lent agent may use.
+	// It is one list for every agent: in proxy mode each request's "model"
+	// is checked against it, so list Claude, Codex and OpenCode model IDs
+	// together if you lend more than one agent.
+	AllowedModels []string `json:"allowed_models,omitempty"`
 	// SummaryOnCutoff adds a short model-written summary to the handoff a
 	// borrower receives when a session ends for good. It costs one small
 	// Haiku call, charged to the lease.
@@ -120,6 +130,11 @@ func (c LenderConfig) Validate() error {
 	}
 	if c.ClaudeBinary == "" {
 		return errors.New("claude_binary must not be empty")
+	}
+	for id, ep := range c.OpenCodeProviderEndpoints {
+		if err := apiproxy.ValidateEndpoint(ep); err != nil {
+			return fmt.Errorf("opencode_provider_endpoints[%q]: %w", id, err)
+		}
 	}
 	return nil
 }

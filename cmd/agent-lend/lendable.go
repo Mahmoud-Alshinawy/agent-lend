@@ -187,25 +187,32 @@ func reasonOr(reason, fallback string) string {
 // happens before the approval request, so the borrower never waits on a
 // lease the lender would refuse.
 func (a *app) prepareLease(ctx context.Context, src lendableSource, lenderName string, req *protocol.LeaseRequest, agentSpecified, interactive bool) error {
+	_, err := a.prepareLeaseList(ctx, src, lenderName, req, agentSpecified, interactive)
+	return err
+}
+
+// prepareLeaseList is prepareLease that also returns the lender's list
+// (nil for lenders too old to send one).
+func (a *app) prepareLeaseList(ctx context.Context, src lendableSource, lenderName string, req *protocol.LeaseRequest, agentSpecified, interactive bool) (lendableAgents, error) {
 	lendable, err := a.fetchLendable(ctx, src, lenderName)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if lendable != nil && !lendable.anyAvailable() {
-		return lendable.nothingToLend(lenderName)
+		return nil, lendable.nothingToLend(lenderName)
 	}
 	if agentSpecified {
 		if err := lendable.check(req.Agent, req.Provider); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if interactive {
 		if err := a.pickLeaseRequestFrom(req, agentSpecified, lendable); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if err := lendable.check(req.Agent, req.Provider); err != nil {
-		return err
+		return nil, err
 	}
 	// No --model and no picker: take the lender's default, the model whose
 	// quota group has the most headroom (Models[0]).
@@ -214,11 +221,11 @@ func (a *app) prepareLease(ctx context.Context, src lendableSource, lenderName s
 	}
 	if ag, ok := lendable.find(req.Agent); ok && ag.Name == "opencode" {
 		if req.Provider == "" {
-			return errors.New("opencode: pass --provider (shared: " + strings.Join(ag.Providers, ", ") + ")")
+			return nil, errors.New("opencode: pass --provider (shared: " + strings.Join(ag.Providers, ", ") + ")")
 		}
 		req.Provider = matchProvider(ag.Providers, req.Provider)
 	}
-	return nil
+	return lendable, nil
 }
 
 // modelLabel is how the picker shows one lendable model: its id and the

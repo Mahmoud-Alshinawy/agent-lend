@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"os"
 	"os/exec"
 	"slices"
@@ -193,6 +194,7 @@ func BuildAgentAvailability(dets []AgentDetection, cfg config.LenderConfig) []Ag
 		}
 		a.Detail = strings.Join(details, "; ")
 		a.Fixes = fixes
+		setLendModes(&a.LendableAgent, cfg)
 		out = append(out, a)
 	}
 	return out
@@ -386,4 +388,30 @@ func (pc *peerConn) handleAgentsList(env protocol.Envelope) {
 		resp.Agents = append(resp.Agents, a.LendableAgent)
 	}
 	_ = pc.codec.WriteMessage(protocol.MsgAgentsListResponse, env.ID, resp)
+}
+
+// setLendModes advertises the modes an available agent can be lent in.
+// Proxy mode covers claude, codex and OpenCode providers with a known
+// endpoint; agy has no supported endpoint override and stays chat-only.
+func setLendModes(a *protocol.LendableAgent, cfg config.LenderConfig) {
+	if !a.Available {
+		return
+	}
+	a.Modes = []string{protocol.ModeChat}
+	proxy := false
+	switch a.Name {
+	case "claude", "codex":
+		proxy = true
+	case "opencode":
+		for _, p := range a.Providers {
+			if _, err := apiproxy.OpenCodeUpstream(p, cfg.OpenCodeProviderEndpoints); err == nil {
+				a.ProxyProviders = append(a.ProxyProviders, p)
+			}
+		}
+		proxy = len(a.ProxyProviders) > 0
+	}
+	if proxy {
+		a.Modes = []string{protocol.ModeProxy, protocol.ModeChat}
+		a.ProxyVersion = protocol.ProxyProtocolVersion
+	}
 }

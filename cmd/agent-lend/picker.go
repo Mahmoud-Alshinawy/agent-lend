@@ -575,13 +575,17 @@ func (a *app) pickPercentCaps(req *protocol.LeaseRequest) error {
 }
 
 func (a *app) pickBudgetCap(req *protocol.LeaseRequest) error {
-	kind, err := a.pick("Cap type:", "Pick cap type", []string{
-		"Budget (USD)",
-		"Tokens",
-		"Turns",
-	}, 0)
-	if err != nil {
-		return err
+	kind := 1 // proxy leases count tokens only
+	if req.Mode != protocol.ModeProxy {
+		var err error
+		kind, err = a.pick("Cap type:", "Pick cap type", []string{
+			"Budget (USD)",
+			"Tokens",
+			"Turns",
+		}, 0)
+		if err != nil {
+			return err
+		}
 	}
 	switch kind {
 	case 0:

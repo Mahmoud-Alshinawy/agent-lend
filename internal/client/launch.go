@@ -1,0 +1,290 @@
+package client
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os/exec"
+	"strings"
+
+	"github.com/agent-lend/agent-lend/internal/apiproxy"
+)
+
+// EnvProxyToken carries the per-run proxy key to Codex (its env_key).
+const EnvProxyToken = "AGENT_LEND_PROXY_TOKEN"
+
+// LaunchParams describes one proxy-mode run of a real agent CLI.
+type LaunchParams struct {
+	Agent    string
+	Provider string
+	// ProxyURL and Secret come from the running APIProxy.
+	ProxyURL   string
+	Secret     string
+	StatusAddr string
+	StatusKey  string
+	SelfExe    string
+	LenderName string
+	// AgentArgs are passed through after agent-lend's own arguments.
+	AgentArgs     []string
+	AllowedModels []string
+	// Model is the borrower's --model for the lease, if any.
+	Model   string
+	Cwd     string
+	BaseEnv []string
+	// StatusLine is the Claude status-line decision (Claude only).
+	StatusLine StatusLineDecision
+}
+
+// LaunchSpec is the command to run.
+type LaunchSpec struct {
+	Path string
+	Args []string
+	Env  []string
+	Wire apiproxy.Wire
+	// Notes are one-time notices for the borrower.
+	Notes []string
+	// NativeStatus reports whether the agent shows the badge itself, so the
+	// fallback bar is not needed by default.
+	NativeStatus bool
+}
+
+// ErrAgentNotInstalled reports a missing agent CLI.
+var ErrAgentNotInstalled = errors.New("agent CLI is not installed")
+
+// InstallHint is the install command for an agent CLI.
+func InstallHint(agent string) string {
+	switch agent {
+	case "claude":
+		return "npm install -g @anthropic-ai/claude-code   (or: curl -fsSL https://claude.ai/install.sh | bash)"
+	case "codex":
+		return "npm install -g @openai/codex"
+	case "opencode":
+		return "curl -fsSL https://opencode.ai/install | bash   (or: npm install -g opencode-ai)"
+	}
+	return ""
+}
+
+// lookPath is replaced in tests.
+var lookPath = exec.LookPath
+
+// claudeDroppedEnv would override or bypass the proxy.
+var claudeDroppedEnv = []string{
+	"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN",
+	"CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+	"ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL", "ANTHROPIC_FOUNDRY_BASE_URL",
+	"ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_DISABLE_TERMINAL_TITLE",
+	EnvStatusAddr, EnvStatusKey, EnvChainStatusLine, EnvProxyToken,
+}
+
+// OpenCodeWire is the wire of a built-in OpenCode provider (openai when
+// unknown).
+func OpenCodeWire(provider string) apiproxy.Wire {
+	if ep, ok := apiproxy.DefaultOpenCodeEndpoints[strings.ToLower(provider)]; ok {
+		return ep.Wire
+	}
+	return apiproxy.WireOpenAI
+}
+
+// FindAgentCLI returns the path of an installed agent CLI.
+func FindAgentCLI(agent string) (string, error) {
+	path, err := lookPath(agent)
+	if err != nil {
+		return "", fmt.Errorf("%w: %s", ErrAgentNotInstalled, agent)
+	}
+	return path, nil
+}
+
+// BuildLaunch builds argv and env for a proxy-mode run. It only sets
+// environment variables and arguments for the child; it never writes the
+// borrower's agent configuration.
+func BuildLaunch(p LaunchParams) (LaunchSpec, error) {
+	path, err := lookPath(p.Agent)
+	if err != nil {
+		return LaunchSpec{}, fmt.Errorf("%w: %s", ErrAgentNotInstalled, p.Agent)
+	}
+	spec := LaunchSpec{Path: path}
+	drop := map[string]bool{}
+	for _, k := range claudeDroppedEnv {
+		drop[k] = true
+	}
+	var add []string
+	addStatus := func() {
+		add = append(add, EnvStatusAddr+"="+p.StatusAddr, EnvStatusKey+"="+p.StatusKey)
+	}
+	model := strings.TrimSpace(p.Model)
+	if model == "" && len(p.AllowedModels) > 0 {
+		model = p.AllowedModels[0]
+	}
+
+	switch p.Agent {
+	case "claude":
+		spec.Wire = apiproxy.WireAnthropic
+		add = append(add,
+			"ANTHROPIC_BASE_URL="+p.ProxyURL,
+			"ANTHROPIC_AUTH_TOKEN="+p.Secret,
+			// agent-lend owns the window title while the agent runs.
+			"CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1",
+		)
+		addStatus()
+		if len(p.AllowedModels) > 0 {
+			small := pickSmallModel(p.AllowedModels)
+			add = append(add, "ANTHROPIC_DEFAULT_HAIKU_MODEL="+small, "ANTHROPIC_SMALL_FAST_MODEL="+small)
+			if !hasFlag(p.AgentArgs, "--model") {
+				add = append(add, "ANTHROPIC_MODEL="+model)
+			}
+		} else if model != "" && !hasFlag(p.AgentArgs, "--model") {
+			add = append(add, "ANTHROPIC_MODEL="+model)
+		}
+		if p.StatusLine.Inject {
+			spec.Args = append(spec.Args, "--settings", ClaudeStatusLineSettings(p.SelfExe))
+			spec.NativeStatus = true
+			if p.StatusLine.Chain != "" {
+				add = append(add, EnvChainStatusLine+"="+p.StatusLine.Chain)
+			}
+		} else if p.StatusLine.Why != "" {
+			spec.Notes = append(spec.Notes, p.StatusLine.Why)
+		}
+		spec.Args = append(spec.Args, p.AgentArgs...)
+
+	case "codex":
+		spec.Wire = apiproxy.WireCodex
+		add = append(add, EnvProxyToken+"="+p.Secret)
+		addStatus()
+		name := "agent-lend"
+		if p.LenderName != "" {
+			name += " (" + CleanText(p.LenderName, 30) + ")"
+		}
+		spec.Args = append(spec.Args,
+			"-c", "model_provider=agentlend",
+			"-c", "model_providers.agentlend.name="+tomlString(name),
+			"-c", "model_providers.agentlend.base_url="+tomlString(p.ProxyURL),
+			"-c", `model_providers.agentlend.wire_api="responses"`,
+			"-c", "model_providers.agentlend.env_key="+tomlString(EnvProxyToken),
+			// Codex reads the lender's windows from the passed-through
+			// x-codex-* headers and shows them natively.
+			"-c", `tui.status_line=["model-with-reasoning","five-hour-limit","weekly-limit","context-remaining"]`,
+		)
+		if model != "" && !hasFlag(p.AgentArgs, "-m") && !hasFlag(p.AgentArgs, "--model") {
+			spec.Args = append(spec.Args, "-c", "model="+tomlString(model))
+		}
+		spec.Args = append(spec.Args, p.AgentArgs...)
+
+	case "opencode":
+		provider := strings.ToLower(strings.TrimSpace(p.Provider))
+		if provider == "" {
+			return LaunchSpec{}, errors.New("opencode needs a provider")
+		}
+		spec.Wire = OpenCodeWire(provider)
+		base := p.ProxyURL
+		if spec.Wire == apiproxy.WireAnthropic {
+			base += "/v1"
+		}
+		cfg := map[string]any{
+			"provider": map[string]any{provider: map[string]any{"options": map[string]any{"baseURL": base, "apiKey": p.Secret}}},
+		}
+		if model != "" {
+			full := model
+			if !strings.Contains(full, "/") {
+				full = provider + "/" + model
+			}
+			cfg["model"] = full
+			// Title generation must use an allowed model too.
+			cfg["small_model"] = full
+		}
+		content, err := mergeOpenCodeConfig(envValue(p.BaseEnv, "OPENCODE_CONFIG_CONTENT"), cfg)
+		if err != nil {
+			return LaunchSpec{}, err
+		}
+		drop["OPENCODE_CONFIG_CONTENT"] = true
+		add = append(add, "OPENCODE_CONFIG_CONTENT="+content)
+		addStatus()
+		spec.Args = openCodeArgs(p.AgentArgs)
+
+	default:
+		return LaunchSpec{}, fmt.Errorf("%s can't run in proxy mode; use --chat", p.Agent)
+	}
+
+	for _, kv := range p.BaseEnv {
+		k, _, _ := strings.Cut(kv, "=")
+		if drop[k] || (p.Agent == "claude" && strings.HasPrefix(k, "ANTHROPIC_DEFAULT_")) {
+			continue
+		}
+		spec.Env = append(spec.Env, kv)
+	}
+	spec.Env = append(spec.Env, add...)
+	return spec, nil
+}
+
+// pickSmallModel prefers an allowed Haiku model for Claude's background calls.
+func pickSmallModel(allowed []string) string {
+	for _, m := range allowed {
+		if strings.Contains(strings.ToLower(m), "haiku") {
+			return m
+		}
+	}
+	return allowed[0]
+}
+
+func hasFlag(args []string, name string) bool {
+	for _, a := range args {
+		if a == name || strings.HasPrefix(a, name+"=") {
+			return true
+		}
+	}
+	return false
+}
+
+func tomlString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func envValue(env []string, key string) string {
+	for i := len(env) - 1; i >= 0; i-- {
+		if k, v, ok := strings.Cut(env[i], "="); ok && k == key {
+			return v
+		}
+	}
+	return ""
+}
+
+// openCodeArgs adds --standalone: without it OpenCode talks to the
+// borrower's background service, which never sees our environment.
+func openCodeArgs(args []string) []string {
+	if hasFlag(args, "--standalone") || hasFlag(args, "--server") {
+		return append([]string(nil), args...)
+	}
+	if len(args) > 0 {
+		switch args[0] {
+		case "run", "mini", "models", "acp":
+			return append([]string{args[0], "--standalone"}, args[1:]...)
+		}
+	}
+	return append([]string{"--standalone"}, args...)
+}
+
+// mergeOpenCodeConfig deep-merges ours over the borrower's own
+// OPENCODE_CONFIG_CONTENT, if they set one.
+func mergeOpenCodeConfig(existing string, ours map[string]any) (string, error) {
+	base := map[string]any{}
+	if strings.TrimSpace(existing) != "" {
+		if err := json.Unmarshal([]byte(existing), &base); err != nil {
+			return "", fmt.Errorf("your OPENCODE_CONFIG_CONTENT is not valid JSON: %w", err)
+		}
+	}
+	deepMerge(base, ours)
+	b, err := json.Marshal(base)
+	return string(b), err
+}
+
+func deepMerge(dst, src map[string]any) {
+	for k, v := range src {
+		if sm, ok := v.(map[string]any); ok {
+			if dm, ok := dst[k].(map[string]any); ok {
+				deepMerge(dm, sm)
+				continue
+			}
+		}
+		dst[k] = v
+	}
+}

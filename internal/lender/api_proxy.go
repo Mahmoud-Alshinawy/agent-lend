@@ -1,0 +1,555 @@
+package lender
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/agent-lend/agent-lend/internal/apiproxy"
+	"github.com/agent-lend/agent-lend/internal/protocol"
+)
+
+// Proxy-mode timeouts.
+const (
+	proxyRequestReadTimeout = 60 * time.Second
+	proxyHeaderTimeout      = 5 * time.Minute
+	proxyIdleTimeout        = 5 * time.Minute
+	proxyWriteTimeout       = 60 * time.Second
+	proxySlotWait           = 30 * time.Second
+	proxyCredsTimeout       = 35 * time.Second
+	proxyUsagePushInterval  = time.Second
+	// proxyMaxHandlers caps StreamAPI handlers across all leases.
+	proxyMaxHandlers = 64
+)
+
+// apiProxy serves StreamAPI streams: one HTTP request each, forwarded to the
+// lease's fixed upstream with the lender's credentials.
+type apiProxy struct {
+	d         *Daemon
+	creds     *credStore
+	client    *http.Client
+	slotWait  time.Duration
+	idleLimit time.Duration
+
+	// handlers bounds concurrent StreamAPI handlers lender-wide.
+	handlers chan struct{}
+	// admitHook, when set (tests), sees a lease's admitted count after
+	// each admission.
+	admitHook func(leaseID string, admitted int)
+
+	mu     sync.Mutex
+	leases map[string]*proxyLease
+}
+
+type proxyLease struct {
+	sem chan struct{}
+	// admitted counts requests past the lease check (reading their body,
+	// queued or in flight); at most apiproxy.MaxQueued.
+	admitted int
+	active   map[*proxyCall]struct{}
+	cumIn    int64
+	cumOut   int64
+	lastPush time.Time
+	pushWait bool
+}
+
+// proxyCall is one in-flight stream, closable on revoke or expiry.
+type proxyCall struct {
+	stream net.Conn
+	cancel context.CancelFunc
+}
+
+func newAPIProxy(d *Daemon, rt http.RoundTripper) *apiProxy {
+	if rt == nil {
+		rt = &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			ForceAttemptHTTP2:     true,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: proxyHeaderTimeout,
+			IdleConnTimeout:       90 * time.Second,
+			MaxIdleConnsPerHost:   8,
+		}
+	}
+	cfg := d.cfg
+	creds := newCredStore(d.launcher.credentialsDir, cfg.ClaudeBinary, cfg.CodexBinary, cfg.OpenCodeBinary, d.spkiPin, d.logf)
+	creds.run = runRefreshCmd(creds.env)
+	return &apiProxy{
+		d:     d,
+		creds: creds,
+		client: &http.Client{
+			Transport: rt,
+			// Never follow redirects: the host is fixed.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		slotWait:  proxySlotWait,
+		idleLimit: proxyIdleTimeout,
+		leases:    map[string]*proxyLease{},
+		handlers:  make(chan struct{}, proxyMaxHandlers),
+	}
+}
+
+func (p *apiProxy) lease(id string) *proxyLease {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pl := p.leases[id]
+	if pl == nil {
+		pl = &proxyLease{sem: make(chan struct{}, apiproxy.MaxInFlight), active: map[*proxyCall]struct{}{}}
+		p.leases[id] = pl
+	}
+	return pl
+}
+
+// closeLease cuts every in-flight stream of a lease (revoke, expiry, release).
+func (p *apiProxy) closeLease(id string) {
+	p.mu.Lock()
+	pl := p.leases[id]
+	delete(p.leases, id)
+	var calls []*proxyCall
+	if pl != nil {
+		for c := range pl.active {
+			calls = append(calls, c)
+		}
+	}
+	p.mu.Unlock()
+	for _, c := range calls {
+		c.cancel()
+		_ = c.stream.Close()
+	}
+}
+
+// upstreamFor resolves the fixed upstream of a lease.
+func (p *apiProxy) upstreamFor(rec LeaseRecord) (apiproxy.Upstream, error) {
+	switch leaseAgent(&rec) {
+	case "claude":
+		return apiproxy.ClaudeUpstream(), nil
+	case "codex":
+		return apiproxy.CodexUpstream(), nil
+	case "opencode":
+		return apiproxy.OpenCodeUpstream(rec.Provider, p.d.cfg.OpenCodeProviderEndpoints)
+	}
+	return apiproxy.Upstream{}, fmt.Errorf("%s can't be lent in proxy mode", rec.Agent)
+}
+
+// refusal is a lender-made response.
+type refusal struct {
+	status   int
+	kind     string
+	message  string
+	resetsAt time.Time
+}
+
+func (r refusal) write(w io.Writer, wire apiproxy.Wire) {
+	body := apiproxy.ErrorBody(wire, r.status, r.message)
+	var b bytes.Buffer
+	fmt.Fprintf(&b, "HTTP/1.1 %d %s\r\n", r.status, http.StatusText(r.status))
+	fmt.Fprintf(&b, "Content-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n", len(body))
+	fmt.Fprintf(&b, "%s: %s\r\n%s: %s\r\n", protocol.HeaderRefusal, r.kind, protocol.HeaderWire, wire)
+	if r.status == http.StatusTooManyRequests {
+		retry := 30
+		if !r.resetsAt.IsZero() {
+			fmt.Fprintf(&b, "%s: %d\r\n", protocol.HeaderResetsAt, r.resetsAt.Unix())
+			if s := int(time.Until(r.resetsAt).Seconds()); s > retry {
+				retry = s
+			}
+		}
+		// Stainless SDKs (Claude Code) honour x-should-retry.
+		fmt.Fprintf(&b, "Retry-After: %d\r\nX-Should-Retry: false\r\n", retry)
+	}
+	b.WriteString("\r\n")
+	b.Write(body)
+	_, _ = w.Write(b.Bytes())
+}
+
+// handleStream serves one StreamAPI stream for leaseID.
+func (p *apiProxy) handleStream(pc *peerConn, stream net.Conn, leaseID string) {
+	defer func() { _ = stream.Close() }()
+	start := time.Now()
+	wire := apiproxy.WireAnthropic
+	logLine := func(method, path string, status int, n int64, model string) {
+		p.d.logf("proxy: peer=%s lease=%s %s %s -> %d %dB %s model=%q", pc.peer.Name, leaseID, method, path, status, n, time.Since(start).Round(time.Millisecond), model)
+	}
+	select {
+	case p.handlers <- struct{}{}:
+		defer func() { <-p.handlers }()
+	default:
+		_ = stream.SetWriteDeadline(time.Now().Add(proxyWriteTimeout))
+		refusal{status: http.StatusServiceUnavailable, kind: apiproxy.RefusalBusy, message: "agent-lend: the lender is handling too many requests; try again"}.write(stream, wire)
+		logLine("-", "-", http.StatusServiceUnavailable, 0, "")
+		return
+	}
+
+	_ = stream.SetReadDeadline(time.Now().Add(proxyRequestReadTimeout))
+	req, err := http.ReadRequest(bufio.NewReaderSize(stream, 64<<10))
+	if err != nil {
+		refusal{status: http.StatusBadRequest, kind: apiproxy.RefusalForbidden, message: "agent-lend: malformed request"}.write(stream, wire)
+		logLine("-", "-", http.StatusBadRequest, 0, "")
+		return
+	}
+	method, path := req.Method, req.URL.Path
+	refuse := func(r refusal) {
+		r.write(stream, wire)
+		logLine(method, path, r.status, 0, "")
+	}
+
+	rec, ok := p.d.quota.GetLease(leaseID)
+	if !ok || rec.PeerID != pc.peer.ID || rec.Mode != protocol.ModeProxy || rec.IsTerminal() {
+		refuse(refusal{status: http.StatusForbidden, kind: apiproxy.RefusalEnded, message: "agent-lend: this is not an active proxy lease of yours"})
+		return
+	}
+	// Admit before reading the body, so one lease can't fill the lender's
+	// memory with bodies.
+	pl := p.lease(leaseID)
+	p.mu.Lock()
+	if pl.admitted >= apiproxy.MaxQueued {
+		p.mu.Unlock()
+		refuse(refusal{status: http.StatusTooManyRequests, kind: apiproxy.RefusalBusy, message: fmt.Sprintf("agent-lend: too many requests queued on this lease (at most %d); try again", apiproxy.MaxQueued)})
+		return
+	}
+	pl.admitted++
+	admitted, hook := pl.admitted, p.admitHook
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		pl.admitted--
+		p.mu.Unlock()
+	}()
+	if hook != nil {
+		hook(leaseID, admitted)
+	}
+	up, err := p.upstreamFor(rec)
+	if err != nil {
+		refuse(refusal{status: http.StatusForbidden, kind: apiproxy.RefusalForbidden, message: "agent-lend: " + err.Error()})
+		return
+	}
+	wire = up.Wire
+	rt, err := up.Match(req)
+	if err != nil {
+		refuse(refusal{status: http.StatusForbidden, kind: apiproxy.RefusalForbidden, message: fmt.Sprintf("agent-lend: %s %s is not allowed through the lender", method, safePath(path))})
+		return
+	}
+	if ce := strings.TrimSpace(req.Header.Get("Content-Encoding")); ce != "" && !strings.EqualFold(ce, "identity") {
+		refuse(refusal{status: http.StatusUnsupportedMediaType, kind: apiproxy.RefusalModel, message: "agent-lend: compressed request bodies are not supported"})
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(req.Body, apiproxy.MaxRequestBody+1))
+	if err != nil {
+		refuse(refusal{status: http.StatusBadRequest, kind: apiproxy.RefusalModel, message: "agent-lend: could not read the request body"})
+		return
+	}
+	if len(body) > apiproxy.MaxRequestBody {
+		refuse(refusal{status: http.StatusRequestEntityTooLarge, kind: apiproxy.RefusalModel, message: "agent-lend: request body is larger than 32 MiB"})
+		return
+	}
+	_ = stream.SetReadDeadline(time.Time{})
+
+	model := ""
+	if rt.Model {
+		// One strict parse: the model checked is the model forwarded, and
+		// only the re-encoded body goes upstream.
+		model, body, err = apiproxy.PrepareBody(up.Wire, body, p.creds.identity(), true)
+		if err != nil {
+			refuse(refusal{status: http.StatusBadRequest, kind: apiproxy.RefusalModel, message: "agent-lend: " + err.Error()})
+			return
+		}
+		if !p.d.launcher.isModelAllowed(model) {
+			refuse(refusal{status: http.StatusForbidden, kind: apiproxy.RefusalModel, message: fmt.Sprintf("agent-lend: the lender doesn't allow model %q (allowed: %s)", truncateUTF8(model, 80), strings.Join(p.d.cfg.AllowedModels, ", "))})
+			return
+		}
+	} else if req.Method != http.MethodGet && req.Method != http.MethodHead {
+		body = nil
+	}
+
+	// Register before waiting so a revoke reaches queued requests too.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	call := &proxyCall{stream: stream, cancel: cancel}
+	p.mu.Lock()
+	pl.active[call] = struct{}{}
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		delete(pl.active, call)
+		p.mu.Unlock()
+	}()
+
+	if r, blocked := p.admit(leaseID); blocked {
+		refuse(r)
+		return
+	}
+	timer := time.NewTimer(p.slotWait)
+	select {
+	case pl.sem <- struct{}{}:
+		timer.Stop()
+	case <-timer.C:
+		refuse(refusal{status: http.StatusTooManyRequests, kind: apiproxy.RefusalBusy, message: fmt.Sprintf("agent-lend: %d requests are already in flight on this lease; try again", apiproxy.MaxInFlight)})
+		return
+	case <-ctx.Done():
+		return
+	}
+	defer func() { <-pl.sem }()
+	// The lease may have paused or ended while we queued.
+	if r, blocked := p.admit(leaseID); blocked {
+		refuse(r)
+		return
+	}
+
+	resp, secrets, err := p.forward(ctx, up, rt, req, body)
+	if err != nil {
+		var r refusal
+		if errors.As(err, &r) {
+			refuse(r)
+		} else {
+			refuse(refusal{status: http.StatusBadGateway, kind: apiproxy.RefusalUpstream, message: "agent-lend: the lender could not reach the upstream API"})
+		}
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	n, scan := p.relay(ctx, stream, resp, secrets)
+	logLine(method, path, resp.StatusCode, n, model)
+	p.account(leaseID, up, resp, scan)
+}
+
+// admit decides whether a new request may start now.
+func (p *apiProxy) admit(leaseID string) (refusal, bool) {
+	p.d.quota.CheckTimers()
+	rec, ok := p.d.quota.GetLease(leaseID)
+	if !ok || rec.IsTerminal() {
+		return refusal{status: http.StatusForbidden, kind: apiproxy.RefusalEnded, message: "agent-lend: the lease has ended"}, true
+	}
+	if rec.ExpiresAt != nil && !time.Now().Before(*rec.ExpiresAt) {
+		return refusal{status: http.StatusForbidden, kind: apiproxy.RefusalEnded, message: "agent-lend: the lease has expired"}, true
+	}
+	if rec.State == protocol.LeasePaused {
+		kind := apiproxy.RefusalReserve
+		if rec.PauseCause == PauseFiveHourBurst {
+			kind = apiproxy.RefusalCap
+		}
+		return refusal{status: http.StatusTooManyRequests, kind: kind, message: apiproxy.RefusalMessage(kind, rec.FiveHourResetsAt, time.Now()), resetsAt: rec.FiveHourResetsAt}, true
+	}
+	return refusal{}, false
+}
+
+func (r refusal) Error() string { return r.message }
+
+// forward sends the request upstream with fresh lender credentials. A 401
+// triggers one login refresh and, if the token changed, one retry.
+func (p *apiProxy) forward(ctx context.Context, up apiproxy.Upstream, rt apiproxy.Route, in *http.Request, body []byte) (*http.Response, []string, error) {
+	loginErr := refusal{status: http.StatusBadGateway, kind: apiproxy.RefusalLogin, message: fmt.Sprintf("agent-lend: the lender's %s login needs attention", up.Agent)}
+	for attempt := 0; ; attempt++ {
+		cctx, ccancel := context.WithTimeout(ctx, proxyCredsTimeout)
+		cr, err := p.creds.get(cctx, up)
+		ccancel()
+		if err != nil {
+			p.d.logf("proxy: %s credentials: %v", up.Agent, err)
+			return nil, nil, loginErr
+		}
+		out, err := http.NewRequestWithContext(ctx, in.Method, up.Target(rt, in.URL.RawQuery).String(), bytes.NewReader(body))
+		if err != nil {
+			return nil, nil, err
+		}
+		out.Header = apiproxy.RequestHeaders(in.Header)
+		apiproxy.RewriteHeaders(up.Wire, out.Header, p.creds.identity())
+		for k, v := range cr.headers {
+			out.Header.Set(k, v)
+		}
+		if up.Agent == "claude" {
+			out.Header.Set("Anthropic-Beta", addBeta(out.Header.Get("Anthropic-Beta"), "oauth-2025-04-20"))
+		}
+		out.ContentLength = int64(len(body))
+		if body == nil {
+			out.Body = http.NoBody
+		}
+		resp, err := p.client.Do(out)
+		if err != nil {
+			return nil, nil, err
+		}
+		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 && (up.Agent == "claude" || up.Agent == "codex") {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			_ = resp.Body.Close()
+			before := cr.secrets[0]
+			p.creds.refresh(ctx, up.Agent)
+			if after, err := p.creds.get(ctx, up); err == nil && len(after.secrets) > 0 && after.secrets[0] != before {
+				continue
+			}
+			return nil, nil, loginErr
+		}
+		return resp, cr.secrets, nil
+	}
+}
+
+func addBeta(have, want string) string {
+	for _, b := range strings.Split(have, ",") {
+		if strings.TrimSpace(b) == want {
+			return have
+		}
+	}
+	if strings.TrimSpace(have) == "" {
+		return want
+	}
+	return have + "," + want
+}
+
+// relay streams the upstream response to the borrower as HTTP/1.1 chunked,
+// flushing every read, scrubbing lender secrets, and reading usage as it
+// passes. It returns the body bytes relayed.
+func (p *apiProxy) relay(ctx context.Context, stream net.Conn, resp *http.Response, secrets []string) (int64, *apiproxy.UsageScanner) {
+	h := apiproxy.ResponseHeaders(resp.Header)
+	apiproxy.ScrubHeaders(h, secrets...)
+	h.Set("Transfer-Encoding", "chunked")
+	h.Del("Connection")
+	var head bytes.Buffer
+	fmt.Fprintf(&head, "HTTP/1.1 %d %s\r\n", resp.StatusCode, http.StatusText(resp.StatusCode))
+	_ = h.Write(&head)
+	head.WriteString("Connection: close\r\n\r\n")
+	_ = stream.SetWriteDeadline(time.Now().Add(proxyWriteTimeout))
+	if _, err := stream.Write(head.Bytes()); err != nil {
+		return 0, nil
+	}
+
+	scan := apiproxy.NewUsageScanner(resp.Header.Get("Content-Type"))
+	cw := httputil.NewChunkedWriter(&deadlineWriter{c: stream})
+	scrub := apiproxy.NewScrubber(cw, secrets...)
+
+	// Idle timeout: no upstream bytes for idleLimit cancels the request.
+	idle := time.AfterFunc(p.idleLimit, func() { _ = resp.Body.Close() })
+	defer idle.Stop()
+	var n int64
+	buf := make([]byte, 32<<10)
+	for {
+		k, rerr := resp.Body.Read(buf)
+		if k > 0 {
+			idle.Reset(p.idleLimit)
+			_, _ = scan.Write(buf[:k])
+			if _, werr := scrub.Write(buf[:k]); werr != nil {
+				return n, scan
+			}
+			scrub.Flush()
+			n += int64(k)
+		}
+		if rerr != nil {
+			break
+		}
+		if ctx.Err() != nil {
+			return n, scan
+		}
+	}
+	scan.Close()
+	if scrub.Close() == nil && cw.Close() == nil {
+		_ = stream.SetWriteDeadline(time.Now().Add(proxyWriteTimeout))
+		_, _ = io.WriteString(stream, "\r\n")
+	}
+	return n, scan
+}
+
+type deadlineWriter struct{ c net.Conn }
+
+func (w *deadlineWriter) Write(b []byte) (int, error) {
+	_ = w.c.SetWriteDeadline(time.Now().Add(proxyWriteTimeout))
+	return w.c.Write(b)
+}
+
+// account feeds the response into the quota engine and pushes lease.usage.
+func (p *apiProxy) account(leaseID string, up apiproxy.Upstream, resp *http.Response, scan *apiproxy.UsageScanner) {
+	var win apiproxy.Windows
+	switch up.Wire {
+	case apiproxy.WireAnthropic:
+		if up.Agent == "claude" {
+			win = apiproxy.ParseClaudeHeaders(resp.Header)
+		}
+	case apiproxy.WireCodex:
+		win = apiproxy.ParseCodexHeaders(resp.Header, time.Now())
+	}
+	var in, out int64
+	if scan != nil {
+		in, out = scan.InputTokens, scan.OutputTokens
+	}
+	p.mu.Lock()
+	pl := p.leases[leaseID]
+	var cumIn, cumOut int64
+	if pl != nil {
+		pl.cumIn += in
+		pl.cumOut += out
+		cumIn, cumOut = pl.cumIn, pl.cumOut
+	}
+	p.mu.Unlock()
+	if pl == nil {
+		return
+	}
+	if in == 0 && out == 0 && win.Empty() {
+		return
+	}
+	if _, err := p.d.quota.ingestProxy(leaseID, proxyUsage{windows: win, cumInput: cumIn, cumOutput: cumOut, deltaInput: in, deltaOutput: out}); err != nil && !errors.Is(err, ErrLeaseNotFound) {
+		p.d.logf("proxy: quota update for lease %s: %v", leaseID, err)
+	}
+	p.pushUsage(leaseID)
+}
+
+// pushUsage sends lease.usage at most once a second per lease, with one
+// trailing push for updates that arrive in between.
+func (p *apiProxy) pushUsage(leaseID string) {
+	p.mu.Lock()
+	pl := p.leases[leaseID]
+	if pl == nil {
+		p.mu.Unlock()
+		return
+	}
+	wait := proxyUsagePushInterval - time.Since(pl.lastPush)
+	if wait > 0 {
+		if !pl.pushWait {
+			pl.pushWait = true
+			time.AfterFunc(wait, func() {
+				p.mu.Lock()
+				pl.pushWait = false
+				p.mu.Unlock()
+				p.pushUsage(leaseID)
+			})
+		}
+		p.mu.Unlock()
+		return
+	}
+	pl.lastPush = time.Now()
+	p.mu.Unlock()
+	rec, ok := p.d.quota.GetLease(leaseID)
+	if !ok {
+		return
+	}
+	p.d.notifyPeer(rec.PeerID, protocol.MsgLeaseUsage, p.d.proxyLeaseStatus(rec))
+}
+
+// proxyLeaseStatus is leaseStatus with the lease agent's own 5h window.
+func (d *Daemon) proxyLeaseStatus(rec LeaseRecord) protocol.LeaseStatus {
+	st := d.leaseStatus(rec)
+	st.Mode = rec.Mode
+	if pct, at, ok := d.quota.agentWindow(leaseAgent(&rec)); ok {
+		st.FiveHourUtilization = pct
+		st.FiveHourResetsAt = timeOrNil(at)
+	} else {
+		st.FiveHourUtilization = 0
+	}
+	return st
+}
+
+// safePath keeps a refused path printable and short for the message.
+func safePath(p string) string {
+	p = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, p)
+	if len(p) > 120 {
+		p = p[:120] + "…"
+	}
+	return strconv.Quote(p)[1 : len(strconv.Quote(p))-1]
+}

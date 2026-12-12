@@ -159,7 +159,16 @@ type BorrowedLease struct {
 	// SessionID is the session `agent-lend open` re-attaches to, so the
 	// conversation carries on after a disconnect or a lender restart.
 	SessionID string `json:"session_id,omitempty"`
+	// Mode is protocol.ModeProxy for proxy leases; empty means chat.
+	Mode string `json:"mode,omitempty"`
+	// Provider is the OpenCode provider of a proxy lease.
+	Provider string `json:"provider,omitempty"`
+	// AllowedModels are the lender's model restrictions for the lease.
+	AllowedModels []string `json:"allowed_models,omitempty"`
 }
+
+// IsProxy reports whether the lease runs the agent CLI locally.
+func (l BorrowedLease) IsProxy() bool { return l.Mode == "proxy" }
 
 // EffectiveAgent returns the canonical agent name for this lease (defaulting to "claude").
 func (l BorrowedLease) EffectiveAgent() string {

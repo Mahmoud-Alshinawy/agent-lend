@@ -38,6 +38,7 @@ const (
 	MsgTurnRequest    MessageType = "turn.request"
 	MsgTurnInterrupt  MessageType = "turn.interrupt"
 	MsgTurnEvent      MessageType = "turn.event"
+	MsgLeaseUsage     MessageType = "lease.usage"
 	MsgHeartbeat      MessageType = "heartbeat"
 	MsgHeartbeatAck   MessageType = "heartbeat.ack"
 	MsgError          MessageType = "error"
@@ -116,6 +117,8 @@ type LeaseRequest struct {
 	Reason         string  `json:"reason,omitempty"`
 	RequestedModel string  `json:"requested_model,omitempty"`
 	WorkdirHint    string  `json:"workdir_hint,omitempty"`
+	// Mode is ModeProxy or ModeChat; empty means chat (older borrowers).
+	Mode string `json:"mode,omitempty"`
 }
 
 // LeaseApproval carries the lender's approval or denial of a LeaseRequest.
@@ -132,6 +135,9 @@ type LeaseApproval struct {
 	// Model is the model the lender picked for the lease when the request
 	// named none (agy picks the quota group with the most headroom).
 	Model string `json:"model,omitempty"`
+	// Mode echoes the granted LeaseRequest.Mode. A lender that predates
+	// proxy mode leaves it empty, even for a proxy request.
+	Mode string `json:"mode,omitempty"`
 }
 
 // LeaseStatus reports current lease state and quota utilization.
@@ -156,6 +162,10 @@ type LeaseStatus struct {
 	MaxTokens           int64      `json:"max_tokens,omitempty"`
 	FiveHourUtilization float64    `json:"five_hour_utilization,omitempty"`
 	ReservePct          int        `json:"reserve_pct,omitempty"`
+	// Mode is the lease's mode (lease.usage pushes and newer lenders).
+	Mode string `json:"mode,omitempty"`
+	// FiveHourResetsAt is when the lender's 5-hour window resets, if known.
+	FiveHourResetsAt *time.Time `json:"five_hour_resets_at,omitempty"`
 }
 
 // LeasePause pauses or resumes an active lease (e.g., when lender reserve is hit).

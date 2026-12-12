@@ -87,7 +87,7 @@ func commands() []command {
 		{name: "status", group: "Lend", summary: "Show leases you hold and lend", run: cmdStatus},
 
 		{name: "join", group: "Borrow", args: "[invite-token]", summary: "Pair with a lender", run: cmdJoin},
-		{name: "use", aliases: []string{"borrow"}, group: "Borrow", args: "[agent] [prompt]", summary: "Start or resume a borrowed agent chat", run: cmdUse},
+		{name: "use", aliases: []string{"borrow"}, group: "Borrow", args: "[agent] [-- agent args]", summary: "Run a borrowed agent: your CLI, the lender's account", run: cmdUse},
 
 		// Backward-compatible aliases (hidden from grouped help, still runnable).
 		{name: "daemon", hidden: true, summary: "Run the lender daemon in the foreground", run: cmdDaemon},
@@ -99,6 +99,7 @@ func commands() []command {
 		{name: "version", summary: "Print the version", run: cmdVersion},
 		{name: "_mcp-bridge", hidden: true, run: cmdMCPBridge},
 		{name: "_agy-hook", hidden: true, run: cmdAgyHook},
+		{name: "_statusline", hidden: true, run: cmdStatusLine},
 	}
 }
 

@@ -6,6 +6,7 @@ require (
 	github.com/Microsoft/go-winio v0.6.2
 	github.com/Sriram-PR/go-ignore v1.0.1
 	github.com/bmatcuk/doublestar/v4 v4.10.7
+	github.com/creack/pty v1.1.24
 	github.com/hashicorp/yamux v0.1.2
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	golang.org/x/sys v0.47.0

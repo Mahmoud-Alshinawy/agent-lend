@@ -38,7 +38,8 @@ func canonicalAgent(name string) string {
 // a new lease automatically when none exists, when it expired/was revoked, or
 // when --new or any new-lease cap flag was explicitly passed.
 func cmdUse(ctx context.Context, a *app, args []string) error {
-	fs := a.flags("use", "[agent] [prompt]")
+	args, agentArgs, hasAgentArgs := splitAgentArgs(args)
+	fs := a.flags("use", "[agent] [prompt] [-- agent args...]")
 	sf := addSessionFlags(fs)
 	agentFlag := fs.String("agent", "", "agent to run: claude, codex, opencode, agy (experimental)")
 	provider := fs.String("provider", "", "provider for opencode (must be in lender's allowed_opencode_providers)")
@@ -51,6 +52,9 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 	rollover := fs.Bool("allow-rollover", false, "keep the lease across the lender's weekly reset")
 	private := fs.Bool("private", false, "ask the lender to keep the conversation only in the lease workspace")
 	forceNew := fs.Bool("new", false, "request a fresh lease instead of resuming an active one")
+	chat := fs.Bool("chat", false, "run the lender's agent headless in agent-lend's chat (the only mode for agy)")
+	bar := fs.Bool("bar", false, "always show agent-lend's bottom status bar")
+	noBar := fs.Bool("no-bar", false, "never show agent-lend's bottom status bar")
 
 	pos, err := parse(fs, args)
 	if err != nil {
@@ -108,6 +112,10 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 		return usagef("--usd, --hours, --turns, and --tokens must not be negative")
 	}
 
+	if *bar && *noBar {
+		return usagef("pass either --bar or --no-bar, not both")
+	}
+
 	env, err := a.baseSessionEnv(sf)
 	if err != nil {
 		return err
@@ -119,6 +127,49 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 			wantsFresh = true
 			break
 		}
+	}
+
+	// Proxy mode is the default: the borrower's own agent CLI talks to the
+	// lender's account. --chat, one-shot prompts and agy use the chat.
+	proxy := !*chat && *sf.exec == "" && (!agentSpecified || proxyCapable(agentName))
+	if agentSpecified && agentName == "agy" && !*chat {
+		fmt.Fprintln(a.err, "agy runs in chat mode (--chat).")
+	}
+	if !proxy && hasAgentArgs {
+		return usagef("arguments after -- go to the agent CLI, which only runs in proxy mode (without --chat or a prompt)")
+	}
+	if proxy {
+		for _, f := range []string{"usd", "turns"} {
+			if explicit[f] {
+				return usagef("--%s caps need --chat; proxy leases are capped with --5h, --weekly or --tokens", f)
+			}
+		}
+		err := a.useProxy(ctx, env, proxyRun{
+			agent:          agentName,
+			agentSpecified: agentSpecified,
+			agentArgs:      agentArgs,
+			wantsFresh:     wantsFresh,
+			interactive:    !hasAnyLeaseLimitFlag(explicit),
+			bar:            *bar,
+			noBar:          *noBar,
+			peerFilter:     *sf.peer,
+			req: protocol.LeaseRequest{
+				Agent:          agentName,
+				Provider:       strings.TrimSpace(*provider),
+				WeeklyPct:      *weekly,
+				FiveHourPct:    *fiveHour,
+				MaxTokens:      *tokens,
+				MaxHours:       *hours,
+				AllowRollover:  *rollover,
+				Private:        *private,
+				RequestedModel: *sf.model,
+				WorkdirHint:    env.project,
+			},
+		})
+		if !errors.Is(err, errChatFallback) {
+			return err
+		}
+		agentName, agentSpecified = "agy", true
 	}
 
 	if !wantsFresh {
@@ -134,7 +185,9 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 		if agentSpecified {
 			filterAgent = agentName
 		}
-		if candidates, err := env.book.Active(filterPeerID, filterAgent); err == nil && len(candidates) > 0 {
+		candidates, err := env.book.Active(filterPeerID, filterAgent)
+		candidates = chatLeases(candidates)
+		if err == nil && len(candidates) > 0 {
 			var chosen *client.BorrowedLease
 			switch {
 			case len(candidates) == 1 || *sf.exec != "":
@@ -441,4 +494,15 @@ func levenshtein(a, b string) int {
 		prev, curr = curr, prev
 	}
 	return prev[lb]
+}
+
+// chatLeases drops proxy leases, which the chat flow can't open.
+func chatLeases(in []client.BorrowedLease) []client.BorrowedLease {
+	out := in[:0:0]
+	for _, l := range in {
+		if !l.IsProxy() {
+			out = append(out, l)
+		}
+	}
+	return out
 }

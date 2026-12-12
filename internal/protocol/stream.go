@@ -35,11 +35,14 @@ const (
 	// the value is retired and an old client opening it fails clearly.
 	StreamMCP  StreamType = 3
 	StreamChat StreamType = 4
+	// StreamAPI carries one HTTP/1.1 request of a proxy-mode lease and its
+	// response. The header's session ID is the lease ID.
+	StreamAPI StreamType = 5
 )
 
 // Valid reports whether t is a recognized stream type.
 func (t StreamType) Valid() bool {
-	return t == StreamControl || t == StreamMCP || t == StreamChat
+	return t == StreamControl || t == StreamMCP || t == StreamChat || t == StreamAPI
 }
 
 // String returns a human-readable name for the stream type.
@@ -51,6 +54,8 @@ func (t StreamType) String() string {
 		return "chat"
 	case StreamMCP:
 		return "mcp"
+	case StreamAPI:
+		return "api"
 	default:
 		return fmt.Sprintf("unknown(%d)", uint8(t))
 	}

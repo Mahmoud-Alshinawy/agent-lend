@@ -173,6 +173,10 @@ func awaitEvent(t *testing.T, conn *client.Conn, typ protocol.MessageType, lease
 				if m, _ := protocol.DecodePayload[protocol.LeasePause](env); m.LeaseID == leaseID {
 					return env
 				}
+			case protocol.MsgLeaseUsage:
+				if m, _ := protocol.DecodePayload[protocol.LeaseStatus](env); m.LeaseID == leaseID {
+					return env
+				}
 			}
 		case <-timeout:
 			t.Fatalf("no %s for %s", typ, leaseID)

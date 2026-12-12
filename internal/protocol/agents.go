@@ -42,6 +42,15 @@ type LendableAgent struct {
 	// Providers lists, for OpenCode, the integrations the lender both allows
 	// and holds an API key for. Names only, never credentials.
 	Providers []string `json:"providers,omitempty"`
+	// Modes lists how the agent can be lent (ModeProxy, ModeChat). Empty
+	// means chat only: the lender predates proxy mode.
+	Modes []string `json:"modes,omitempty"`
+	// ProxyVersion is the lender's StreamAPI contract version when Modes
+	// includes ModeProxy.
+	ProxyVersion int `json:"proxy_version,omitempty"`
+	// ProxyProviders lists, for OpenCode, the Providers that also have a
+	// proxy endpoint (built in or in opencode_provider_endpoints).
+	ProxyProviders []string `json:"proxy_providers,omitempty"`
 	// Models lists, for agents whose quota depends on the model (agy), the
 	// models whose quota group still has room, most headroom first. The first
 	// entry is the default. Absent when the lender can't tell.

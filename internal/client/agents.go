@@ -70,6 +70,8 @@ func SanitizeLendableAgents(in []protocol.LendableAgent) []protocol.LendableAgen
 		}
 		a.Providers = providers
 		a.Models = sanitizeLendableModels(a.Models)
+		a.Modes = cleanList(a.Modes)
+		a.ProxyProviders = cleanList(a.ProxyProviders)
 		out = append(out, a)
 	}
 	return out
@@ -97,6 +99,20 @@ func sanitizeLendableModels(in []protocol.LendableModel) []protocol.LendableMode
 		m.Group = cleanField(m.Group)
 		m.FiveHourPct, m.WeeklyPct = pct(m.FiveHourPct), pct(m.WeeklyPct)
 		out = append(out, m)
+	}
+	return out
+}
+
+// cleanList cleans a short list of lender-supplied names.
+func cleanList(in []string) []string {
+	var out []string
+	for _, p := range in {
+		if len(out) == protocol.MaxLendableAgents {
+			break
+		}
+		if p = cleanField(p); p != "" {
+			out = append(out, p)
+		}
 	}
 	return out
 }
