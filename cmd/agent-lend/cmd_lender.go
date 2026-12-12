@@ -9,10 +9,10 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 	"text/tabwriter"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/adapters"
 	"github.com/agent-lend/agent-lend/internal/client"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/lender"
@@ -232,29 +232,7 @@ func cmdDoctor(ctx context.Context, a *app, args []string) error {
 		}
 		failed = failed || c.Severity == service.Fail
 	}
-	for _, ad := range adapters.DefaultRegistry().All() {
-		res := ad.Detect(ctx)
-		label := "agent:" + ad.Name()
-		if ad.Experimental() {
-			label += " (exp)"
-		}
-		if res.Usable() {
-			detail := res.Binary
-			if res.Version != "" {
-				detail += " (" + res.Version + ")"
-			}
-			if ad.Experimental() {
-				detail += " [experimental; requires allow_experimental_agents=true]"
-			}
-			fmt.Fprintf(a.out, "[ok  ] %-19s %s\n", label, detail)
-		} else {
-			detail := res.Problem
-			if detail == "" {
-				detail = "not installed or not signed in"
-			}
-			fmt.Fprintf(a.out, "[info] %-19s %s\n", label, detail)
-		}
-	}
+	a.printAgentChecks(ctx, paths)
 	if failed {
 		return errors.New("doctor found problems")
 	}
@@ -291,4 +269,52 @@ func cmdDaemon(ctx context.Context, a *app, args []string) error {
 
 func cmdMCPBridge(ctx context.Context, a *app, _ []string) error {
 	return lender.RunMCPBridge(ctx, a.in, a.out)
+}
+
+// printAgentChecks reports, for each agent, whether borrowers can lease it
+// and the exact commands that fix it. The running daemon's view is used when
+// there is one (it re-detects, and sees its own PATH and config); otherwise
+// detection runs here.
+func (a *app) printAgentChecks(ctx context.Context, paths config.Paths) {
+	var list []lender.AgentAvailability
+	source := "daemon"
+	resp, err := service.Call(ctx, paths, service.ControlRequest{Op: service.OpAgents})
+	if err == nil && resp.Error == "" {
+		list = resp.Agents
+	} else {
+		source = "local"
+		cfg, cerr := loadLender(paths)
+		if cerr != nil {
+			cfg = config.DefaultLenderConfig()
+		}
+		list = lender.DetectLendableAgents(ctx, cfg)
+	}
+	for _, ag := range list {
+		label := "agent:" + ag.Name
+		if ag.Experimental {
+			label += " (exp)"
+		}
+		if ag.Available {
+			detail := ag.Binary
+			if ag.Version != "" {
+				detail += " (" + ag.Version + ")"
+			}
+			if len(ag.Providers) > 0 {
+				detail += "; providers: " + strings.Join(ag.Providers, ", ")
+			}
+			fmt.Fprintf(a.out, "[ok  ] %-19s lendable: %s\n", label, detail)
+			continue
+		}
+		detail := ag.Reason
+		if ag.Detail != "" {
+			detail += " (" + ag.Detail + ")"
+		}
+		fmt.Fprintf(a.out, "[info] %-19s not lendable: %s\n", label, detail)
+		for _, fix := range ag.Fixes {
+			fmt.Fprintf(a.out, "       fix: %s\n", fix)
+		}
+	}
+	if source == "local" && len(list) > 0 {
+		fmt.Fprintln(a.out, "       (agent checks ran here because the lender daemon is not running)")
+	}
 }

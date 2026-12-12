@@ -381,6 +381,14 @@ func TestOpenCodeDetect(t *testing.T) {
 			if res.AuthOK != tt.wantAuth || !strings.Contains(res.Problem, tt.wantProblem) {
 				t.Fatalf("Detect = %+v", res)
 			}
+			if tt.name == "key" && strings.Join(res.KeyProviders, ",") != "openai,anthropic" {
+				t.Errorf("KeyProviders = %q, want the API-key integrations only, deduplicated", res.KeyProviders)
+			}
+			for _, p := range res.KeyProviders {
+				if strings.Contains(p, "sk-") {
+					t.Errorf("KeyProviders leaks a credential: %q", p)
+				}
+			}
 		})
 	}
 }

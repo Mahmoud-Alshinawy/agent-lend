@@ -329,7 +329,7 @@ func TestPickLeaseRequest(t *testing.T) {
 		}
 	})
 
-	t.Run("request command cancels cleanly on q without connecting", func(t *testing.T) {
+	t.Run("request asks the lender before showing the picker", func(t *testing.T) {
 		t.Parallel()
 		h := newHarness(t)
 		if err := client.SaveLender(h.paths.PeersPath(), config.Peer{
@@ -341,11 +341,13 @@ func TestPickLeaseRequest(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if code := h.run(t, "1\nq\n", "request"); code != exitOK {
-			t.Fatalf("request cancel exit = %d, stderr:\n%s", code, h.stderr.String())
+		// The picker needs the lender's list of lendable agents, so an
+		// unreachable lender fails before any question is asked.
+		if code := h.run(t, "1\nq\n", "request"); code != exitError {
+			t.Fatalf("request exit = %d, stderr:\n%s", code, h.stderr.String())
 		}
-		if !strings.Contains(h.stderr.String(), "Duration:") || !strings.Contains(h.stderr.String(), "Cancelled.") {
-			t.Errorf("unexpected stderr:\n%s", h.stderr.String())
+		if strings.Contains(h.stderr.String(), "Agent:") || strings.Contains(h.stderr.String(), "Duration:") {
+			t.Errorf("picker shown before the lender answered:\n%s", h.stderr.String())
 		}
 	})
 }

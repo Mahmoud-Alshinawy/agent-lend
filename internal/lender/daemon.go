@@ -45,6 +45,11 @@ type DaemonOptions struct {
 	// Logger receives operational notices (adopted workspaces, outdated
 	// clients, login failures). Nil discards them.
 	Logger *log.Logger
+	// ConfigPath, when set, is the lender.json the daemon was started from.
+	// The lending policy (allow_experimental_agents and
+	// allowed_opencode_providers) is re-read from it on every lease and
+	// agents.list request, so `agent-lend config set` needs no restart.
+	ConfigPath string
 }
 
 // Daemon is the lender-side TLS 1.3 + Yamux server and Claude Code lease execution engine.
@@ -84,6 +89,10 @@ type Daemon struct {
 	logger        *log.Logger
 	conversations *conversationStore
 	probeMu       sync.Mutex
+
+	configPath    string
+	agentCatalog  *agentCatalog
+	catalogCancel context.CancelFunc
 }
 
 // NewDaemon initializes a lender Daemon from opts.
@@ -208,7 +217,13 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 		peerClients:      make(map[string][]*peerConn),
 		releaseSummary:   make(map[string]bool),
 		logger:           opts.Logger,
+		configPath:       opts.ConfigPath,
 	}
+	catalogCtx, catalogCancel := context.WithCancel(context.Background())
+	d.catalogCancel = catalogCancel
+	d.agentCatalog = newAgentCatalog(catalogCtx, func(ctx context.Context) []AgentDetection {
+		return detectAgents(ctx, d.adapters, d.launcher.DetectClaude)
+	})
 
 	convs, err := loadConversationStore(paths.DataDir)
 	if err != nil {
@@ -399,6 +414,7 @@ func (d *Daemon) Stop() error {
 	}
 	d.stopped = true
 	close(d.stopCh)
+	d.catalogCancel()
 	ln := d.listener
 
 	sessions := make([]*chatSession, 0, len(d.sessions))

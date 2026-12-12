@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -95,6 +96,9 @@ func (o *OpenCode) Detect(ctx context.Context) DetectResult {
 	for _, c := range creds {
 		if c.Value.Type == "key" {
 			keys = append(keys, c.IntegrationID)
+			if c.IntegrationID != "" && !slices.Contains(res.KeyProviders, c.IntegrationID) {
+				res.KeyProviders = append(res.KeyProviders, c.IntegrationID)
+			}
 		} else {
 			oauth = append(oauth, c.IntegrationID)
 		}

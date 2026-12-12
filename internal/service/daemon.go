@@ -65,6 +65,10 @@ func StartDaemon(ctx context.Context, opts DaemonOptions) (*Daemon, error) {
 	lopts := opts.Lender
 	lopts.Config = cfg
 	lopts.Paths = paths
+	if opts.Config == nil {
+		// Started from lender.json: follow later `config set` policy changes.
+		lopts.ConfigPath = paths.LenderConfigPath()
+	}
 	ld, err := lender.NewDaemon(lopts)
 	if err != nil {
 		return nil, err
@@ -133,6 +137,12 @@ func (d *Daemon) handleControl(ctx context.Context, req ControlRequest) ControlR
 	case OpStatus:
 		st := d.status()
 		return ControlResponse{Status: &st}
+	case OpAgents:
+		list, err := d.LendableAgents(ctx, true)
+		if err != nil {
+			return ControlResponse{Error: err.Error()}
+		}
+		return ControlResponse{Agents: list}
 	}
 	return ControlResponse{Error: fmt.Sprintf("unknown operation %q", req.Op)}
 }

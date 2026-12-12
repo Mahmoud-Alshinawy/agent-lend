@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agent-lend/agent-lend/internal/adapters"
 	"github.com/agent-lend/agent-lend/internal/client"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/gate"
@@ -66,6 +67,8 @@ func newWorld(t *testing.T, script claudeScript) *world {
 				lender.WithCredentialsDir(filepath.Join(root, "no-creds")),
 			},
 			TimerInterval: 50 * time.Millisecond,
+			// Claude only: agents.list must never run real agent binaries.
+			Adapters: noAdapters,
 		},
 	})
 	if err != nil {
@@ -377,3 +380,12 @@ func TestEndToEnd(t *testing.T) {
 		t.Errorf("e2e took %v, budget is 60s", elapsed)
 	}
 }
+
+// noAdapters lends Claude only, so agent detection never runs real binaries.
+var noAdapters = func() *adapters.Registry {
+	r, err := adapters.NewRegistry()
+	if err != nil {
+		panic(err)
+	}
+	return r
+}()
