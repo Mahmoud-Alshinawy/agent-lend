@@ -37,6 +37,7 @@ builds:
 archives:
   - id: default
     ids: [agent-lend, agent-lendd]
+    allow_different_binary_count: true
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     formats: [tar.gz]
     format_overrides:
