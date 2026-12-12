@@ -98,14 +98,14 @@ func TestLimits(t *testing.T) {
 	}{
 		{NewCodex(), QuotaCapabilities{FiveHourPct: true, WeeklyPct: true, Tokens: true, Turns: true}},
 		{NewOpenCode(), QuotaCapabilities{USD: true, Tokens: true, Turns: true}},
-		{NewAntigravity(), QuotaCapabilities{Turns: true}},
+		{NewAntigravity(), QuotaCapabilities{FiveHourPct: true, WeeklyPct: true, Turns: true}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.a.Name(), func(t *testing.T) {
 			if got := tt.a.Limits(); got != tt.want {
 				t.Fatalf("Limits() = %+v, want %+v", got, tt.want)
 			}
-			if got := tt.a.Limits().HasPercentWindows(); got != (tt.a.Name() == "codex") {
+			if got := tt.a.Limits().HasPercentWindows(); got != (tt.a.Name() != "opencode") {
 				t.Fatalf("HasPercentWindows() = %v", got)
 			}
 		})

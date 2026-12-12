@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -333,7 +334,8 @@ func TestAdapterSession_EndToEndMultiTurnResumeAndHandoff(t *testing.T) {
 	codex := adapters.NewCodex()
 	codex.Binary = fakeCodexBin
 	codex.LenderHome = codexHome
-	reg, err := adapters.NewRegistry(&detectOKAdapter{Adapter: codex})
+	wrapped := &detectOKAdapter{Adapter: codex}
+	reg, err := adapters.NewRegistry(wrapped)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -448,6 +450,12 @@ func TestAdapterSession_EndToEndMultiTurnResumeAndHandoff(t *testing.T) {
 	if got := runTurn("t2", "follow up"); got != "Second reply" {
 		t.Fatalf("turn 2 text = %q, want Second reply", got)
 	}
+	// Telemetry outlives Prepare: its context must still be live between turns.
+	if ctx := wrapped.telemetryContext(); ctx == nil {
+		t.Fatal("StartTelemetry was not called")
+	} else if ctx.Err() != nil {
+		t.Fatalf("telemetry context is done (%v); polling stopped after Prepare", ctx.Err())
+	}
 	if len(runner.resumes) != 2 || runner.resumes[0] != "" || runner.resumes[1] != "thread-abc" {
 		t.Fatalf("resumes = %v, want ['', 'thread-abc']", runner.resumes)
 	}
@@ -527,7 +535,24 @@ func TestQuotaEngine_ClaudeResetDoesNotAffectCodexLease(t *testing.T) {
 	}
 }
 
-type detectOKAdapter struct{ adapters.Adapter }
+type detectOKAdapter struct {
+	adapters.Adapter
+	mu     sync.Mutex
+	telCtx context.Context // the context StartTelemetry got
+}
+
+func (d *detectOKAdapter) StartTelemetry(ctx context.Context, spec *adapters.LaunchSpec, onSample func(adapters.TelemetrySample)) (func(), error) {
+	d.mu.Lock()
+	d.telCtx = ctx
+	d.mu.Unlock()
+	return d.Adapter.StartTelemetry(ctx, spec, onSample)
+}
+
+func (d *detectOKAdapter) telemetryContext() context.Context {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.telCtx
+}
 
 func (d *detectOKAdapter) Detect(context.Context) adapters.DetectResult {
 	return adapters.DetectResult{Agent: d.Name(), Binary: "/usr/bin/true", AuthOK: true}

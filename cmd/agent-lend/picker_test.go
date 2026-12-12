@@ -274,9 +274,9 @@ func TestPickLeaseRequest(t *testing.T) {
 
 	t.Run("opencode picks provider and USD budget", func(t *testing.T) {
 		t.Parallel()
-		// Agent=3 (opencode), provider, Duration=2 (2h), USD=2 ($5)
+		// Agent=3 (opencode), provider, Duration=2 (2h), cap type=1 (USD), USD=2 ($5)
 		var out, errBuf bytes.Buffer
-		a := newApp(streams{in: strings.NewReader("3\nopenrouter/anthropic\n2\n2\n"), out: &out, err: &errBuf})
+		a := newApp(streams{in: strings.NewReader("3\nopenrouter/anthropic\n2\n1\n2\n"), out: &out, err: &errBuf})
 		req := protocol.LeaseRequest{Agent: "claude"}
 		if err := a.pickLeaseRequest(&req, false); err != nil {
 			t.Fatalf("pickLeaseRequest: %v", err)
@@ -284,19 +284,48 @@ func TestPickLeaseRequest(t *testing.T) {
 		if req.Agent != "opencode" || req.Provider != "openrouter/anthropic" || req.MaxHours != 2 || req.MaxUSD != 5 {
 			t.Fatalf("got %+v", req)
 		}
+		if strings.Contains(errBuf.String(), "% of 5h window") {
+			t.Errorf("opencode has no percent windows; got a %% cap prompt:\n%s", errBuf.String())
+		}
 	})
 
-	t.Run("agy picks lender default hours and custom turns", func(t *testing.T) {
+	t.Run("opencode offers token and turn caps", func(t *testing.T) {
 		t.Parallel()
-		// Agent=4 (agy), Duration=5 (lender default), Turns=5 (custom 15)
+		for _, tc := range []struct {
+			in         string
+			wantTokens int64
+			wantTurns  int64
+		}{
+			{"2\n2\n", 500_000, 0},
+			{"3\n4\n15\n", 0, 15},
+		} {
+			var out, errBuf bytes.Buffer
+			a := newApp(streams{in: strings.NewReader("1\n" + tc.in), out: &out, err: &errBuf})
+			req := protocol.LeaseRequest{Agent: "opencode", Provider: "openai"}
+			if err := a.pickLeaseRequest(&req, true); err != nil {
+				t.Fatalf("pickLeaseRequest: %v", err)
+			}
+			if req.MaxTokens != tc.wantTokens || req.MaxTurns != tc.wantTurns || req.MaxUSD != 0 {
+				t.Fatalf("input %q: got %+v", tc.in, req)
+			}
+		}
+	})
+
+	t.Run("agy gets percent usage caps, never a turn cap", func(t *testing.T) {
+		t.Parallel()
+		// Agent=4 (agy), Duration=5 (lender default), 5h=2 (20%), weekly=3 (10%)
 		var out, errBuf bytes.Buffer
-		a := newApp(streams{in: strings.NewReader("4\n5\n5\n15\n"), out: &out, err: &errBuf})
+		a := newApp(streams{in: strings.NewReader("4\n5\n2\n3\n"), out: &out, err: &errBuf})
 		req := protocol.LeaseRequest{Agent: "claude"}
 		if err := a.pickLeaseRequest(&req, false); err != nil {
 			t.Fatalf("pickLeaseRequest: %v", err)
 		}
-		if req.Agent != "agy" || req.MaxHours != 0 || req.MaxTurns != 15 {
+		if req.Agent != "agy" || req.MaxHours != 0 || req.FiveHourPct != 20 || req.WeeklyPct != 10 || req.MaxTurns != 0 {
 			t.Fatalf("got %+v", req)
+		}
+		menu := errBuf.String()
+		if !strings.Contains(menu, "Usage cap (% of 5h window):") || strings.Contains(menu, "Turn cap") || strings.Contains(menu, "USD") {
+			t.Fatalf("agy menu:\n%s", menu)
 		}
 	})
 

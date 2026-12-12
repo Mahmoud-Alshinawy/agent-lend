@@ -99,6 +99,41 @@ func validateAdapterLeaseRequest(ctx context.Context, reg *adapters.Registry, cf
 	return ad, nil
 }
 
+// adapterNoQuotaReason refuses, before the approval popup, a lease for an
+// agent that can report its quota windows when they are already inside the
+// lender reserve (or the weekly window is used up). An unreadable quota
+// refuses too: the reserve can't be checked.
+func adapterNoQuotaReason(ctx context.Context, q *QuotaEngine, ad adapters.Adapter, model string) (string, *time.Time) {
+	prober, ok := ad.(adapters.UsageProber)
+	if !ok {
+		return "", nil
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	sample, err := prober.ProbeUsage(probeCtx, model)
+	if err != nil {
+		return fmt.Sprintf("Lender couldn't read its %s quota to check the reserve: %v", ad.Name(), err), nil
+	}
+	return q.noQuotaReason(adapterUsageReading(sample))
+}
+
+func adapterUsageReading(s adapters.TelemetrySample) UsageReading {
+	window := func(pct *float64, resetsAt *int64) *windowSnapshot {
+		if pct == nil {
+			return nil
+		}
+		w := &windowSnapshot{UsedPct: *pct}
+		if resetsAt != nil && *resetsAt > 0 {
+			w.ResetsAt = time.Unix(*resetsAt, 0).UTC()
+		}
+		return w
+	}
+	return UsageReading{
+		FiveHour: window(s.FiveHourUsedPct, s.FiveHourResetsAt),
+		SevenDay: window(s.SevenDayUsedPct, s.SevenDayResetsAt),
+	}
+}
+
 func (s *chatSession) ensureAdapterPrepared(ctx context.Context, model string) error {
 	s.mu.Lock()
 	if s.adapterSpec != nil && s.adapterModel == model {
@@ -169,7 +204,8 @@ func (s *chatSession) ensureAdapterPrepared(ctx context.Context, model string) e
 	}
 
 	parser := spec.NewParser()
-	stopTel, telErr := s.adapter.StartTelemetry(ctx, spec, func(sample adapters.TelemetrySample) {
+	// ctx only bounds Prepare; telemetry lives until stopTel is called.
+	stopTel, telErr := s.adapter.StartTelemetry(context.WithoutCancel(ctx), spec, func(sample adapters.TelemetrySample) {
 		_, _ = s.d.quota.ingestAdapterSampleForSession(s.leaseID, instID, sample)
 		s.emitSampleUsage("", sample)
 	})

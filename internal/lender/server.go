@@ -389,6 +389,16 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 			return
 		}
 		agent = ad.Name()
+		if reason, resetsAt := adapterNoQuotaReason(context.Background(), pc.daemon.quota, ad, req.RequestedModel); reason != "" {
+			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
+				RequestID: req.RequestID,
+				Agent:     agent,
+				Approved:  false,
+				Reason:    reason,
+				ResetsAt:  resetsAt,
+			})
+			return
+		}
 		if agent == "opencode" {
 			req.Provider = canonicalOpenCodeProvider(pc.daemon.cfg.AllowedOpenCodeProviders, req.Provider)
 		}

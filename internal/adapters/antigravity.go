@@ -40,24 +40,39 @@ var agyDeniedPermissions = []string{
 type Antigravity struct {
 	// Binary is the agy executable name or path.
 	Binary string
+	// TurnPollInterval is how often `agy usage` is read while a turn runs;
+	// IdlePollInterval between turns, so a paused lease sees its reset.
+	TurnPollInterval time.Duration
+	IdlePollInterval time.Duration
+	// Logf reports quota polls that failed; nil discards them.
+	Logf func(format string, args ...any)
 
 	goos string
 	run  runner
+	// followUpDelay overrides the package default in tests.
+	followUpDelay time.Duration
 }
 
 // NewAntigravity returns the Antigravity adapter with production defaults.
 func NewAntigravity() *Antigravity {
-	return &Antigravity{Binary: "agy", goos: runtime.GOOS, run: execRun}
+	return &Antigravity{
+		Binary:           "agy",
+		TurnPollInterval: 30 * time.Second,
+		IdlePollInterval: 5 * time.Minute,
+		goos:             runtime.GOOS,
+		run:              execRun,
+	}
 }
 
 func (a *Antigravity) Name() string       { return "agy" }
 func (a *Antigravity) Aliases() []string  { return []string{"antigravity"} }
 func (a *Antigravity) Experimental() bool { return true }
 
-// Limits: Antigravity reports no 5h or weekly percentage and no cost. Token
-// counts appear only in print-mode output, so only turns are enforced.
+// Limits: `agy usage` reports a 5-hour and a weekly window per model group,
+// so the lender reserve and % caps apply as for Claude. Antigravity reports
+// no cost. Turns, counted by the hook, are a backstop only.
 func (a *Antigravity) Limits() QuotaCapabilities {
-	return QuotaCapabilities{Turns: true}
+	return QuotaCapabilities{FiveHourPct: true, WeeklyPct: true, Turns: true}
 }
 
 // Detect checks the agy binary and that its keyring login still works when
@@ -160,6 +175,8 @@ func (a *Antigravity) Prepare(ctx context.Context, opts PrepareOpts) (*LaunchSpe
 
 	instructions := agentInstructions(opts)
 	model := opts.Model
+	family := a.modelFamily(ctx, bin, env, ws, model)
+	signal := newTurnSignal()
 	var once sync.Once
 	var cleanupErr error
 	spec := &LaunchSpec{
@@ -174,7 +191,9 @@ func (a *Antigravity) Prepare(ctx context.Context, opts PrepareOpts) (*LaunchSpe
 		turnArgs: func(prompt, resumeID string) ([]string, error) {
 			return agyTurnArgs(prompt, resumeID, model, settingsPath, instructions), nil
 		},
-		newParser: func() ExecStreamParser { return &agyParser{} },
+		newParser:  func() ExecStreamParser { return &agyParser{turns: signal} },
+		turns:      signal,
+		quotaModel: family,
 	}
 	ok = true
 	return spec, nil
@@ -240,21 +259,9 @@ func agySettings() map[string]any {
 	}
 }
 
-// StartTelemetry has no file to read for Antigravity: turns arrive through
-// the PreInvocation hook (see AgyTurnTracker) and tokens through the print
-// output parser. It returns a no-op stop.
-func (a *Antigravity) StartTelemetry(_ context.Context, spec *LaunchSpec, onSample func(TelemetrySample)) (func(), error) {
-	if spec == nil {
-		return nil, errors.New("launch spec must not be nil")
-	}
-	if onSample == nil {
-		return nil, errors.New("onSample must not be nil")
-	}
-	return func() {}, nil
-}
-
 // agyParser turns `agy -p --output-format stream-json` output into ExecEvents.
 type agyParser struct {
+	turns          *turnSignal
 	conversationID string
 	announced      map[int]bool
 	done           TelemetrySample // totals from finished turns
@@ -295,6 +302,7 @@ type agyStreamLine struct {
 }
 
 func (p *agyParser) Parse(line []byte) []ExecEvent {
+	p.turns.start()
 	var ev agyStreamLine
 	if json.Unmarshal(bytes.TrimSpace(line), &ev) != nil {
 		return nil
@@ -392,6 +400,7 @@ func agyErrorText(status string, raw json.RawMessage) string {
 }
 
 func (p *agyParser) Finish() []ExecEvent {
+	p.turns.end()
 	p.done.InputTokens += p.turnIn
 	p.done.OutputTokens += p.turnOut
 	p.done.Turns++

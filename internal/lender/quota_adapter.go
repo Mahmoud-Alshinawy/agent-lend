@@ -171,6 +171,21 @@ func (e *QuotaEngine) ingestAdapterSampleForSession(leaseID, sessionID string, s
 	return transitions, saveErr
 }
 
+// leaseFiveHourUtilization is the lender's 5h usage for the lease's own
+// agent: Claude's global window, or the agent's window from its telemetry.
+// It is 0 until the agent has reported one.
+func (e *QuotaEngine) leaseFiveHourUtilization(r *LeaseRecord) float64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if isClaudeLease(r) {
+		return e.lastFiveHourPct
+	}
+	if ws := e.agentWindows[leaseAgent(r)]; ws != nil {
+		return ws.lastFiveHourPct
+	}
+	return 0
+}
+
 func (e *QuotaEngine) expireLeaseLocked(l *LeaseRecord, now time.Time, reason string) QuotaTransition {
 	l.State = protocol.LeaseExpired
 	l.PauseCause = PauseNone

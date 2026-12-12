@@ -105,6 +105,12 @@ type LaunchSpec struct {
 	// telemetryDir and telemetryEnv locate the agent's own usage records.
 	telemetryDir string
 	telemetryEnv []string
+	// turns tells a quota poller when a turn starts and ends; the
+	// adapter's parser signals it. Nil for agents that don't poll.
+	turns *turnSignal
+	// quotaModel is the display family of the lease's model ("Gemini 4
+	// Neon"), used to pick its quota group; empty when unknown.
+	quotaModel string
 }
 
 // TurnArgs returns the argv (without Command) for one turn. resumeID is empty
@@ -199,6 +205,13 @@ type TelemetrySample struct {
 	InputTokens      int64
 	OutputTokens     int64
 	Turns            int64
+}
+
+// UsageProber is implemented by adapters that can read the lender's current
+// quota windows on demand, so the lender can refuse a lease that would start
+// inside its reserve. model is the borrower's requested model, or empty.
+type UsageProber interface {
+	ProbeUsage(ctx context.Context, model string) (TelemetrySample, error)
 }
 
 // QuotaCapabilities lists the lease caps an adapter's telemetry can enforce.

@@ -215,6 +215,11 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 		return nil, fmt.Errorf("load conversations: %w", err)
 	}
 	d.conversations = convs
+	if a, ok := reg.Lookup("agy"); ok {
+		if agy, ok := a.(*adapters.Antigravity); ok && agy.Logf == nil {
+			agy.Logf = d.logf
+		}
+	}
 
 	leaseStore := NewLeaseStore(paths.LeasesPath())
 	qOpts := append([]QuotaOption{
@@ -793,7 +798,7 @@ func (d *Daemon) leaseStatus(rec LeaseRecord) protocol.LeaseStatus {
 		MaxTurns:            rec.MaxTurns,
 		UsedTokens:          rec.UsedInputTokens + rec.UsedOutputTokens,
 		MaxTokens:           rec.MaxTokens,
-		FiveHourUtilization: snap.FiveHourUtilization,
+		FiveHourUtilization: d.quota.leaseFiveHourUtilization(&rec),
 		ReservePct:          snap.ReservePct,
 	}
 	if rec.ExpiresAt != nil {

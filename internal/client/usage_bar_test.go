@@ -66,15 +66,18 @@ func TestFormatUsageBar_AgentsAndTruncation(t *testing.T) {
 			wants: []string{"opencode @ host", "$1.25/$5.00", "1.5M tok"},
 		},
 		{
-			name:  "antigravity with turn cap",
+			name:  "antigravity with its 5h and weekly windows",
 			agent: "agy",
 			peer:  "host",
 			ev: &protocol.TurnEvent{
-				UsedTurns: 2,
-				MaxTurns:  5,
+				UsedFiveHourPct: f(0.8),
+				FiveHourCapPct:  f(10),
+				UsedWeeklyPct:   f(0.3),
+				UsedTokens:      10515,
+				UsedTurns:       2,
 			},
 			cols:  120,
-			wants: []string{"agy @ host", "2/5 turns"},
+			wants: []string{"agy @ host", "5h 0.8%/10%", "wk 0.3%", "10.5k tok", "2 turns"},
 		},
 	}
 
