@@ -284,6 +284,9 @@ func TestDaemon_AsyncApprovalDoesNotBlockHeartbeatAndCancelsOnStop(t *testing.T)
 		Config:   cfg,
 		Paths:    paths,
 		Platform: plat,
+		// A fake runner: the lender refuses Claude leases when the claude
+		// binary is missing, and CI has none.
+		LauncherOpts: []LauncherOption{WithProcessRunner(newFakeClaude()), WithLaunchStagger(0)},
 	})
 	if err != nil {
 		t.Fatalf("NewDaemon: %v", err)
@@ -350,6 +353,9 @@ func TestDaemon_PerPeerAutoApproveAndRevokePeer(t *testing.T) {
 		Config:   cfg,
 		Paths:    paths,
 		Platform: plat,
+		// A fake runner: the lender refuses Claude leases when the claude
+		// binary is missing, and CI has none.
+		LauncherOpts: []LauncherOption{WithProcessRunner(newFakeClaude()), WithLaunchStagger(0)},
 	})
 	if err != nil {
 		t.Fatalf("NewDaemon: %v", err)

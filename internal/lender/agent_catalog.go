@@ -1,0 +1,370 @@
+package lender
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/agent-lend/agent-lend/internal/adapters"
+	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/protocol"
+)
+
+const (
+	// agentCatalogTTL is how long detection results are served before they
+	// are refreshed in the background.
+	agentCatalogTTL = 60 * time.Second
+	// agentDetectTimeout bounds one detection pass over every agent.
+	agentDetectTimeout = 20 * time.Second
+)
+
+// Borrower-facing reasons. They name the blocker without lender-local
+// detail such as paths or version strings; doctor shows those instead.
+const (
+	reasonExperimentalOff = "lender hasn't enabled experimental agents"
+	reasonNotInstalled    = "not installed on the lender"
+	reasonNoAPIKeys       = "lender hasn't shared any API keys"
+)
+
+// AgentDetection is one agent's detection result plus the static facts the
+// availability rules need.
+type AgentDetection struct {
+	Name         string
+	Experimental bool
+	Limits       adapters.QuotaCapabilities
+	Result       adapters.DetectResult
+}
+
+// AgentAvailability is what the lender can lend for one agent. The embedded
+// LendableAgent is what borrowers see; the other fields stay on the lender
+// (doctor prints them).
+type AgentAvailability struct {
+	protocol.LendableAgent
+	Binary  string `json:"binary,omitempty"`
+	Version string `json:"version,omitempty"`
+	// Detail explains the problem with lender-local detail.
+	Detail string `json:"detail,omitempty"`
+	// Fixes are the commands that make the agent lendable, in order.
+	Fixes []string `json:"fixes,omitempty"`
+}
+
+// claudeLimits are the caps the Claude lease path enforces.
+var claudeLimits = adapters.QuotaCapabilities{FiveHourPct: true, WeeklyPct: true, USD: true, Turns: true}
+
+func quotaKind(l adapters.QuotaCapabilities) protocol.QuotaKind {
+	if l.HasPercentWindows() {
+		return protocol.QuotaPercentWindows
+	}
+	return protocol.QuotaUSDTokensTurns
+}
+
+// binaryConfigKey is the lender config key that points at an agent's binary.
+func binaryConfigKey(agent string) string {
+	if agent == "agy" {
+		return "antigravity_binary"
+	}
+	return agent + "_binary"
+}
+
+// signInCommand is the command that signs the lender in to an agent.
+func signInCommand(agent string) string {
+	switch agent {
+	case "claude":
+		return "claude (then run /login)"
+	case "codex":
+		return "codex login"
+	case "opencode":
+		return "opencode auth login"
+	default:
+		return agent
+	}
+}
+
+// sharedOpenCodeProviders returns the allowed providers that also hold an API
+// key, spelled as in allowed (the lease path canonicalizes to that spelling).
+func sharedOpenCodeProviders(allowed, keyed []string) []string {
+	var out []string
+	for _, a := range allowed {
+		a = strings.TrimSpace(a)
+		if a == "" {
+			continue
+		}
+		for _, k := range keyed {
+			if strings.EqualFold(a, strings.TrimSpace(k)) && !slices.ContainsFunc(out, func(o string) bool { return strings.EqualFold(o, a) }) {
+				out = append(out, a)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// BuildAgentAvailability decides, for each detected agent, whether it can be
+// lent under cfg. An agent is available only if its binary was found, it is
+// signed in, and the lender config allows it.
+func BuildAgentAvailability(dets []AgentDetection, cfg config.LenderConfig) []AgentAvailability {
+	out := make([]AgentAvailability, 0, len(dets))
+	for _, det := range dets {
+		r := det.Result
+		a := AgentAvailability{
+			LendableAgent: protocol.LendableAgent{
+				Name:         det.Name,
+				QuotaKind:    quotaKind(det.Limits),
+				Experimental: det.Experimental,
+			},
+			Binary:  r.Binary,
+			Version: r.Version,
+		}
+		var reasons, details, fixes []string
+		addFix := func(f string) {
+			if !slices.Contains(fixes, f) {
+				fixes = append(fixes, f)
+			}
+		}
+
+		// The lender's deliberate choice is the borrower's most useful reason.
+		if det.Experimental && !cfg.AllowExperimentalAgents {
+			reasons = append(reasons, reasonExperimentalOff)
+			details = append(details, "experimental agents are disabled in the lender config")
+		}
+		switch {
+		case r.Binary == "":
+			reasons = append(reasons, reasonNotInstalled)
+			details = append(details, nonEmpty(r.Problem, det.Name+" was not found on PATH"))
+			addFix(fmt.Sprintf("install %s, or: agent-lend config set lender.%s /path/to/%s", det.Name, binaryConfigKey(det.Name), det.Name))
+		case !r.AuthOK:
+			if det.Name == "opencode" {
+				reasons = append(reasons, reasonNoAPIKeys)
+			} else {
+				reasons = append(reasons, "lender isn't signed in to "+det.Name)
+			}
+			details = append(details, nonEmpty(r.Problem, "not signed in"))
+			addFix(signInCommand(det.Name))
+		case r.Problem != "":
+			reasons = append(reasons, det.Name+" isn't working on the lender")
+			details = append(details, r.Problem)
+		}
+
+		if det.Name == "opencode" && r.Binary != "" {
+			keyed := strings.Join(r.KeyProviders, ",")
+			shared := sharedOpenCodeProviders(cfg.AllowedOpenCodeProviders, r.KeyProviders)
+			switch {
+			case len(cfg.AllowedOpenCodeProviders) == 0:
+				reasons = append(reasons, reasonNoAPIKeys)
+				details = append(details, "allowed_opencode_providers is empty")
+				addFix("agent-lend config set lender.allowed_opencode_providers " + nonEmpty(keyed, "<name>"))
+			case len(shared) == 0 && r.AuthOK:
+				reasons = append(reasons, reasonNoAPIKeys)
+				details = append(details, fmt.Sprintf("no API key for any allowed provider (%s)", strings.Join(cfg.AllowedOpenCodeProviders, ", ")))
+				addFix(signInCommand("opencode"))
+				if keyed != "" {
+					addFix("agent-lend config set lender.allowed_opencode_providers " + keyed)
+				}
+			}
+			a.Providers = shared
+		}
+		if det.Experimental && !cfg.AllowExperimentalAgents {
+			addFix("agent-lend config set lender.allow_experimental_agents true")
+		}
+
+		a.Available = len(reasons) == 0
+		if !a.Available {
+			a.Reason = reasons[0]
+			a.Providers = nil
+		}
+		a.Detail = strings.Join(details, "; ")
+		a.Fixes = fixes
+		out = append(out, a)
+	}
+	return out
+}
+
+func nonEmpty(s, fallback string) string {
+	if strings.TrimSpace(s) == "" {
+		return fallback
+	}
+	return s
+}
+
+// detectAgents runs every agent's detection in parallel.
+func detectAgents(ctx context.Context, reg *adapters.Registry, claude func() adapters.DetectResult) []AgentDetection {
+	ads := reg.All()
+	out := make([]AgentDetection, 1+len(ads))
+	out[0] = AgentDetection{Name: "claude", Limits: claudeLimits, Result: claude()}
+	var wg sync.WaitGroup
+	for i, ad := range ads {
+		out[i+1] = AgentDetection{Name: ad.Name(), Experimental: ad.Experimental(), Limits: ad.Limits()}
+		wg.Add(1)
+		go func(i int, ad adapters.Adapter) {
+			defer wg.Done()
+			out[i+1].Result = ad.Detect(ctx)
+		}(i, ad)
+	}
+	wg.Wait()
+	return out
+}
+
+// DetectClaude reports whether the claude binary can be started. Sign-in is
+// not checked: Claude Code may keep its login in the OS keychain, an
+// environment token or an apiKeyHelper, so a missing credentials file proves
+// nothing. An expired login is reported on the first turn instead.
+func (l *Launcher) DetectClaude() adapters.DetectResult {
+	res := adapters.DetectResult{Agent: "claude", AuthOK: true}
+	bin := l.claudeBinary()
+	switch l.runner.(type) {
+	case ExecRunner, *ExecRunner:
+	default:
+		// A substitute runner (tests) starts the process itself.
+		res.Binary = bin
+		return res
+	}
+	p, err := exec.LookPath(bin)
+	if err != nil {
+		res.Problem = fmt.Sprintf("%q was not found on PATH", bin)
+		return res
+	}
+	res.Binary = p
+	return res
+}
+
+// agentCatalog caches detection results. A stale cache is served at once
+// while a refresh runs in the background, so agents.list stays fast; only
+// the first request after start waits for detection.
+type agentCatalog struct {
+	detect func(context.Context) []AgentDetection
+	base   context.Context // cancelled when the daemon stops
+	ttl    time.Duration
+	now    func() time.Time
+
+	mu      sync.Mutex
+	dets    []AgentDetection
+	at      time.Time
+	running chan struct{} // closed when the in-flight refresh ends
+}
+
+func newAgentCatalog(base context.Context, detect func(context.Context) []AgentDetection) *agentCatalog {
+	return &agentCatalog{detect: detect, base: base, ttl: agentCatalogTTL, now: time.Now}
+}
+
+// get returns detection results. refresh forces a new pass and waits for it.
+func (c *agentCatalog) get(ctx context.Context, refresh bool) ([]AgentDetection, error) {
+	c.mu.Lock()
+	cached, have := c.dets, c.dets != nil
+	if have && !refresh && c.now().Sub(c.at) < c.ttl {
+		c.mu.Unlock()
+		return cached, nil
+	}
+	done := c.startLocked()
+	c.mu.Unlock()
+	if have && !refresh {
+		return cached, nil
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.dets == nil {
+		return nil, errors.New("agent detection did not finish")
+	}
+	return c.dets, nil
+}
+
+func (c *agentCatalog) startLocked() chan struct{} {
+	if c.running != nil {
+		return c.running
+	}
+	done := make(chan struct{})
+	c.running = done
+	go func() {
+		ctx, cancel := context.WithTimeout(c.base, agentDetectTimeout)
+		dets := c.detect(ctx)
+		cancel()
+		c.mu.Lock()
+		if c.base.Err() == nil {
+			c.dets, c.at = dets, c.now()
+		}
+		c.running = nil
+		c.mu.Unlock()
+		close(done)
+	}()
+	return done
+}
+
+// LendableAgents reports which agents this lender can lend right now under
+// its current config. refresh forces fresh detection (doctor uses it).
+func (d *Daemon) LendableAgents(ctx context.Context, refresh bool) ([]AgentAvailability, error) {
+	dets, err := d.agentCatalog.get(ctx, refresh)
+	if err != nil {
+		return nil, err
+	}
+	return BuildAgentAvailability(dets, d.policyConfig()), nil
+}
+
+// DetectLendableAgents runs detection once without a daemon, for doctor when
+// the daemon is not running.
+func DetectLendableAgents(ctx context.Context, cfg config.LenderConfig) []AgentAvailability {
+	if cfg.ClaudeBinary == "" {
+		cfg.ClaudeBinary = config.DefaultClaudeBinary
+	}
+	l := &Launcher{cfg: cfg, runner: ExecRunner{}}
+	ctx, cancel := context.WithTimeout(ctx, agentDetectTimeout)
+	defer cancel()
+	return BuildAgentAvailability(detectAgents(ctx, buildAdapterRegistry(cfg), l.DetectClaude), cfg)
+}
+
+// policyConfig returns the daemon's config with the lending policy
+// (allow_experimental_agents, allowed_opencode_providers) re-read from
+// lender.json, so `agent-lend config set` applies without a restart. If the
+// file cannot be read the policy the daemon started with stays in force.
+func (d *Daemon) policyConfig() config.LenderConfig {
+	cfg := d.cfg
+	if d.configPath == "" {
+		return cfg
+	}
+	fresh, err := config.LoadLenderConfig(d.configPath)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		fresh = config.DefaultLenderConfig()
+	case err != nil:
+		d.logf("lender config unreadable, keeping the lending policy from start-up: %v", err)
+		return cfg
+	}
+	cfg.AllowExperimentalAgents = fresh.AllowExperimentalAgents
+	cfg.AllowedOpenCodeProviders = fresh.AllowedOpenCodeProviders
+	return cfg
+}
+
+func (pc *peerConn) handleAgentsList(env protocol.Envelope) {
+	ctx, cancel := context.WithTimeout(context.Background(), agentDetectTimeout+5*time.Second)
+	defer cancel()
+	go func() {
+		select {
+		case <-pc.closeCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	list, err := pc.daemon.LendableAgents(ctx, false)
+	if err != nil {
+		_ = pc.codec.WriteMessage(protocol.MsgError, env.ID, protocol.ErrorMessage{
+			Code:    "unavailable",
+			Message: "agent detection did not finish; try again",
+			RefID:   env.ID,
+		})
+		return
+	}
+	resp := protocol.AgentsListResponse{Agents: make([]protocol.LendableAgent, 0, len(list))}
+	for _, a := range list {
+		resp.Agents = append(resp.Agents, a.LendableAgent)
+	}
+	_ = pc.codec.WriteMessage(protocol.MsgAgentsListResponse, env.ID, resp)
+}

@@ -208,17 +208,16 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 		RequestedModel: *sf.model,
 		WorkdirHint:    env.project,
 	}
-	if *sf.exec == "" && !hasAnyLeaseLimitFlag(explicit) {
-		if err := a.pickLeaseRequest(&req, agentSpecified); err != nil {
-			return err
-		}
-	}
-
 	conn, err := client.Connect(ctx, env.peer, a.dialOptions(env.bcfg))
 	if err != nil {
 		return err
 	}
 	defer func() { _ = conn.Close() }()
+
+	interactive := *sf.exec == "" && !hasAnyLeaseLimitFlag(explicit)
+	if err := a.prepareLease(ctx, conn, env.peer.Name, &req, agentSpecified, interactive); err != nil {
+		return err
+	}
 
 	fmt.Fprintf(a.err, "Waiting for %s to approve the %s lease...\n", sanitizeMenuText(env.peer.Name), canonicalAgent(req.Agent))
 	approval, err := conn.RequestLease(ctx, req)

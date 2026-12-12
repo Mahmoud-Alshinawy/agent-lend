@@ -20,9 +20,17 @@ type fakeLender struct {
 	ln  net.Listener
 	pin string
 	wg  sync.WaitGroup
+	// agents, when set, answers agents.list. Unset, the fake behaves like a
+	// lender that predates agents.list.
+	agents *protocol.AgentsListResponse
 }
 
 func startFakeLender(t *testing.T) *fakeLender {
+	t.Helper()
+	return startFakeLenderWithAgents(t, nil)
+}
+
+func startFakeLenderWithAgents(t *testing.T, agents *protocol.AgentsListResponse) *fakeLender {
 	t.Helper()
 	_, _, cert, err := crypto.GenerateSelfSignedCert("fake-lender", time.Hour)
 	if err != nil {
@@ -36,7 +44,7 @@ func startFakeLender(t *testing.T) *fakeLender {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fakeLender{ln: ln, pin: pin}
+	f := &fakeLender{ln: ln, pin: pin, agents: agents}
 	f.wg.Add(1)
 	go func() {
 		defer f.wg.Done()
@@ -81,6 +89,15 @@ func (f *fakeLender) serve(c net.Conn) {
 			_ = codec.WriteMessage(protocol.MsgHeartbeatAck, env.ID, protocol.HeartbeatAck{})
 		case protocol.MsgLeaseRelease:
 			_ = codec.WriteMessage(protocol.MsgError, env.ID, protocol.ErrorMessage{Code: "not_found", Message: "lease not found"})
+		case protocol.MsgAgentsList:
+			if f.agents != nil {
+				_ = codec.WriteMessage(protocol.MsgAgentsListResponse, env.ID, f.agents)
+				continue
+			}
+			fallthrough
+		default:
+			// What every lender does with a message type it doesn't know.
+			_ = codec.WriteMessage(protocol.MsgError, env.ID, protocol.ErrorMessage{Code: "unsupported_message", Message: "unsupported control message type"})
 		}
 	}
 }

@@ -224,6 +224,9 @@ type DetectResult struct {
 	Experimental bool
 	// Problem explains why the agent cannot be lent; empty when usable.
 	Problem string
+	// KeyProviders lists the integrations signed in with an API key (OpenCode
+	// only). Names only: credentials never leave the adapter.
+	KeyProviders []string
 }
 
 // Usable reports whether a lease for this agent can start.

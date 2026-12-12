@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -95,6 +96,12 @@ func validateAdapterLeaseRequest(ctx context.Context, reg *adapters.Registry, cf
 			reason = "not installed or not signed in"
 		}
 		return nil, fmt.Errorf("agent %q is not usable on lender: %s", ad.Name(), reason)
+	}
+	// Real detection always lists the API-key integrations when it succeeds.
+	if ad.Name() == "opencode" && len(res.KeyProviders) > 0 && !slices.ContainsFunc(res.KeyProviders, func(k string) bool {
+		return strings.EqualFold(strings.TrimSpace(k), strings.TrimSpace(req.Provider))
+	}) {
+		return nil, fmt.Errorf("lender has no API key for OpenCode provider %q", req.Provider)
 	}
 	return ad, nil
 }

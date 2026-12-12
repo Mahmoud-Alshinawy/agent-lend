@@ -292,6 +292,14 @@ func (pc *peerConn) controlLoop() {
 			pc.handleLeaseStatus(env)
 		case protocol.MsgSessionClose:
 			pc.handleSessionClose(env)
+		case protocol.MsgAgentsList:
+			// Detection can take seconds on the first request; don't block
+			// heartbeats behind it.
+			pc.daemon.wg.Add(1)
+			go func(e protocol.Envelope) {
+				defer pc.daemon.wg.Done()
+				pc.handleAgentsList(e)
+			}(env)
 		default:
 			_ = pc.codec.WriteMessage(protocol.MsgError, env.ID, protocol.ErrorMessage{
 				Code:    "unsupported_message",
@@ -352,6 +360,7 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		agent = "claude"
 	}
 
+	policy := pc.daemon.policyConfig()
 	var ad adapters.Adapter
 	var reading UsageReading
 	if agent == "claude" {
@@ -361,6 +370,15 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 				Agent:     agent,
 				Approved:  false,
 				Reason:    "claude does not support --tokens caps (use --5h, --weekly, --usd, --turns, or --hours)",
+			})
+			return
+		}
+		if res := pc.daemon.launcher.DetectClaude(); res.Binary == "" {
+			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
+				RequestID: req.RequestID,
+				Agent:     agent,
+				Approved:  false,
+				Reason:    "claude: " + reasonNotInstalled,
 			})
 			return
 		}
@@ -378,7 +396,7 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		}
 	} else {
 		var err error
-		ad, err = validateAdapterLeaseRequest(context.Background(), pc.daemon.adapters, pc.daemon.cfg, req)
+		ad, err = validateAdapterLeaseRequest(context.Background(), pc.daemon.adapters, policy, req)
 		if err != nil {
 			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
 				RequestID: req.RequestID,
@@ -390,7 +408,7 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		}
 		agent = ad.Name()
 		if agent == "opencode" {
-			req.Provider = canonicalOpenCodeProvider(pc.daemon.cfg.AllowedOpenCodeProviders, req.Provider)
+			req.Provider = canonicalOpenCodeProvider(policy.AllowedOpenCodeProviders, req.Provider)
 		}
 	}
 
@@ -643,7 +661,7 @@ func (pc *peerConn) handleSessionOpen(env protocol.Envelope) {
 	var ad adapters.Adapter
 	if rec.Agent != "" && rec.Agent != "claude" {
 		var err error
-		ad, err = pc.daemon.adapters.Resolve(rec.Agent, pc.daemon.cfg.AllowExperimentalAgents)
+		ad, err = pc.daemon.adapters.Resolve(rec.Agent, pc.daemon.policyConfig().AllowExperimentalAgents)
 		if err != nil {
 			releaseSlot()
 			pc.rejectOpen(env, req.SessionID, err.Error())

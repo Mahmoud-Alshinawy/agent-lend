@@ -1,0 +1,142 @@
+package client
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/agent-lend/agent-lend/internal/protocol"
+)
+
+// LenderError is an error reply the lender sent on the control stream.
+type LenderError struct {
+	Code    string
+	Message string
+}
+
+func (e *LenderError) Error() string {
+	return fmt.Sprintf("lender error %s: %s", e.Code, e.Message)
+}
+
+// LendableAgents asks which agents the lender can lend right now. The list is
+// sanitized and capped (see SanitizeLendableAgents). It returns nil and no
+// error when the lender is too old to answer; callers then offer every agent
+// as before. A lender that can lend nothing returns an empty, non-nil list.
+func (c *Conn) LendableAgents(ctx context.Context) ([]protocol.LendableAgent, error) {
+	env, err := c.call(ctx, protocol.MsgAgentsList, protocol.AgentsListRequest{})
+	var lerr *LenderError
+	if errors.As(err, &lerr) && lerr.Code == "unsupported_message" {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	resp, err := protocol.DecodePayload[protocol.AgentsListResponse](env)
+	if err != nil {
+		return nil, err
+	}
+	return SanitizeLendableAgents(resp.Agents), nil
+}
+
+// SanitizeLendableAgents makes a lender-supplied list safe to display: it
+// keeps at most protocol.MaxLendableAgents entries (and as many providers per
+// entry), strips terminal escapes and control characters from every string,
+// caps each at protocol.MaxLendableStringRunes runes and drops unnamed
+// entries. The result is never nil.
+func SanitizeLendableAgents(in []protocol.LendableAgent) []protocol.LendableAgent {
+	out := make([]protocol.LendableAgent, 0, min(len(in), protocol.MaxLendableAgents))
+	for _, a := range in {
+		if len(out) == protocol.MaxLendableAgents {
+			break
+		}
+		a.Name = strings.ToLower(cleanField(a.Name))
+		if a.Name == "" {
+			continue
+		}
+		a.Reason = cleanField(a.Reason)
+		a.QuotaKind = protocol.QuotaKind(cleanField(string(a.QuotaKind)))
+		var providers []string
+		for _, p := range a.Providers {
+			if len(providers) == protocol.MaxLendableAgents {
+				break
+			}
+			if p = cleanField(p); p != "" {
+				providers = append(providers, p)
+			}
+		}
+		a.Providers = providers
+		out = append(out, a)
+	}
+	return out
+}
+
+func cleanField(s string) string {
+	s = strings.TrimSpace(PlainText(s))
+	if utf8.RuneCountInString(s) <= protocol.MaxLendableStringRunes {
+		return s
+	}
+	runes := []rune(s)
+	return string(runes[:protocol.MaxLendableStringRunes-1]) + "…"
+}
+
+// PlainText strips ANSI escape sequences (CSI, OSC and two-byte escapes),
+// control characters and bidirectional overrides from untrusted text, leaving
+// only printable characters.
+func PlainText(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	const (
+		stNormal = iota
+		stEsc
+		stCSI
+		stOSC
+		stOSCEsc
+	)
+	state := stNormal
+	for _, r := range s {
+		switch state {
+		case stEsc:
+			switch r {
+			case '[':
+				state = stCSI
+			case ']':
+				state = stOSC
+			default:
+				state = stNormal
+			}
+			continue
+		case stCSI:
+			if r >= 0x40 && r <= 0x7e {
+				state = stNormal
+			}
+			continue
+		case stOSC:
+			switch r {
+			case 0x07:
+				state = stNormal
+			case 0x1b:
+				state = stOSCEsc
+			}
+			continue
+		case stOSCEsc:
+			if r == '\\' {
+				state = stNormal
+			} else {
+				state = stOSC
+			}
+			continue
+		}
+		if r == 0x1b {
+			state = stEsc
+			continue
+		}
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}

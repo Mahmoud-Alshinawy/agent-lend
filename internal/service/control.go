@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/lender"
 )
 
 // The control channel lets CLI commands (pair, revoke, status) reach the
@@ -38,6 +39,8 @@ const (
 	OpRevoke     = "revoke"
 	OpRevokePeer = "revoke_peer"
 	OpStatus     = "status"
+	// OpAgents re-detects the lendable agents and returns them (doctor).
+	OpAgents = "agents"
 )
 
 // ControlRequest is one CLI request to the daemon.
@@ -51,10 +54,11 @@ type ControlRequest struct {
 
 // ControlResponse is the daemon's reply.
 type ControlResponse struct {
-	Error  string        `json:"error,omitempty"`
-	Pair   *PairInfo     `json:"pair,omitempty"`
-	Status *DaemonStatus `json:"status,omitempty"`
-	Lease  *LeaseSummary `json:"lease,omitempty"`
+	Error  string                     `json:"error,omitempty"`
+	Pair   *PairInfo                  `json:"pair,omitempty"`
+	Status *DaemonStatus              `json:"status,omitempty"`
+	Lease  *LeaseSummary              `json:"lease,omitempty"`
+	Agents []lender.AgentAvailability `json:"agents,omitempty"`
 }
 
 // PairInfo is everything a borrower needs to join: the single-use code,

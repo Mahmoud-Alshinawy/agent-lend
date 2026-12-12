@@ -262,7 +262,7 @@ func (c *Conn) await(ctx context.Context, id string, ch chan protocol.Envelope) 
 		}
 		if env.Type == protocol.MsgError {
 			msg, _ := protocol.DecodePayload[protocol.ErrorMessage](env)
-			return env, fmt.Errorf("lender error %s: %s", msg.Code, msg.Message)
+			return env, &LenderError{Code: msg.Code, Message: msg.Message}
 		}
 		return env, nil
 	case <-ctx.Done():

@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/agent-lend/agent-lend/internal/client"
@@ -26,13 +26,30 @@ var errPickCancelled = errors.New("cancelled")
 // When defaultIdx < 0 (destructive actions), pressing Enter in line mode or
 // typing q cancels and returns errPickCancelled.
 func (a *app) pick(header, promptText string, options []string, defaultIdx int) (int, error) {
+	return a.pickSome(header, promptText, options, nil, defaultIdx)
+}
+
+// pickSome is pick with some entries shown but not selectable: disabled[i]
+// marks options[i]. Disabled entries are dimmed, the cursor skips them and
+// choosing one by number is refused.
+func (a *app) pickSome(header, promptText string, options []string, disabled []bool, defaultIdx int) (int, error) {
 	if len(options) == 0 {
 		return -1, errors.New("nothing to choose from")
 	}
-	if a.canUseRawPicker() {
-		return a.pickRaw(a.terminal(), header, options, defaultIdx)
+	if disabled != nil && len(disabled) != len(options) {
+		return -1, errors.New("picker: disabled must match options")
 	}
-	return a.pickLine(header, promptText, options, defaultIdx)
+	if disabled != nil && !slices.Contains(disabled, false) {
+		return -1, errors.New("nothing to choose from")
+	}
+	if a.canUseRawPicker() {
+		return a.pickRawSome(a.terminal(), header, options, disabled, defaultIdx)
+	}
+	return a.pickLineSome(header, promptText, options, disabled, defaultIdx)
+}
+
+func isDisabled(disabled []bool, i int) bool {
+	return i >= 0 && i < len(disabled) && disabled[i]
 }
 
 func (a *app) canUseRawPicker() bool {
@@ -44,13 +61,17 @@ func (a *app) canUseRawPicker() bool {
 }
 
 func (a *app) pickRaw(t client.Terminal, header string, options []string, defaultIdx int) (int, error) {
+	return a.pickRawSome(t, header, options, nil, defaultIdx)
+}
+
+func (a *app) pickRawSome(t client.Terminal, header string, options []string, disabled []bool, defaultIdx int) (int, error) {
 	ctx := a.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	restore, err := t.MakeRaw()
 	if err != nil {
-		return a.pickLine(header, "Pick an option", options, defaultIdx)
+		return a.pickLineSome(header, "Pick an option", options, disabled, defaultIdx)
 	}
 	defer func() { _ = restore() }()
 
@@ -66,6 +87,18 @@ func (a *app) pickRaw(t client.Terminal, header string, options []string, defaul
 		cursor = len(display) - 1
 	} else if defaultIdx >= 0 && defaultIdx < len(clean) {
 		cursor = defaultIdx
+	}
+	// move steps the cursor by dir, skipping disabled entries.
+	move := func(dir int) {
+		for range display {
+			cursor = (cursor + dir + len(display)) % len(display)
+			if !isDisabled(disabled, cursor) {
+				return
+			}
+		}
+	}
+	if isDisabled(disabled, cursor) {
+		move(1)
 	}
 
 	hint := "↑/↓ move, Enter select, q cancel"
@@ -94,6 +127,10 @@ func (a *app) pickRaw(t client.Terminal, header string, options []string, defaul
 				prefix = "q) "
 			}
 			label := truncateMenuRunes(opt, maxWidth-len(prefix)-6)
+			if isDisabled(disabled, i) {
+				fmt.Fprintf(&b, "    \x1b[2m%s%s\x1b[0m\r\n", prefix, label)
+				continue
+			}
 			if i == cursor {
 				fmt.Fprintf(&b, "  \x1b[1;36m› %s%s\x1b[0m\r\n", prefix, label)
 			} else {
@@ -162,15 +199,15 @@ func (a *app) pickRaw(t client.Terminal, header string, options []string, defaul
 					clearMenu("")
 					return -1, errPickCancelled
 				case "up", "k", "K":
-					cursor = (cursor - 1 + len(display)) % len(display)
+					move(-1)
 					render()
 				case "down", "j", "J":
-					cursor = (cursor + 1) % len(display)
+					move(1)
 					render()
 				default:
 					if len(key) == 1 && key[0] >= '1' && key[0] <= '9' {
 						idx := int(key[0] - '1')
-						if idx < len(clean) {
+						if idx < len(clean) && !isDisabled(disabled, idx) {
 							if destructive {
 								cursor = idx
 								render()
@@ -254,10 +291,18 @@ func truncateMenuRunes(s string, maxRunes int) string {
 }
 
 func (a *app) pickLine(header, promptText string, options []string, defaultIdx int) (int, error) {
+	return a.pickLineSome(header, promptText, options, nil, defaultIdx)
+}
+
+func (a *app) pickLineSome(header, promptText string, options []string, disabled []bool, defaultIdx int) (int, error) {
 	if header != "" {
 		fmt.Fprintln(a.err, header)
 	}
 	for i, opt := range options {
+		if isDisabled(disabled, i) {
+			fmt.Fprintf(a.err, "  -) %s\n", sanitizeMenuText(opt))
+			continue
+		}
 		fmt.Fprintf(a.err, "  %d) %s\n", i+1, sanitizeMenuText(opt))
 	}
 
@@ -289,6 +334,10 @@ func (a *app) pickLine(header, promptText string, options []string, defaultIdx i
 			return -1, errPickCancelled
 		}
 		n, convErr := strconv.Atoi(ans)
+		if convErr == nil && isDisabled(disabled, n-1) {
+			fmt.Fprintln(a.err, "That option isn't available; pick another.")
+			continue
+		}
 		if convErr == nil && n >= 1 && n <= len(options) {
 			return n - 1, nil
 		}
@@ -296,61 +345,9 @@ func (a *app) pickLine(header, promptText string, options []string, defaultIdx i
 	}
 }
 
-func sanitizeMenuText(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	const (
-		stNormal = iota
-		stEsc
-		stCSI
-		stOSC
-		stOSCEsc
-	)
-	state := stNormal
-	for _, r := range s {
-		switch state {
-		case stEsc:
-			switch r {
-			case '[':
-				state = stCSI
-			case ']':
-				state = stOSC
-			default:
-				state = stNormal
-			}
-			continue
-		case stCSI:
-			if r >= 0x40 && r <= 0x7e {
-				state = stNormal
-			}
-			continue
-		case stOSC:
-			switch r {
-			case 0x07:
-				state = stNormal
-			case 0x1b:
-				state = stOSCEsc
-			}
-			continue
-		case stOSCEsc:
-			if r == '\\' {
-				state = stNormal
-			} else {
-				state = stOSC
-			}
-			continue
-		}
-		if r == 0x1b {
-			state = stEsc
-			continue
-		}
-		if unicode.IsControl(r) {
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
-}
+// sanitizeMenuText strips terminal escapes and control characters from
+// untrusted text before it is shown in a menu.
+func sanitizeMenuText(s string) string { return client.PlainText(s) }
 
 func formatBorrowedOption(l client.BorrowedLease, tag bool) string {
 	agent := sanitizeMenuText(l.EffectiveAgent())
@@ -465,30 +462,23 @@ func hasAnyLeaseLimitFlag(explicit map[string]bool) bool {
 // specified), duration in hours, and quota cap so they never have to memorize
 // flags like --hours, --5h, or --weekly.
 func (a *app) pickLeaseRequest(req *protocol.LeaseRequest, agentSpecified bool) error {
+	return a.pickLeaseRequestFrom(req, agentSpecified, nil)
+}
+
+// pickLeaseRequestFrom is pickLeaseRequest offering only what the lender can
+// lend. A nil lendable (a lender too old to say) offers every agent.
+func (a *app) pickLeaseRequestFrom(req *protocol.LeaseRequest, agentSpecified bool, lendable lendableAgents) error {
 	if !agentSpecified {
-		agents := []string{"claude", "codex", "opencode", "agy"}
-		idx, err := a.pick("Agent:", "Pick an agent", []string{
-			"claude",
-			"codex",
-			"opencode",
-			"agy (experimental)",
-		}, 0)
-		if err != nil {
+		if err := a.pickAgent(req, lendable); err != nil {
 			return err
 		}
-		req.Agent = agents[idx]
 	}
 
 	agent := canonicalAgent(req.Agent)
 	if agent == "opencode" && req.Provider == "" {
-		prov, err := a.prompt("OpenCode provider (e.g. openrouter/anthropic)", "")
-		if err != nil {
+		if err := a.pickOpenCodeProvider(req, lendable); err != nil {
 			return err
 		}
-		if strings.EqualFold(prov, "q") || strings.EqualFold(prov, "cancel") {
-			return errPickCancelled
-		}
-		req.Provider = strings.TrimSpace(prov)
 	}
 
 	// Duration (hours).
