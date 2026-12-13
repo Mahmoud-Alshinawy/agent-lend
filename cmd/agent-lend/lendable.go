@@ -239,6 +239,7 @@ func (a *app) prepareLeaseList(ctx context.Context, src lendableSource, lenderNa
 			}
 			fmt.Fprintln(a.err, "Antigravity · Gemini Developer API billing (paid by the lender)")
 		}
+		fmt.Fprintln(a.err, "Warning: A low balance can shorten replies or block new requests even when some money remains.")
 		if req.Mode == protocol.ModeProxy && req.Agent == "opencode" {
 			for i := range lendable {
 				if lendable[i].Name == req.Agent {

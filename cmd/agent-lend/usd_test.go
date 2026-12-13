@@ -17,6 +17,30 @@ import (
 	"github.com/agent-lend/agent-lend/internal/service"
 )
 
+func TestBudgetWarningBeforePicker(t *testing.T) {
+	for _, agent := range []string{"opencode", "agy"} {
+		src := fakeSource{list: []protocol.LendableAgent{{
+			Name: agent, Available: true, USDVersion: protocol.USDVersion,
+			Modes: []string{protocol.ModeProxy}, ProxyProviders: []string{"gemini"},
+		}}}
+		input := "1\n1\n"
+		if agent == "opencode" {
+			src.list[0].ProxyProviders = []string{"deepseek"}
+			input += "1\n"
+		}
+		a, out := lineApp(input)
+		req := protocol.LeaseRequest{Mode: protocol.ModeProxy}
+		if err := a.prepareLease(t.Context(), src, "peer", &req, false, true); err != nil {
+			t.Fatal(agent, err, out.String())
+		}
+		s := out.String()
+		const warning = "A low balance can shorten replies or block new requests"
+		if strings.Count(s, warning) != 1 || strings.Index(s, warning) >= strings.Index(s, "Select borrowing budget") {
+			t.Errorf("%s: expected one warning before budget selection, got %q", agent, s)
+		}
+	}
+}
+
 func TestUSDPartialAndInvalid(t *testing.T) {
 	src := fakeSource{list: []protocol.LendableAgent{{Name: "opencode", Available: true, USDVersion: 1, Providers: []string{"openai", "deepseek"}, ProxyProviders: []string{"deepseek"}}}}
 	a, out := lineApp("1\n6\n2.50\n")
