@@ -54,7 +54,7 @@ func (c cli) run(t *testing.T, stdin string, args ...string) (string, string, in
 	if exitErr, ok := err.(*exec.ExitError); ok {
 		code = exitErr.ExitCode()
 	} else if err != nil {
-		t.Fatalf("%v: %v", args, err)
+		t.Fatalf("running CLI: %v", err)
 	}
 	return stdout.String(), stderr.String(), code
 }
@@ -76,26 +76,28 @@ func TestIntegration_CLI(t *testing.T) {
 	borrower := cli{bin: bin, root: filepath.Dir(filepath.Dir(w.borrowerPaths.ConfigDir))}
 	lenderCLI := cli{bin: bin, root: filepath.Dir(filepath.Dir(w.lenderPaths.ConfigDir))}
 
-	out, errOut, code := lenderCLI.run(t, "", "pair")
+	out, errOut, code := lenderCLI.run(t, "", "invite")
 	if code != 0 {
-		t.Fatalf("pair: %d %s", code, errOut)
+		t.Fatalf("invite: %d %s", code, errOut)
 	}
-	var pairCode, joinCmd string
+	var args []string
 	for _, line := range strings.Split(out, "\n") {
-		if rest, ok := strings.CutPrefix(line, "Pairing code: "); ok {
-			pairCode = strings.Fields(rest)[0]
-		}
 		if strings.HasPrefix(strings.TrimSpace(line), "agent-lend join ") {
-			joinCmd = strings.TrimSpace(line)
+			args = strings.Fields(line)[1:]
 		}
 	}
-	if pairCode == "" || joinCmd == "" {
-		t.Fatalf("pair output:\n%s", out)
+	if len(args) != 2 || strings.Contains(out, "Pairing code:") {
+		t.Fatal("expected a join command with a single private token")
 	}
 
-	args := strings.Fields(joinCmd)[1:]
-	if _, errOut, code = borrower.run(t, pairCode+"\n", args...); code != 0 {
-		t.Fatalf("join: %d %s", code, errOut)
+	// Run the printed command with empty stdin. A second machine must not
+	// be able to reuse the same command after the first one succeeds.
+	if _, errOut, code = borrower.run(t, "", args...); code != 0 || strings.Contains(errOut, "Pairing code:") {
+		t.Fatalf("one-paste join failed or prompted for a code (exit %d)", code)
+	}
+	other := cli{bin: bin, root: shortTempDir(t)}
+	if stdout, stderr, exit := other.run(t, "", args...); exit == 0 || strings.Contains(stdout+stderr, args[1]) {
+		t.Fatal("replayed invite was accepted or echoed")
 	}
 
 	out, errOut, code = borrower.run(t, "", "request", "--hours", "1", "--weekly", "20",
