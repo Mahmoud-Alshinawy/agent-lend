@@ -91,15 +91,21 @@ func validateAdapterLeaseRequest(ctx context.Context, reg *adapters.Registry, cf
 	detectCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	res := ad.Detect(detectCtx)
-	if !res.Usable() {
-		reason := res.Problem
-		if reason == "" {
-			reason = "not installed or not signed in"
+	if res.CheckFailed {
+		return nil, fmt.Errorf("%s: %s", ad.Name(), reasonCheckFailed)
+	}
+	if res.Binary == "" || !res.AuthOK || res.Problem != "" {
+		return nil, fmt.Errorf("agent %q is not usable on lender. Run agent-lend doctor there", ad.Name())
+	}
+	if req.Mode == protocol.ModeProxy {
+		if res.ProxyProblem != "" {
+			return nil, errors.New(res.ProxyProblem)
 		}
-		return nil, fmt.Errorf("agent %q is not usable on lender: %s", ad.Name(), reason)
+	} else if res.ChatProblem != "" {
+		return nil, fmt.Errorf("%s chat is unavailable on the lender. Run agent-lend doctor there", ad.Name())
 	}
 	// Real detection always lists the API-key integrations when it succeeds.
-	if ad.Name() == "opencode" && len(res.KeyProviders) > 0 && !slices.ContainsFunc(res.KeyProviders, func(k string) bool {
+	if ad.Name() == "opencode" && !slices.ContainsFunc(res.KeyProviders, func(k string) bool {
 		return strings.EqualFold(strings.TrimSpace(k), strings.TrimSpace(req.Provider))
 	}) {
 		return nil, fmt.Errorf("lender has no API key for OpenCode provider %q", req.Provider)

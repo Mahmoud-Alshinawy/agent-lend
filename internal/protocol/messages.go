@@ -174,6 +174,10 @@ type LeaseStatus struct {
 	Mode string `json:"mode,omitempty"`
 	// FiveHourResetsAt is when the lender's 5-hour window resets, if known.
 	FiveHourResetsAt *time.Time `json:"five_hour_resets_at,omitempty"`
+	// Only sent when the agent reports a fresh account reading, including zero.
+	FiveHourKnown  bool       `json:"five_hour_known,omitempty"`
+	WeeklyKnown    bool       `json:"weekly_known,omitempty"`
+	WeeklyResetsAt *time.Time `json:"weekly_resets_at,omitempty"`
 }
 
 // LeasePause pauses or resumes an active lease (e.g., when lender reserve is hit).

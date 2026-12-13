@@ -402,3 +402,19 @@ func TestPrepareLeaseAgyModel(t *testing.T) {
 		}
 	})
 }
+
+func TestModeSpecificPickerRestrictions(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct{ available, wanted string }{
+		{protocol.ModeChat, protocol.ModeProxy},
+		{protocol.ModeProxy, protocol.ModeChat},
+	} {
+		a, _ := lineApp("")
+		src := fakeSource{list: []protocol.LendableAgent{{Name: "codex", Available: true, Modes: []string{tt.available}}}}
+		req := protocol.LeaseRequest{Agent: "codex", Mode: tt.wanted}
+		err := a.prepareLease(context.Background(), src, "test", &req, true, false)
+		if err == nil || !strings.Contains(err.Error(), "--chat") || !src.list[0].Available {
+			t.Fatalf("got %v, source %v", err, src)
+		}
+	}
+}

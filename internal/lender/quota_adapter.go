@@ -11,9 +11,10 @@ import (
 // agentWindowState tracks 5h and 7d rate-limit windows for one non-Claude agent
 // (e.g. "codex"), isolated from Claude's global windows and ratelimits.json.
 type agentWindowState struct {
-	hasFiveHourBaseline  bool
-	lastFiveHourPct      float64
-	lastFiveHourResetsAt time.Time
+	fiveHourObservedAt, sevenDayObservedAt time.Time
+	hasFiveHourBaseline                    bool
+	lastFiveHourPct                        float64
+	lastFiveHourResetsAt                   time.Time
 
 	hasSevenDayBaseline  bool
 	lastSevenDayPct      float64
@@ -125,6 +126,7 @@ func (e *QuotaEngine) ingestAdapterSampleForSession(leaseID, sessionID string, s
 		if sample.SevenDayResetsAt != nil && *sample.SevenDayResetsAt > 0 {
 			resetsAt = time.Unix(*sample.SevenDayResetsAt, 0).UTC()
 		}
+		ws.sevenDayObservedAt = now
 		transitions = append(transitions, e.applyAgentSevenDayLocked(agent, ws, *sample.SevenDayUsedPct, resetsAt, now)...)
 		dirty = true
 	}
@@ -135,6 +137,7 @@ func (e *QuotaEngine) ingestAdapterSampleForSession(leaseID, sessionID string, s
 		if sample.FiveHourResetsAt != nil && *sample.FiveHourResetsAt > 0 {
 			resetsAt = time.Unix(*sample.FiveHourResetsAt, 0).UTC()
 		}
+		ws.fiveHourObservedAt = now
 		transitions = append(transitions, e.applyAgentFiveHourLocked(agent, ws, *sample.FiveHourUsedPct, resetsAt, now)...)
 		dirty = true
 	}
@@ -219,7 +222,7 @@ func (e *QuotaEngine) applyAgentSevenDayLocked(agent string, ws *agentWindowStat
 			if l.IsTerminal() || l.Balance.Version != 0 || leaseAgent(l) != agent {
 				continue
 			}
-			if l.StopAtWeeklyReset {
+			if l.StopAtWeeklyReset && l.CreatedAt.Before(ws.lastSevenDayResetsAt) {
 				l.LastResetsAt = resetsAt
 				transitions = append(transitions, e.expireLeaseLocked(l, now, "weekly quota reset reached"))
 			} else {

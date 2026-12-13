@@ -222,8 +222,14 @@ func renderWatchScreen(st *service.DaemonStatus, cursor int, notice, confirmLabe
 			fhReset = fmt.Sprintf(", resets in %s", shortDur(rem))
 		}
 	}
-	fmt.Fprintf(&b, "  5-hour quota: %s %3.0f%%  (reserve %d%%%s)\n", quotaMeter(st.FiveHourPct, 20), st.FiveHourPct, st.ReservePct, fhReset)
-	fmt.Fprintf(&b, "  Weekly quota: %s %3.0f%%\n\n", quotaMeter(st.WeeklyPct, 20), st.WeeklyPct)
+	meter := func(pct float64, known bool) string {
+		if !known {
+			return "awaiting fresh usage"
+		}
+		return fmt.Sprintf("%s %3.0f%%", quotaMeter(pct, 20), pct)
+	}
+	fmt.Fprintf(&b, "  Claude 5-hour quota: %s  (reserve %d%%%s)\n", meter(st.FiveHourPct, st.FiveHourKnown), st.ReservePct, fhReset)
+	fmt.Fprintf(&b, "  Claude weekly quota: %s\n\n", meter(st.WeeklyPct, st.WeeklyKnown))
 
 	active := activeWatchLeases(st)
 	var ended []service.LeaseSummary

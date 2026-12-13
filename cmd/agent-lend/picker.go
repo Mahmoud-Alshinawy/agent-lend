@@ -391,10 +391,11 @@ func formatLentOption(l service.LeaseSummary, tag bool) string {
 	if state != "" {
 		details = append(details, state)
 	}
-	if l.WeeklyCapPct > 0 {
-		details = append(details, fmt.Sprintf("wk %.1f%%/%.0f%%", l.UsedWeeklyPct, l.WeeklyCapPct))
-	} else if l.UsedWeeklyPct > 0 {
-		details = append(details, fmt.Sprintf("wk %.1f%%", l.UsedWeeklyPct))
+	if l.FiveHourCapPct > 0 || l.UsedFiveHourPct > 0 || l.Proxy {
+		details = append(details, client.LeaseWindowText("5h", l.UsedFiveHourPct, l.FiveHourCapPct, !l.Proxy || l.FiveHourKnown || l.UsedFiveHourPct > 0))
+	}
+	if l.WeeklyCapPct > 0 || l.UsedWeeklyPct > 0 || l.WeeklyKnown {
+		details = append(details, client.LeaseWindowText("wk", l.UsedWeeklyPct, l.WeeklyCapPct, !l.Proxy || l.WeeklyKnown || l.UsedWeeklyPct > 0))
 	}
 	if l.Balance.Version != 0 {
 		details = append(details, client.USDStatus(l.Provider, l.Balance), l.Balance.Source())
@@ -429,7 +430,7 @@ func formatLenderOption(p config.Peer) string {
 // multiple lenders exist and interactive is true, it shows a quick picker
 // instead of failing.
 func (a *app) resolveOrPickLender(peersPath, name, fallback string, interactive bool) (config.Peer, error) {
-	if name != "" || fallback != "" || !interactive {
+	if name != "" || !interactive {
 		return client.FindLender(peersPath, name, fallback)
 	}
 	lenders, err := client.ListLenders(peersPath)
@@ -443,10 +444,15 @@ func (a *app) resolveOrPickLender(peersPath, name, fallback string, interactive 
 		return lenders[0], nil
 	default:
 		opts := make([]string, len(lenders))
+		preferred := 0
 		for i, p := range lenders {
 			opts[i] = formatLenderOption(p)
+			if fallback != "" && (p.ID == fallback || strings.EqualFold(p.Name, fallback)) {
+				preferred = i
+				opts[i] += " (default)"
+			}
 		}
-		idx, err := a.pick("Paired lenders:", "Pick a lender", opts, 0)
+		idx, err := a.pick("Paired lenders:", "Pick a lender", opts, preferred)
 		if err != nil {
 			return config.Peer{}, err
 		}
@@ -601,4 +607,37 @@ func (a *app) promptInt(question string, minVal, maxVal int64) (int64, error) {
 		}
 		fmt.Fprintf(a.err, "Enter a whole number between %d and %d (or q to cancel).\n", minVal, maxVal)
 	}
+}
+
+// chooseSession returns nil to start a new session. Even one lease needs a
+// choice if it would otherwise hide another paired lender.
+func (a *app) chooseSession(path, peer string, leases []client.BorrowedLease, interactive bool) (*client.BorrowedLease, error) {
+	if len(leases) == 0 {
+		return nil, nil
+	}
+	if !interactive {
+		return &leases[0], nil
+	}
+	if len(leases) == 1 {
+		if peer != "" {
+			return &leases[0], nil
+		}
+		lenders, err := client.ListLenders(path)
+		if err != nil {
+			return nil, err
+		}
+		if len(lenders) < 2 {
+			return &leases[0], nil
+		}
+	}
+	opts := make([]string, 0, len(leases)+1)
+	for _, l := range leases {
+		opts = append(opts, formatBorrowedOption(l, false))
+	}
+	opts = append(opts, "Start a new session...")
+	idx, err := a.pick("Active sessions:", "Pick a session", opts, 0)
+	if err != nil || idx == len(leases) {
+		return nil, err
+	}
+	return &leases[idx], nil
 }

@@ -210,6 +210,20 @@ func (a *app) prepareLeaseList(ctx context.Context, src lendableSource, lenderNa
 		lendable = append(lendableAgents{}, lendable...)
 	}
 	agyMode(lendable, req.Mode)
+	for i := range lendable {
+		ag := &lendable[i]
+		if !ag.Available || len(ag.Modes) == 0 || ag.Name == "agy" {
+			continue
+		}
+		if req.Mode != protocol.ModeProxy && !containsFold(ag.Modes, protocol.ModeChat) {
+			ag.Available = false
+			ag.Reason = "native mode only. Update the lender CLI or omit --chat"
+		}
+		if req.Mode == protocol.ModeProxy && !containsFold(ag.Modes, protocol.ModeProxy) {
+			ag.Available = false
+			ag.Reason = "only --chat is available on the lender"
+		}
+	}
 	if req.Mode == protocol.ModeProxy {
 		orderGeminiPicker(lendable)
 	}

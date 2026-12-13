@@ -254,16 +254,22 @@ type DetectResult struct {
 	Version      string
 	AuthOK       bool
 	Experimental bool
-	// Problem explains why the agent cannot be lent; empty when usable.
+	// CheckFailed distinguishes a broken CLI or failed probe from no login.
+	CheckFailed bool
+	// A lender runs the local agent only for chat. A working proxy may
+	// still have a CLI too old for chat's verified tool restrictions.
+	ChatProblem  string
+	ProxyProblem string
+	// Problem prevents lending in either mode.
 	Problem string
 	// KeyProviders lists the integrations signed in with an API key (OpenCode
 	// only). Names only: credentials never leave the adapter.
 	KeyProviders []string
 }
 
-// Usable reports whether a lease for this agent can start.
+// Usable reports whether a lender-side chat can start.
 func (d DetectResult) Usable() bool {
-	return d.Binary != "" && d.AuthOK && d.Problem == ""
+	return d.Binary != "" && d.AuthOK && d.Problem == "" && d.ChatProblem == ""
 }
 
 // Registry looks up adapters by name or alias.

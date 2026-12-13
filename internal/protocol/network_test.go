@@ -152,3 +152,21 @@ func TestDetectEndpoints(t *testing.T) {
 		t.Error("TailscaleOnline = false, want true")
 	}
 }
+
+func TestPreferRoute(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, src, want string }{
+		{"wifi after VMware", "192.168.1.20", "192.168.1.20"},
+		{"route disappeared", "192.168.9.1", "192.168.7.1"},
+		{"tailnet excluded", "100.100.0.1", "192.168.7.1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addrs := []netip.Addr{netip.MustParseAddr("192.168.7.1"), netip.MustParseAddr("192.168.165.1"), netip.MustParseAddr("192.168.1.20"), netip.MustParseAddr("100.100.0.1")}
+			preferRoute(addrs, netip.MustParseAddr(tc.src))
+			all, got := selectLANIPs(addrs)
+			if got != tc.want || len(all) != 3 || !slices.Contains(all, "192.168.1.20") {
+				t.Fatalf("preferred=%s, all=%v", got, all)
+			}
+		})
+	}
+}

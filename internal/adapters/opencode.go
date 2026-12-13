@@ -57,6 +57,7 @@ type opencodeCredential struct {
 	Active        bool   `json:"active"`
 	Value         struct {
 		Type string `json:"type"`
+		Key  string `json:"key"`
 	} `json:"value"`
 }
 
@@ -73,29 +74,34 @@ func (o *OpenCode) Detect(ctx context.Context) DetectResult {
 	res.Binary = bin
 	out, err := o.run(ctx, runRequest{Name: bin, Args: []string{"--version"}, Timeout: 15 * time.Second})
 	if err != nil {
+		res.CheckFailed = true
 		res.Problem = fmt.Sprintf("opencode --version failed: %v", err)
 		return res
 	}
 	res.Version = parseVersion(out)
 	if !versionAtLeast(res.Version, opencodeMinVersion) {
-		res.Problem = fmt.Sprintf("opencode %s is older than %s, the version agent-lend's lockdown was verified against; run `opencode upgrade`", res.Version, opencodeMinVersion)
-		return res
+		res.ChatProblem = fmt.Sprintf("opencode %s is older than %s, the version agent-lend's lockdown was verified against; run `opencode upgrade`", res.Version, opencodeMinVersion)
 	}
 	raw, err := o.run(ctx, runRequest{Name: bin, Args: []string{"auth", "export", "--standalone"}, Env: o.lenderEnv, Timeout: opencodeCmdTimeout})
 	if err != nil {
-		res.Problem = fmt.Sprintf("read OpenCode credentials: %v", err)
+		res.CheckFailed = true
+		res.Problem = "OpenCode credential check failed. Check `opencode auth list` and update OpenCode"
 		return res
 	}
+	defer clear(raw)
 	var creds []opencodeCredential
 	if err := json.Unmarshal(raw, &creds); err != nil {
+		res.CheckFailed = true
 		res.Problem = "OpenCode printed credentials agent-lend can't read; check `opencode auth list`"
 		return res
 	}
-	var keys, oauth []string
+	var oauth []string
 	for _, c := range creds {
 		if c.Value.Type == "key" {
-			keys = append(keys, c.IntegrationID)
-			if c.IntegrationID != "" && !slices.Contains(res.KeyProviders, c.IntegrationID) {
+			if c.Value.Key == "" || c.IntegrationID == "" {
+				continue
+			}
+			if !slices.Contains(res.KeyProviders, c.IntegrationID) {
 				res.KeyProviders = append(res.KeyProviders, c.IntegrationID)
 			}
 		} else {
@@ -103,7 +109,7 @@ func (o *OpenCode) Detect(ctx context.Context) DetectResult {
 		}
 	}
 	switch {
-	case len(keys) > 0:
+	case len(res.KeyProviders) > 0:
 		res.AuthOK = true
 	case len(oauth) > 0:
 		res.Problem = fmt.Sprintf("OpenCode is signed in only through OAuth (%s); only API-key integrations can be lent for now. Add one with `opencode auth login`", strings.Join(oauth, ", "))

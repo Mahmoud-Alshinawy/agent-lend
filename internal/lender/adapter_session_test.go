@@ -58,7 +58,7 @@ func TestValidateAdapterLeaseRequest_OpenCodeAllowlistAndAgyGate(t *testing.T) {
 
 	reg, err := adapters.NewRegistry(
 		&stubAdapter{name: "codex", usable: true, limits: adapters.QuotaCapabilities{FiveHourPct: true, WeeklyPct: true, Tokens: true, Turns: true}},
-		&stubAdapter{name: "opencode", usable: true, limits: adapters.QuotaCapabilities{USD: true, Tokens: true, Turns: true}},
+		&stubDetect{Adapter: adapters.NewOpenCode(), res: adapters.DetectResult{Agent: "opencode", Binary: "opencode", AuthOK: true, KeyProviders: []string{"openai"}}},
 		&stubAdapter{name: "agy", aliases: []string{"antigravity"}, experimental: true, usable: true, limits: adapters.QuotaCapabilities{Turns: true}},
 	)
 	if err != nil {
@@ -66,6 +66,7 @@ func TestValidateAdapterLeaseRequest_OpenCodeAllowlistAndAgyGate(t *testing.T) {
 	}
 
 	cfg := config.DefaultLenderConfig()
+	cfg.AllowedOpenCodeProviders = []string{}
 
 	// OpenCode fails closed when AllowedOpenCodeProviders is empty.
 	if _, err := validateAdapterLeaseRequest(context.Background(), reg, cfg, protocol.LeaseRequest{Agent: "opencode", Provider: "openai"}); err == nil {

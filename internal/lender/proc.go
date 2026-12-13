@@ -7,6 +7,8 @@ import (
 	"io"
 	"os/exec"
 	"sync"
+
+	"github.com/agent-lend/agent-lend/internal/platform"
 )
 
 // ProcessSpec describes a headless Claude run. Borrowers never get a
@@ -62,6 +64,7 @@ func (ExecRunner) Start(_ context.Context, spec ProcessSpec) (Process, error) {
 		return nil, errors.New("process path must not be empty")
 	}
 	cmd := exec.Command(spec.Path, spec.Args...)
+	platform.BackgroundCommand(cmd)
 	cmd.Dir = spec.Dir
 	cmd.Env = spec.Env
 	stdin, err := cmd.StdinPipe()

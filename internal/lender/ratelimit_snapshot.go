@@ -74,6 +74,16 @@ func (e *QuotaEngine) loadRateSnapshot() {
 // Reading returns the latest usage whose window has not reset, observed no
 // earlier than maxAge ago (maxAge <= 0 accepts any age).
 func (e *QuotaEngine) Reading(maxAge time.Duration) UsageReading {
+	return e.AgentReading("claude", maxAge)
+}
+
+// FreshReading applies the same staleness rule in status screens and approvals.
+func (e *QuotaEngine) FreshReading(agent string) UsageReading {
+	return e.AgentReading(agent, freshReadingAge)
+}
+
+// AgentReading returns only current observations for the selected account.
+func (e *QuotaEngine) AgentReading(agent string, maxAge time.Duration) UsageReading {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := e.now().UTC()
@@ -84,6 +94,17 @@ func (e *QuotaEngine) Reading(maxAge time.Duration) UsageReading {
 		return maxAge <= 0 || now.Sub(observed) <= maxAge
 	}
 	var r UsageReading
+	if agent != "" && agent != "claude" {
+		if ws := e.agentWindows[agent]; ws != nil {
+			if usable(ws.fiveHourObservedAt, ws.lastFiveHourResetsAt) {
+				r.FiveHour = &windowSnapshot{UsedPct: ws.lastFiveHourPct, ResetsAt: ws.lastFiveHourResetsAt, ObservedAt: ws.fiveHourObservedAt}
+			}
+			if usable(ws.sevenDayObservedAt, ws.lastSevenDayResetsAt) {
+				r.SevenDay = &windowSnapshot{UsedPct: ws.lastSevenDayPct, ResetsAt: ws.lastSevenDayResetsAt, ObservedAt: ws.sevenDayObservedAt}
+			}
+		}
+		return r
+	}
 	if usable(e.fiveHourObservedAt, e.lastFiveHourResetsAt) {
 		r.FiveHour = &windowSnapshot{UsedPct: e.lastFiveHourPct, ResetsAt: e.lastFiveHourResetsAt, ObservedAt: e.fiveHourObservedAt}
 	}

@@ -324,7 +324,7 @@ func TestCodexDetect(t *testing.T) {
 		{"ready", func(*codexFixture) {}, true, ""},
 		{"old version", func(f *codexFixture) {
 			f.runner.handle = func(runRequest) ([]byte, error) { return []byte("codex-cli 0.100.0"), nil }
-		}, false, "older than"},
+		}, true, "older than"},
 		{"keyring only", func(f *codexFixture) { _ = os.Remove(filepath.Join(f.home, "auth.json")) }, false, "file storage"},
 		{"empty auth", func(f *codexFixture) {
 			_ = os.WriteFile(filepath.Join(f.home, "auth.json"), []byte(`{}`), 0o600)
@@ -336,7 +336,7 @@ func TestCodexDetect(t *testing.T) {
 			f := newCodexFixture(t)
 			tt.setup(f)
 			res := f.codex.Detect(context.Background())
-			if res.AuthOK != tt.wantAuth || !strings.Contains(res.Problem, tt.wantIssue) || (tt.wantIssue == "") != res.Usable() {
+			if res.AuthOK != tt.wantAuth || !strings.Contains(res.Problem+res.ChatProblem, tt.wantIssue) || res.ProxyProblem != "" || (tt.wantIssue == "") != res.Usable() {
 				t.Fatalf("Detect = %+v", res)
 			}
 		})

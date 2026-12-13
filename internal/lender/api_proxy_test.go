@@ -159,6 +159,7 @@ func TestProxyForwarderLeak(t *testing.T) {
 	h.up.handle = func(r *http.Request, body []byte) *http.Response {
 		// A misbehaving upstream echoes the credential back.
 		return respond(200, map[string]string{
+			"Anthropic-Ratelimit-Unified-5h-Utilization": "0.10",
 			"Set-Cookie":                "upstream=1",
 			"X-Echo":                    "Bearer " + lenderToken,
 			"Anthropic-Organization-Id": "org-lender",
@@ -341,7 +342,7 @@ func slowUpstream(h *proxyHarness) (started chan struct{}, release func()) {
 			_, _ = io.WriteString(pw, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
 			_ = pw.Close()
 		}()
-		return respond(200, map[string]string{"Content-Type": "text/event-stream"}, pr)
+		return respond(200, map[string]string{"Content-Type": "text/event-stream", "Anthropic-Ratelimit-Unified-5h-Utilization": "0.10"}, pr)
 	}
 	return started, func() { once.Do(func() { close(gate) }) }
 }

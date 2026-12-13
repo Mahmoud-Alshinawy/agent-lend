@@ -31,14 +31,14 @@ func TestFormatStatusLine(t *testing.T) {
 	now := time.Date(2026, 12, 12, 13, 18, 0, 0, time.Local)
 	resets := time.Date(2026, 12, 12, 14, 30, 0, 0, time.Local)
 	st := boardAt(42, resets).Get()
-	if got, want := FormatStatusLine(st, now), "◈ BORROWED from alice · 5h 42% · cap 10% · resets 14:30"; got != want {
+	if got, want := FormatStatusLine(st, now), "◈ BORROWED from alice · 5h 0.0%/10% · lender 5h 42% · resets 14:30"; got != want {
 		t.Fatalf("got  %q\nwant %q", got, want)
 	}
 	st.Paused = true
 	if got := FormatStatusLine(st, now); !strings.HasSuffix(got, "PAUSED · resumes 14:30 (in 1h 12m)") {
 		t.Fatalf("paused = %q", got)
 	}
-	if got, want := FormatTitle(boardAt(42, resets).Get(), ""), "◈ BORROWED · codex · 5h 42%"; got != want {
+	if got, want := FormatTitle(boardAt(42, resets).Get(), ""), "◈ BORROWED · codex · lender 5h 42%"; got != want {
 		t.Fatalf("title = %q, want %q", got, want)
 	}
 	if got := FormatStatusLine(ProxyStatus{}, now); got != Badge {
@@ -194,7 +194,7 @@ func TestAPIProxyAuthAndForwarding(t *testing.T) {
 	var out bytes.Buffer
 	env := map[string]string{EnvStatusAddr: p.Addr(), EnvStatusKey: p.StatusKey()}
 	_ = RunStatusLine(strings.NewReader("{}"), &out, func(k string) string { return env[k] })
-	if !strings.HasPrefix(out.String(), "◈ BORROWED from alice · 5h 42%") {
+	if !strings.HasPrefix(out.String(), "◈ BORROWED from alice · 5h 0.0%/10%") {
 		t.Errorf("status line = %q", out.String())
 	}
 	if runtime.GOOS != "windows" {
@@ -421,7 +421,9 @@ func TestBarSurvivesChildOutput(t *testing.T) {
 		done <- result{code, err}
 	}()
 	bar := func() string { return term.row(9) }
-	hasBar := func() bool { return strings.HasPrefix(strings.TrimSpace(bar()), "◈ BORROWED from alice · 5h 42%") }
+	hasBar := func() bool {
+		return strings.HasPrefix(strings.TrimSpace(bar()), "◈ BORROWED from alice · 5h 0.0%/10%")
+	}
 	waitFor(t, "initial bar", hasBar)
 	child.mu.Lock()
 	if child.sizes[0] != [2]int{60, 9} {
@@ -497,7 +499,7 @@ func TestWrapWithoutBarKeepsFullHeight(t *testing.T) {
 	waitFor(t, "title", func() bool {
 		term.mu.Lock()
 		defer term.mu.Unlock()
-		return term.scr.title == "◈ BORROWED · codex · 5h 1% · mine"
+		return term.scr.title == "◈ BORROWED · codex · lender 5h 1% · mine"
 	})
 	child.exit <- 0
 	<-done
@@ -595,5 +597,24 @@ func TestBuildLaunchNeverWritesConfig(t *testing.T) {
 	})
 	if len(files) != 0 {
 		t.Errorf("files written: %v", files)
+	}
+}
+
+func TestProxyStatusLeaseWindows(t *testing.T) {
+	b := NewStatusBoard("lender", "codex")
+	now := time.Now()
+	s := protocol.LeaseStatus{State: protocol.LeaseActive, FiveHourCapPct: 30, WeeklyCapPct: 20}
+	b.ApplyLeaseStatus(s)
+	if got := FormatStatusLine(b.Get(), now); !strings.Contains(got, "5h pending/30% · wk pending/20%") {
+		t.Fatal(got)
+	}
+	s.FiveHourKnown = true
+	s.WeeklyKnown = true
+	s.FiveHourUtilization = 39
+	s.UsedFiveHourPct = 2
+	s.UsedWeeklyPct = .5
+	b.ApplyLeaseStatus(s)
+	if got := FormatStatusLine(b.Get(), now); !strings.Contains(got, "5h 2.0%/30% · wk 0.5%/20% · lender 5h 39%") {
+		t.Fatal(got)
 	}
 }

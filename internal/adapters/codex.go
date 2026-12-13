@@ -108,13 +108,13 @@ func (c *Codex) Detect(ctx context.Context) DetectResult {
 	res.Binary = bin
 	out, err := c.run(ctx, runRequest{Name: bin, Args: []string{"--version"}, Timeout: 15 * time.Second})
 	if err != nil {
+		res.CheckFailed = true
 		res.Problem = fmt.Sprintf("codex --version failed: %v", err)
 		return res
 	}
 	res.Version = parseVersion(out)
 	if !versionAtLeast(res.Version, codexMinVersion) {
-		res.Problem = fmt.Sprintf("codex %s is older than %s, the version agent-lend's lockdown was verified against; run `codex update`", res.Version, codexMinVersion)
-		return res
+		res.ChatProblem = fmt.Sprintf("codex %s is older than %s, the version agent-lend's lockdown was verified against; run `codex update`", res.Version, codexMinVersion)
 	}
 	home, err := c.lenderHome()
 	if err != nil {
@@ -126,13 +126,22 @@ func (c *Codex) Detect(ctx context.Context) DetectResult {
 		res.Problem = "Codex is not signed in with file storage; run `codex login` (credentials kept only in the OS keyring can't be lent)"
 		return res
 	}
+	defer clear(data)
 	if codexAccount(data) == "" {
 		res.Problem = "Codex auth.json has no account or API key; run `codex login` again"
 		return res
 	}
 	res.AuthOK = true
-	if _, err := os.Stat(filepath.Join(home, "models_cache.json")); err != nil {
-		res.Problem = "Codex has no cached model catalog yet; run `codex` once, then try again"
+	var login struct {
+		Tokens struct {
+			AccessToken string `json:"access_token"`
+		} `json:"tokens"`
+	}
+	if json.Unmarshal(data, &login) != nil || login.Tokens.AccessToken == "" {
+		res.ProxyProblem = "native Codex borrowing requires a ChatGPT login"
+	}
+	if _, err := os.Stat(filepath.Join(home, "models_cache.json")); err != nil && res.ChatProblem == "" {
+		res.ChatProblem = "Codex has no cached model catalog yet; run `codex` once, then try again"
 	}
 	return res
 }

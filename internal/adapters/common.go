@@ -258,6 +258,7 @@ func execRun(ctx context.Context, req runRequest) ([]byte, error) {
 		defer cancel()
 	}
 	cmd := exec.CommandContext(ctx, req.Name, req.Args...)
+	platform.BackgroundCommand(cmd)
 	cmd.Env = req.Env
 	cmd.Dir = req.Dir
 	cmd.Stdin = bytes.NewReader(req.Stdin)

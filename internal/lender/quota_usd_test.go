@@ -230,7 +230,6 @@ func TestFinancialApprovalPolicy(t *testing.T) {
 	for _, global := range []bool{true, false} {
 		h := newChatHarness(t, harnessOpts{noLease: true, cfg: func(c *config.LenderConfig) {
 			c.AutoApproveTrusted = global
-			c.AllowedOpenCodeProviders = []string{"deepseek"}
 		}})
 		det := installed("opencode")
 		det.KeyProviders = []string{"deepseek"}
@@ -265,7 +264,7 @@ func TestFinancialApprovalPolicy(t *testing.T) {
 		body := h.plat.lastReq.Body
 		h.plat.outcome = platform.ApprovedOnce
 		h.plat.mu.Unlock()
-		if !strings.Contains(body, "$5.00") || !strings.Contains(body, "DeepSeek") || strings.Contains(body, "Reserve") {
+		if !strings.Contains(body, "$5.00") || !strings.Contains(body, "DeepSeek") || !strings.Contains(body, "paid API credits") || strings.Contains(body, "Reserve") {
 			t.Fatal(body)
 		}
 		for i := range 2 {

@@ -87,11 +87,13 @@ func (a *Antigravity) Detect(ctx context.Context) DetectResult {
 	res.Binary = bin
 	out, err := a.run(ctx, runRequest{Name: bin, Args: []string{"--version"}, Timeout: 15 * time.Second})
 	if err != nil {
+		res.CheckFailed = true
 		res.Problem = fmt.Sprintf("agy --version failed: %v", err)
 		return res
 	}
 	res.Version = parseVersion(out)
 	if !versionAtLeast(res.Version, agyMinVersion) {
+		res.CheckFailed = true
 		res.Problem = fmt.Sprintf("agy %s is older than %s; run `agy update`", res.Version, agyMinVersion)
 		return res
 	}

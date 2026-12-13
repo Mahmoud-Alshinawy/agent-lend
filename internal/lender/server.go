@@ -386,12 +386,19 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 			})
 			return
 		}
-		if res := pc.daemon.launcher.DetectClaude(); res.Binary == "" {
+		checkCtx, cancel := context.WithTimeout(context.Background(), proxyCredsTimeout)
+		res := pc.daemon.launcher.detectClaude(checkCtx, pc.daemon.proxy.creds)
+		cancel()
+		if res.Binary == "" || !res.AuthOK {
+			reason := reasonNotInstalled
+			if res.Binary != "" {
+				reason = "lender's Claude subscription login is missing or expired. Sign in on the lender and retry"
+			}
 			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
 				RequestID: req.RequestID,
 				Agent:     agent,
 				Approved:  false,
-				Reason:    "claude: " + reasonNotInstalled,
+				Reason:    "claude: " + reason,
 			})
 			return
 		}
@@ -454,6 +461,19 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 			})
 			return
 		}
+	}
+
+	if agent == "codex" {
+		reading = pc.daemon.quota.AgentReading(agent, freshReadingAge)
+		if reason, reset := pc.daemon.quota.noQuotaReason(reading); reason != "" {
+			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{RequestID: req.RequestID, Agent: agent, Reason: reason, ResetsAt: reset})
+			return
+		}
+	}
+	// Never show Claude's account reset time on another agent's approval.
+	snap.SevenDayResetsAt = time.Time{}
+	if reading.SevenDay != nil {
+		snap.SevenDayResetsAt = reading.SevenDay.ResetsAt
 	}
 
 	if reason := financialProblem(agent, req, policy); reason != "" {
@@ -904,6 +924,12 @@ func buildApprovalPopup(peerName, agent string, experimental bool, req protocol.
 		fmt.Fprintf(&b, "Current 5h Usage: %.1f%% (Lender Reserve: %d%%)\n", reading.FiveHour.UsedPct, snap.ReservePct)
 	} else {
 		fmt.Fprintf(&b, "Current 5h Usage: unknown (Lender Reserve: %d%%)\n", snap.ReservePct)
+	}
+	if reading.SevenDay != nil {
+		fmt.Fprintf(&b, "Current Weekly Usage: %.1f%%\n", reading.SevenDay.UsedPct)
+	}
+	if req.Mode == protocol.ModeProxy && (reading.FiveHour == nil || reading.SevenDay == nil) {
+		b.WriteString("Missing quota readings depend on provider responses. The first reading sets the baseline.\n")
 	}
 	if !snap.SevenDayResetsAt.IsZero() {
 		fmt.Fprintf(&b, "Weekly Reset In: %s\n", formatCountdown(time.Until(snap.SevenDayResetsAt)))

@@ -49,7 +49,7 @@ func financialPopup(peer, agent string, req protocol.LeaseRequest, dur, timeout 
 		agent = "Antigravity (Gemini Developer API billing)"
 	}
 	if agent == "opencode" {
-		agent = "OpenCode"
+		agent = "OpenCode (uses your paid API credits)"
 	}
 	mode := "Chat"
 	if req.Mode == protocol.ModeProxy {

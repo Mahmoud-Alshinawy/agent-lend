@@ -77,7 +77,7 @@ func commands() []command {
 		{name: "init", group: "Setup", summary: "Quick setup wizard for this machine", run: cmdInit},
 		{name: "config", group: "Setup", args: "get|set <key> [value] | gemini [--status|--remove]", summary: "Read or change a setting", run: cmdConfig},
 		{name: "doctor", group: "Setup", summary: "Check this machine for problems", run: cmdDoctor},
-		{name: "service", group: "Setup", args: "install|uninstall|status", summary: "Manage the auto-start lender daemon", run: cmdService},
+		{name: "service", group: "Setup", args: "install|restart|uninstall|status", summary: "Manage the auto-start lender daemon", run: cmdService},
 
 		{name: "lend", group: "Lend", summary: "Start the lender daemon in the foreground", run: cmdLend},
 		{name: "invite", aliases: []string{"pair"}, group: "Lend", summary: "Print a single-use join command for a borrower", run: cmdPair},

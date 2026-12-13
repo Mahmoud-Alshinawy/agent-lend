@@ -213,23 +213,9 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 			candidates = filtered
 		}
 		if err == nil && len(candidates) > 0 {
-			var chosen *client.BorrowedLease
-			switch {
-			case len(candidates) == 1 || *sf.exec != "":
-				chosen = &candidates[0]
-			default:
-				opts := make([]string, len(candidates)+1)
-				for i, l := range candidates {
-					opts[i] = formatBorrowedOption(l, false)
-				}
-				opts[len(candidates)] = "Start a new session..."
-				idx, err := a.pick("Active sessions:", "Pick a session", opts, 0)
-				if err != nil {
-					return err
-				}
-				if idx < len(candidates) {
-					chosen = &candidates[idx]
-				}
+			chosen, err := a.chooseSession(env.paths.PeersPath(), *sf.peer, candidates, *sf.exec == "")
+			if err != nil {
+				return err
 			}
 			if chosen != nil {
 				peer, pErr := client.FindLender(env.paths.PeersPath(), chosen.PeerID, "")

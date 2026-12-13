@@ -14,6 +14,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+
+	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/platform"
 )
 
 // Runner executes an external command and returns its combined output.
@@ -21,7 +24,9 @@ type Runner func(ctx context.Context, name string, args ...string) ([]byte, erro
 
 // ExecRunner runs commands with os/exec.
 func ExecRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+	cmd := exec.CommandContext(ctx, name, args...)
+	platform.BackgroundCommand(cmd)
+	return cmd.CombinedOutput()
 }
 
 // Installer installs and removes the auto-start entry for the current user.
@@ -40,6 +45,9 @@ type Installer struct {
 	// TempDir holds the transient task XML on Windows.
 	TempDir string
 	Run     Runner
+	// Windows scheduler commands return before the daemon has stopped or started.
+	ready     func(context.Context) bool
+	daemonLog string
 }
 
 // NewInstaller describes the current user and executable. On Windows it
@@ -66,6 +74,15 @@ func NewInstaller() (*Installer, error) {
 		Run:        ExecRunner,
 	}
 	if runtime.GOOS == "windows" {
+		paths, err := config.ResolvePaths()
+		if err != nil {
+			return nil, err
+		}
+		in.ready = func(ctx context.Context) bool {
+			resp, err := Call(ctx, paths, ControlRequest{Op: OpStatus})
+			return err == nil && resp.Status != nil
+		}
+		in.daemonLog = filepath.Join(paths.DataDir, "daemon.log")
 		in.Exe = filepath.Join(filepath.Dir(exe), "agent-lendd.exe")
 		if _, err := os.Stat(in.Exe); err != nil {
 			return nil, fmt.Errorf("agent-lendd.exe must sit next to agent-lend.exe: %w", err)
@@ -146,11 +163,13 @@ func (in *Installer) Install(ctx context.Context) error {
 		if err := f.Close(); err != nil {
 			return err
 		}
-		_, _ = in.Run(ctx, "schtasks", "/End", "/TN", TaskName)
+		if err := in.stopTask(ctx); err != nil {
+			return err
+		}
 		if err := in.run(ctx, "schtasks", "/Create", "/TN", TaskName, "/XML", tmp, "/F"); err != nil {
 			return err
 		}
-		return in.run(ctx, "schtasks", "/Run", "/TN", TaskName)
+		return in.startTask(ctx)
 	}
 	return fmt.Errorf("auto-start is not supported on %s", in.GOOS)
 }

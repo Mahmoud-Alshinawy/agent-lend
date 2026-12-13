@@ -62,19 +62,21 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 
 // LenderConfig configures the lender daemon.
 type LenderConfig struct {
-	ListenAddr               string   `json:"listen_addr"`
-	DisplayName              string   `json:"display_name,omitempty"`
-	ReservePct               int      `json:"reserve_pct"`
-	MaxConcurrentSessions    int      `json:"max_concurrent_sessions"`
-	DefaultLeaseDuration     Duration `json:"default_lease_duration"`
-	MaxLeaseDuration         Duration `json:"max_lease_duration"`
-	ApprovalTimeout          Duration `json:"approval_timeout"`
-	ClaudeBinary             string   `json:"claude_binary"`
-	CodexBinary              string   `json:"codex_binary,omitempty"`
-	OpenCodeBinary           string   `json:"opencode_binary,omitempty"`
-	AntigravityBinary        string   `json:"antigravity_binary,omitempty"`
-	AllowExperimentalAgents  bool     `json:"allow_experimental_agents"`
-	AllowedOpenCodeProviders []string `json:"allowed_opencode_providers,omitempty"`
+	ListenAddr              string   `json:"listen_addr"`
+	DisplayName             string   `json:"display_name,omitempty"`
+	ReservePct              int      `json:"reserve_pct"`
+	MaxConcurrentSessions   int      `json:"max_concurrent_sessions"`
+	DefaultLeaseDuration    Duration `json:"default_lease_duration"`
+	MaxLeaseDuration        Duration `json:"max_lease_duration"`
+	ApprovalTimeout         Duration `json:"approval_timeout"`
+	ClaudeBinary            string   `json:"claude_binary"`
+	CodexBinary             string   `json:"codex_binary,omitempty"`
+	OpenCodeBinary          string   `json:"opencode_binary,omitempty"`
+	AntigravityBinary       string   `json:"antigravity_binary,omitempty"`
+	AllowExperimentalAgents bool     `json:"allow_experimental_agents"`
+	// Omission discovers supported providers with local keys. Explicit empty
+	// or null lists disable lending and must survive subsequent config writes.
+	AllowedOpenCodeProviders []string `json:"allowed_opencode_providers"`
 	// OpenCodeProviderEndpoints adds or overrides proxy-mode upstreams for
 	// OpenCode providers ({id: {base_url, wire}}, https only). anthropic,
 	// openai, deepseek and openrouter are built in.
@@ -91,20 +93,27 @@ type LenderConfig struct {
 	SummaryOnCutoff bool `json:"summary_on_cutoff"`
 }
 
+// SupportedOpenCodeProviders are candidates for discovery. Every lease still
+// requires a detected API key, verified pricing and explicit spending approval.
+func SupportedOpenCodeProviders() []string {
+	return []string{"anthropic", "deepseek", "openai", "openrouter"}
+}
+
 // DefaultLenderConfig returns a LenderConfig populated with safe defaults.
 func DefaultLenderConfig() LenderConfig {
 	host, _ := os.Hostname()
 	return LenderConfig{
-		ListenAddr:            DefaultListenAddr,
-		DisplayName:           host,
-		ReservePct:            DefaultReservePct,
-		MaxConcurrentSessions: DefaultMaxConcurrentSessions,
-		DefaultLeaseDuration:  DurationOf(2 * time.Hour),
-		MaxLeaseDuration:      DurationOf(24 * time.Hour),
-		ApprovalTimeout:       DurationOf(60 * time.Second),
-		ClaudeBinary:          DefaultClaudeBinary,
-		AutoApproveTrusted:    false,
-		SummaryOnCutoff:       true,
+		ListenAddr:               DefaultListenAddr,
+		DisplayName:              host,
+		ReservePct:               DefaultReservePct,
+		MaxConcurrentSessions:    DefaultMaxConcurrentSessions,
+		DefaultLeaseDuration:     DurationOf(2 * time.Hour),
+		MaxLeaseDuration:         DurationOf(24 * time.Hour),
+		ApprovalTimeout:          DurationOf(60 * time.Second),
+		ClaudeBinary:             DefaultClaudeBinary,
+		AllowedOpenCodeProviders: SupportedOpenCodeProviders(),
+		AutoApproveTrusted:       false,
+		SummaryOnCutoff:          true,
 	}
 }
 

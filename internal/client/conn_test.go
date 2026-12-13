@@ -217,3 +217,16 @@ func TestConn_CallAfterClose(t *testing.T) {
 		t.Error("Events still open after Close")
 	}
 }
+
+func TestDialErrorsStayDistinct(t *testing.T) {
+	t.Parallel()
+	_, err := Dial(t.Context(), Endpoints{LAN: "lan:1", Tailscale: "tail:2", SPKIPin: "sha256:" + strings.Repeat("a", 64)}, DialOptions{NetDialer: func(_ context.Context, _, addr string) (net.Conn, error) {
+		if addr == "lan:1" {
+			return nil, crypto.ErrSPKIMismatch
+		}
+		return nil, errors.New("DNS failed")
+	}})
+	if !errors.Is(err, crypto.ErrSPKIMismatch) || !strings.Contains(err.Error(), " | tail:2: DNS failed") || !strings.Contains(err.Error(), "--peer") {
+		t.Fatal(err)
+	}
+}

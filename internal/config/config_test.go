@@ -155,3 +155,25 @@ func TestLenderConfig_SummaryOnCutoffDefaultsOn(t *testing.T) {
 		t.Errorf("summary_on_cutoff:false loaded as %v (err %v)", cfg.SummaryOnCutoff, err)
 	}
 }
+
+func TestProviderDiscoveryRespectsExplicitRestrictions(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "lender.json")
+	for raw, want := range map[string]int{`{}`: 4, `{"allowed_opencode_providers":[]}`: 0, `{"allowed_opencode_providers":null}`: 0, `{"allowed_opencode_providers":["openrouter"]}`: 1} {
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			cfg, err := LoadLenderConfig(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(cfg.AllowedOpenCodeProviders) != want {
+				t.Fatalf("%s got %v", raw, cfg.AllowedOpenCodeProviders)
+			}
+			if err := SaveLenderConfig(path, cfg); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}

@@ -86,15 +86,15 @@ func TestBuildAgentAvailability(t *testing.T) {
 		{
 			name:       "opencode with no providers configured",
 			det:        AgentDetection{Name: "opencode", Limits: budgetLimits, Result: openai},
-			wantReason: reasonNoAPIKeys, wantKind: protocol.QuotaUSDTokensTurns,
-			wantFixes: []string{"agent-lend config set lender.allowed_opencode_providers openai,anthropic"},
+			wantReason: reasonOpenCodeOff, wantKind: protocol.QuotaUSDTokensTurns,
+			wantFixes: []string{"agent-lend config set lender.allowed_opencode_providers anthropic,openai"},
 		},
 		{
 			name:       "opencode providers without keys",
 			det:        AgentDetection{Name: "opencode", Limits: budgetLimits, Result: openai},
 			providers:  []string{"groq", "mistral"},
 			wantReason: reasonNoAPIKeys, wantKind: protocol.QuotaUSDTokensTurns,
-			wantFixes: []string{"opencode auth login", "agent-lend config set lender.allowed_opencode_providers openai,anthropic"},
+			wantFixes: []string{"agent-lend config set lender.allowed_opencode_providers anthropic,openai"},
 		},
 		{
 			name:          "opencode provider with a key",
@@ -304,8 +304,15 @@ func TestDaemon_AgentsListAndLiveLendingPolicy(t *testing.T) {
 	if a := got["agy"]; a.Available || a.Reason != reasonExperimentalOff || !a.Experimental {
 		t.Errorf("agy = %+v", a)
 	}
-	if a := got["opencode"]; a.Available || a.Reason != reasonNoAPIKeys || len(a.Providers) != 0 {
-		t.Errorf("opencode = %+v", a)
+	if a := got["opencode"]; !a.Available || strings.Join(a.Providers, ",") != "openai" {
+		t.Errorf("opencode discovery = %+v", a)
+	}
+	cfg.AllowedOpenCodeProviders = []string{}
+	if err := config.SaveLenderConfig(paths.LenderConfigPath(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if a := list()["opencode"]; a.Available || a.Reason != reasonOpenCodeOff || len(a.Providers) != 0 {
+		t.Errorf("opencode disabled = %+v", a)
 	}
 	if la := lease("opencode", "openai"); la.Approved || !strings.Contains(la.Reason, "no allowed_opencode_providers") {
 		t.Errorf("opencode lease before config set = %+v", la)
@@ -381,5 +388,72 @@ func TestDaemon_RefusesClaudeWithoutBinaryBeforeApproval(t *testing.T) {
 	defer plat.mu.Unlock()
 	if !reflect.DeepEqual(plat.lastReq, platform.ApprovalRequest{}) {
 		t.Error("the approval dialog was shown")
+	}
+}
+
+func TestModeSpecificAvailabilityAndAdmission(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"opencode", "codex"} {
+		r := installed(name)
+		r.ChatProblem = "too old for chat"
+		var ad adapters.Adapter = adapters.NewCodex()
+		if name == "opencode" {
+			r.KeyProviders = []string{"openrouter"}
+			ad = adapters.NewOpenCode()
+		}
+		cfg := config.DefaultLenderConfig()
+		dets := []AgentDetection{{Name: name, Result: r}}
+		a := BuildAgentAvailability(dets, cfg)[0]
+		if !a.Available || strings.Join(a.Modes, ",") != "proxy" || !strings.Contains(a.Detail, "too old") {
+			t.Fatalf("proxy-only %s = %+v", name, a)
+		}
+		reg, err := adapters.NewRegistry(&stubDetect{Adapter: ad, res: r})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, mode := range []string{"", protocol.ModeChat, protocol.ModeProxy} {
+			req := protocol.LeaseRequest{Agent: name, Mode: mode, Provider: "openrouter"}
+			_, err := validateAdapterLeaseRequest(context.Background(), reg, cfg, req)
+			if (err == nil) != (mode == protocol.ModeProxy) {
+				t.Fatalf("%s mode=%q: %v", name, mode, err)
+			}
+		}
+		dets[0].Result = adapters.DetectResult{Binary: name, CheckFailed: true, Problem: "bad executable"}
+		a = BuildAgentAvailability(dets, cfg)[0]
+		if a.Available || a.Reason != reasonCheckFailed || !strings.Contains(a.Detail, "bad executable") || strings.Contains(strings.Join(a.Fixes, " "), "login") {
+			t.Fatalf("CLI failure reported as an auth issue: %+v", a)
+		}
+	}
+}
+
+func TestClaudeLoginDetection(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultLenderConfig()
+	var err error
+	cfg.ClaudeBinary, err = os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := NewLauncher(cfg, nil)
+	creds := newCredStore(t.TempDir(), cfg.ClaudeBinary, "", "", "", nil)
+	creds.goos = "linux"
+	creds.now = func() time.Time { return time.Unix(1000, 0) }
+	for _, tc := range []struct {
+		data string
+		want bool
+	}{
+		{"", false}, {"{}", false},
+		{`{"claudeAiOauth":{"accessToken":"dummy","expiresAt":900000}}`, false},
+		{`{"claudeAiOauth":{"accessToken":"dummy","expiresAt":2000000}}`, true},
+	} {
+		creds.readFile = func(string) ([]byte, error) {
+			if tc.data == "" {
+				return nil, os.ErrNotExist
+			}
+			return []byte(tc.data), nil
+		}
+		if got := l.detectClaude(context.Background(), creds); got.AuthOK != tc.want || strings.Contains(got.Problem, "dummy") {
+			t.Errorf("detection = %+v want auth %v", got, tc.want)
+		}
 	}
 }

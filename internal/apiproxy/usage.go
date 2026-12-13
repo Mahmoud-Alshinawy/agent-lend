@@ -3,6 +3,7 @@ package apiproxy
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -30,7 +31,7 @@ func ParseClaudeHeaders(h http.Header) Windows {
 	var out Windows
 	read := func(prefix string) *Window {
 		u, err := strconv.ParseFloat(strings.TrimSpace(h.Get(prefix+"-Utilization")), 64)
-		if err != nil || u < 0 {
+		if err != nil || math.IsNaN(u) || u < 0 || u > 1 {
 			return nil
 		}
 		w := &Window{UsedPct: u * 100}
@@ -55,14 +56,14 @@ func ParseCodexHeaders(h http.Header, now time.Time) Windows {
 			continue
 		}
 		used, err := strconv.ParseFloat(strings.TrimSpace(h.Get(p+"Used-Percent")), 64)
-		if err != nil || used < 0 {
+		if err != nil || math.IsNaN(used) || used < 0 || used > 100 {
 			continue
 		}
 		w := &Window{UsedPct: used}
 		if s, err := strconv.ParseInt(strings.TrimSpace(h.Get(p+"Reset-At")), 10, 64); err == nil && s > 0 {
 			w.ResetsAt = time.Unix(s, 0).UTC()
-		} else if s, err := strconv.ParseInt(strings.TrimSpace(h.Get(p+"Reset-After-Seconds")), 10, 64); err == nil && s > 0 {
-			w.ResetsAt = now.Add(time.Duration(s) * time.Second).UTC()
+		} else if s, err := strconv.ParseInt(strings.TrimSpace(h.Get(p+"Reset-After-Seconds")), 10, 64); err == nil && s > 0 && s <= 7*24*3600 {
+			w.ResetsAt = now.Add(time.Duration(s) * time.Second).Truncate(time.Second).UTC()
 		}
 		switch mins {
 		case 300:
@@ -90,6 +91,7 @@ type UsageScanner struct {
 	sse      bool
 	sawData  bool
 
+	CodexWindows Windows
 	InputTokens  int64
 	OutputTokens int64
 }
@@ -175,6 +177,30 @@ type usageFields struct {
 	CompletionTokens         *int64 `json:"completion_tokens"`
 }
 
+type codexWindow struct {
+	Used    *float64 `json:"used_percent"`
+	Minutes int      `json:"window_minutes"`
+	Reset   int64    `json:"reset_at"`
+}
+
+// Codex can report the account windows in an SSE event instead of headers.
+// Do not mix a separate model-specific allowance into the account baseline.
+func (s *UsageScanner) readWindow(w *codexWindow) {
+	if w == nil || w.Used == nil || *w.Used < 0 || *w.Used > 100 {
+		return
+	}
+	v := &Window{UsedPct: *w.Used}
+	if w.Reset > 0 {
+		v.ResetsAt = time.Unix(w.Reset, 0).UTC()
+	}
+	switch w.Minutes {
+	case 300:
+		s.CodexWindows.FiveHour = v
+	case 10080:
+		s.CodexWindows.SevenDay = v
+	}
+}
+
 func (s *UsageScanner) event(data []byte) {
 	if s.onEvent != nil {
 		s.onEvent(data)
@@ -184,7 +210,13 @@ func (s *UsageScanner) event(data []byte) {
 		return
 	}
 	var ev struct {
-		Type    string       `json:"type"`
+		Type         string `json:"type"`
+		MeteredLimit string `json:"metered_limit_name"`
+		Limit        string `json:"limit_name"`
+		RateLimits   *struct {
+			Primary   *codexWindow `json:"primary"`
+			Secondary *codexWindow `json:"secondary"`
+		} `json:"rate_limits"`
 		Usage   *usageFields `json:"usage"`
 		Message *struct {
 			Usage *usageFields `json:"usage"`
@@ -194,6 +226,17 @@ func (s *UsageScanner) event(data []byte) {
 		} `json:"response"`
 	}
 	if json.Unmarshal(data, &ev) != nil {
+		return
+	}
+	if ev.Type == "codex.rate_limits" && ev.RateLimits != nil {
+		name := ev.MeteredLimit
+		if name == "" {
+			name = ev.Limit
+		}
+		if name == "" || strings.EqualFold(name, "codex") {
+			s.readWindow(ev.RateLimits.Primary)
+			s.readWindow(ev.RateLimits.Secondary)
+		}
 		return
 	}
 	switch {

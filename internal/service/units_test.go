@@ -152,7 +152,7 @@ func TestTaskSchedulerXML(t *testing.T) {
 
 func TestFirewallRuleCommand(t *testing.T) {
 	t.Parallel()
-	got := FirewallRuleCommand(`C:\Users\O'Neil\agent-lendd.exe`)
+	got := FirewallRuleCommand(`C:\Users\O'Neil\agent-lendd.exe`, 7433)
 	if !strings.HasSuffix(got, `-Program 'C:\Users\O''Neil\agent-lendd.exe'`) {
 		t.Errorf("command = %s", got)
 	}

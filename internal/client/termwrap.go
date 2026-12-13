@@ -38,7 +38,11 @@ const (
 )
 
 // terminalReset undoes modes a crashed or killed child may have left on.
-const terminalReset = "\x1b[r" + // scroll region
+// Resetting the scroll region homes the cursor. Preserve the position
+// returned by the child before the shell or exit summary writes anything.
+const resetRegion = "\x1b7\x1b[r\x1b8"
+
+const terminalReset = resetRegion +
 	"\x1b[?25h" + // cursor visible
 	"\x1b[0m" + // SGR
 	"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l" + // mouse
@@ -281,7 +285,7 @@ func (w *wrapper) resizeLoop(ctx context.Context, child childPTY) {
 		} else {
 			w.filter.barRow = 0
 			if wasBar {
-				s = "\x1b7\x1b[r\x1b8"
+				s = resetRegion
 			}
 		}
 		if !w.closed {

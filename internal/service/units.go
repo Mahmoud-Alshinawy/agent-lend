@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"encoding/xml"
+	"strconv"
 	"strings"
 	"unicode/utf16"
 )
@@ -236,7 +237,7 @@ func TaskSchedulerXML(daemonExe, user string) ([]byte, error) {
 // FirewallRuleCommand is the one-line elevated PowerShell command that lets
 // borrowers reach the daemon on private networks. Single quotes are doubled
 // so the path stays one literal.
-func FirewallRuleCommand(daemonExe string) string {
+func FirewallRuleCommand(daemonExe string, port uint16) string {
 	q := "'" + strings.ReplaceAll(daemonExe, "'", "''") + "'"
-	return "New-NetFirewallRule -DisplayName 'agent-lend' -Direction Inbound -Action Allow -Profile Private -Program " + q
+	return "New-NetFirewallRule -DisplayName 'agent-lend' -Direction Inbound -Action Allow -Profile Private -RemoteAddress LocalSubnet -Protocol TCP -LocalPort " + strconv.Itoa(int(port)) + " -Program " + q
 }

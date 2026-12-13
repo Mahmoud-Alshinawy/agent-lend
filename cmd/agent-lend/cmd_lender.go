@@ -145,36 +145,30 @@ func cmdStatus(ctx context.Context, a *app, args []string) error {
 		return w.Flush()
 	}
 	st := report.Lender
-	fmt.Fprintf(w, "Lending as %s on %s: 5h %.0f%% used, weekly %.0f%% used, reserve %d%%\n",
-		st.Name, st.Addr, st.FiveHourPct, st.WeeklyPct, st.ReservePct)
+	account := func(pct float64, known bool) string {
+		if !known {
+			return "pending"
+		}
+		return fmt.Sprintf("%.0f%% used", pct)
+	}
+	fmt.Fprintf(w, "Lending as %s on %s: Claude 5h %s, weekly %s, reserve %d%%\n",
+		st.Name, st.Addr, account(st.FiveHourPct, st.FiveHourKnown), account(st.WeeklyPct, st.WeeklyKnown), st.ReservePct)
 	if len(st.Leases) == 0 {
 		fmt.Fprintln(w, "  no leases")
 	}
 	for _, l := range st.Leases {
-		if l.Balance.Version != 0 {
-			fmt.Fprintf(w, "  %s\t%s\n", l.ID, formatLentOption(l, false))
-			continue
-		}
-		state := l.State
-		if l.PauseCause != "" {
-			state += " (" + l.PauseCause + ")"
-		}
-		agent := l.Agent
-		if agent == "" {
-			agent = "claude"
-		}
-		fmt.Fprintf(w, "  %s\t%s\t%s\t%s\tweekly %.1f%%\t$%.2f\t%s\n", l.ID, agent, l.Peer, state, l.UsedWeeklyPct, l.UsedUSD, untilText(l.ExpiresAt))
+		fmt.Fprintf(w, "  %s\t%s\n", l.ID, formatLentOption(l, false))
 	}
 	return w.Flush()
 }
 
 func cmdService(ctx context.Context, a *app, args []string) error {
-	pos, err := parse(a.flags("service", "install|uninstall|status"), args)
+	pos, err := parse(a.flags("service", "install|restart|uninstall|status"), args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 {
-		return usagef("service needs install, uninstall or status")
+		return usagef("service needs install, restart, uninstall or status")
 	}
 	in, err := a.installer()
 	if err != nil {
@@ -186,9 +180,14 @@ func cmdService(ctx context.Context, a *app, args []string) error {
 			return err
 		}
 		fmt.Fprintln(a.out, "Lender daemon installed; it starts at login and is running now.")
-		if runtime.GOOS == "linux" {
-			fmt.Fprintln(a.out, "Run `agent-lend doctor` to confirm it can show approval dialogs.")
+		if runtime.GOOS == "linux" || runtime.GOOS == "windows" {
+			fmt.Fprintln(a.out, "Run `agent-lend doctor` to check the daemon and LAN firewall settings.")
 		}
+	case "restart":
+		if err := in.Restart(ctx); err != nil {
+			return err
+		}
+		fmt.Fprintln(a.out, "Lender service restarted.")
 	case "uninstall":
 		if err := in.Uninstall(ctx); err != nil {
 			return err
@@ -196,12 +195,23 @@ func cmdService(ctx context.Context, a *app, args []string) error {
 		fmt.Fprintln(a.out, "Lender daemon removed from auto-start.")
 	case "status":
 		if in.Installed(ctx) {
-			fmt.Fprintln(a.out, "installed")
+			paths, err := a.paths()
+			if err != nil {
+				return err
+			}
+			resp, err := service.Call(ctx, paths, service.ControlRequest{Op: service.OpStatus})
+			if err != nil {
+				return fmt.Errorf("auto-start installed, but the daemon did not respond; run agent-lend service restart: %w", err)
+			}
+			if resp.Status == nil {
+				return errors.New("daemon did not return a status")
+			}
+			fmt.Fprintf(a.out, "installed, running on %s\n", resp.Status.Addr)
 		} else {
 			fmt.Fprintln(a.out, "not installed")
 		}
 	default:
-		return usagef("service needs install, uninstall or status, not %q", pos[0])
+		return usagef("service needs install, restart, uninstall or status, not %q", pos[0])
 	}
 	return nil
 }
@@ -260,7 +270,7 @@ func cmdDaemon(ctx context.Context, a *app, args []string) error {
 		return err
 	}
 	logger := log.New(a.err, "agent-lend: ", log.LstdFlags)
-	opts := service.DaemonOptions{Paths: paths}
+	opts := service.DaemonOptions{Paths: paths, Foreground: true}
 	opts.Lender.Logger = logger
 	if a.daemon != nil {
 		a.daemon(&opts)
@@ -306,6 +316,9 @@ func (a *app) printAgentChecks(ctx context.Context, paths config.Paths) {
 			detail := ag.Binary
 			if ag.Version != "" {
 				detail += " (" + ag.Version + ")"
+			}
+			if ag.Detail != "" {
+				detail += " (" + ag.Detail + ")"
 			}
 			if len(ag.Providers) > 0 {
 				detail += "; providers: " + strings.Join(ag.Providers, ", ")

@@ -18,7 +18,8 @@ import (
 // DaemonOptions configures a lender daemon run. Zero values load the
 // lender config from disk and use the native platform.
 type DaemonOptions struct {
-	Paths config.Paths
+	Foreground bool
+	Paths      config.Paths
 	// Config overrides lender.json.
 	Config *config.LenderConfig
 	// Lender passes through test hooks (Platform, LauncherOpts, QuotaOpts,
@@ -31,6 +32,7 @@ type DaemonOptions struct {
 
 // Daemon is a running lender daemon plus its local control channel.
 type Daemon struct {
+	foreground bool
 	*lender.Daemon
 	cfg     config.LenderConfig
 	paths   config.Paths
@@ -77,7 +79,7 @@ func StartDaemon(ctx context.Context, opts DaemonOptions) (*Daemon, error) {
 	if detect == nil {
 		detect = protocol.DetectEndpoints
 	}
-	d := &Daemon{Daemon: ld, cfg: cfg, paths: paths, detect: detect}
+	d := &Daemon{foreground: opts.Foreground, Daemon: ld, cfg: cfg, paths: paths, detect: detect}
 
 	if err := ld.Start(ctx); err != nil {
 		return nil, err
@@ -190,11 +192,14 @@ func (d *Daemon) endpoints(ctx context.Context) (lan, ts string) {
 func (d *Daemon) status() DaemonStatus {
 	q := d.Quota()
 	snap := q.Snapshot()
+	reading := q.FreshReading("claude")
 	st := DaemonStatus{
-		Name:        d.cfg.DisplayName,
-		Addr:        d.Addr(),
-		SPKIPin:     d.SPKIPin(),
-		ReservePct:  snap.ReservePct,
+		Foreground:    d.foreground,
+		Name:          d.cfg.DisplayName,
+		Addr:          d.Addr(),
+		SPKIPin:       d.SPKIPin(),
+		ReservePct:    snap.ReservePct,
+		FiveHourKnown: reading.FiveHour != nil, WeeklyKnown: reading.SevenDay != nil,
 		FiveHourPct: snap.FiveHourUtilization,
 		WeeklyPct:   snap.SevenDayUtilization,
 		Leases:      []LeaseSummary{},
@@ -212,7 +217,13 @@ func (d *Daemon) status() DaemonStatus {
 		if rec.IsTerminal() && rec.EndedAt != nil && time.Since(*rec.EndedAt) > 24*time.Hour {
 			continue
 		}
-		st.Leases = append(st.Leases, summarize(rec, names))
+		row := summarize(rec, names)
+		if row.Proxy {
+			r := q.FreshReading(row.Agent)
+			row.FiveHourKnown = rec.MissingFiveHour < 2 && r.FiveHour != nil
+			row.WeeklyKnown = rec.MissingWeekly < 2 && r.SevenDay != nil
+		}
+		st.Leases = append(st.Leases, row)
 	}
 	return st
 }
@@ -238,16 +249,19 @@ func summarize(rec lender.LeaseRecord, names map[string]string) LeaseSummary {
 		agent = "claude"
 	}
 	return LeaseSummary{Balance: rec.Balance,
-		Provider:      rec.Provider,
-		ID:            rec.ID,
-		Peer:          peer,
-		Agent:         agent,
-		State:         string(rec.State),
-		PauseCause:    string(rec.PauseCause),
-		UsedWeeklyPct: rec.UsedWeeklyPct,
-		WeeklyCapPct:  rec.WeeklyCapPct,
-		UsedUSD:       rec.UsedUSD,
-		MaxUSD:        rec.MaxUSD,
-		ExpiresAt:     rec.ExpiresAt,
+		Provider:        rec.Provider,
+		ID:              rec.ID,
+		Peer:            peer,
+		Agent:           agent,
+		State:           string(rec.State),
+		PauseCause:      string(rec.PauseCause),
+		Proxy:           rec.Mode == protocol.ModeProxy && rec.Balance.Version == 0,
+		UsedFiveHourPct: rec.UsedFiveHourPct,
+		FiveHourCapPct:  rec.FiveHourCapPct,
+		UsedWeeklyPct:   rec.UsedWeeklyPct,
+		WeeklyCapPct:    rec.WeeklyCapPct,
+		UsedUSD:         rec.UsedUSD,
+		MaxUSD:          rec.MaxUSD,
+		ExpiresAt:       rec.ExpiresAt,
 	}
 }

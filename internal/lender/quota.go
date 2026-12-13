@@ -357,6 +357,15 @@ func (e *QuotaEngine) CreateLease(p LeaseCreateParams) (LeaseRecord, error) {
 			rec.PauseCause = PauseLenderReserve
 		}
 	}
+	// Do not carry expired windows into a new lease before the next reading.
+	if !rec.LastResetsAt.After(now) {
+		rec.LastResetsAt = time.Time{}
+	}
+	if !rec.FiveHourResetsAt.IsZero() && !rec.FiveHourResetsAt.After(now) {
+		rec.FiveHourResetsAt = time.Time{}
+		rec.State = protocol.LeaseActive
+		rec.PauseCause = PauseNone
+	}
 	e.leases[rec.ID] = rec
 	cp := *rec
 	err := e.persistLocked()
@@ -449,8 +458,19 @@ func (e *QuotaEngine) CheckTimers() []QuotaTransition {
 		e.saveRateSnapshotLocked()
 	}
 
+	for _, ws := range e.agentWindows {
+		if !ws.lastFiveHourResetsAt.IsZero() && !now.Before(ws.lastFiveHourResetsAt) {
+			ws.lastFiveHourPct = 0
+			ws.fiveHourObservedAt = time.Time{}
+		}
+	}
 	for _, rec := range e.leases {
 		if rec.IsTerminal() {
+			continue
+		}
+		if rec.StopAtWeeklyReset && !rec.LastResetsAt.IsZero() && !now.Before(rec.LastResetsAt) {
+			transitions = append(transitions, e.expireLeaseLocked(rec, now, "weekly quota reset reached"))
+			dirty = true
 			continue
 		}
 		if rec.ExpiresAt != nil && !now.Before(*rec.ExpiresAt) {
@@ -652,7 +672,7 @@ func (e *QuotaEngine) applySevenDayLocked(sd *RateLimitWindow, now time.Time) []
 			if l.IsTerminal() || !isClaudeLease(l) {
 				continue
 			}
-			if l.StopAtWeeklyReset {
+			if l.StopAtWeeklyReset && l.CreatedAt.Before(e.lastSevenDayResetsAt) {
 				l.State = protocol.LeaseExpired
 				l.PauseCause = PauseNone
 				l.LastResetsAt = resetsAt

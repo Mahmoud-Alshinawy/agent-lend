@@ -63,6 +63,11 @@ type LeaseRecord struct {
 	PendingWeeklyCost   float64 `json:"pending_weekly_cost,omitempty"`
 	PendingFiveHourCost float64 `json:"pending_five_hour_cost,omitempty"`
 
+	// Missing required telemetry after a generation blocks further generation
+	// until another observation arrives, even if the borrower reconnects.
+	MissingFiveHour uint8 `json:"missing_five_hour,omitempty"`
+	MissingWeekly   uint8 `json:"missing_weekly,omitempty"`
+
 	// Timestamps.
 	CreatedAt time.Time  `json:"created_at"`
 	UpdatedAt time.Time  `json:"updated_at"`

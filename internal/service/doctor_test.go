@@ -90,7 +90,7 @@ func TestDoctor_WindowsFirewallHint(t *testing.T) {
 	env := doctorEnv(t, "windows", nil, r)
 	env.Installer.Exe = `C:\Tools\agent-lendd.exe`
 	c := find(Doctor(context.Background(), env), "firewall")
-	if c.Severity != Warn || c.Fix != FirewallRuleCommand(`C:\Tools\agent-lendd.exe`) {
+	if c.Severity != Warn || c.Fix != FirewallRuleCommand(`C:\Tools\agent-lendd.exe`, 7433) {
 		t.Errorf("firewall = %+v", c)
 	}
 }
@@ -104,4 +104,46 @@ func TestDoctor_InsecureConfigDir(t *testing.T) {
 	if c := find(Doctor(context.Background(), env), "config dir"); c.Severity != Fail || !strings.HasPrefix(c.Fix, "chmod 700 ") {
 		t.Errorf("config dir = %+v", c)
 	}
+}
+
+func TestFirewallGuidance(t *testing.T) {
+	t.Parallel()
+	t.Run("ufw", func(t *testing.T) {
+		r := &fakeRunner{fail: map[string]bool{"ufw": true}}
+		env := doctorEnv(t, "linux", nil, r)
+		env.LookPath = func(name string) (string, error) {
+			if name == "ufw" {
+				return "/usr/bin/ufw", nil
+			}
+			return "", os.ErrNotExist
+		}
+		c := checkFirewall(t.Context(), env, ":8123", false)
+		if c.Fix != "sudo ufw allow from BORROWER_IP to any port 8123 proto tcp" || strings.Join(r.commands(), "|") != "ufw status" {
+			t.Fatalf("unsafe UFW check: %+v, %q", c, r.commands())
+		}
+		if c := checkFirewall(t.Context(), env, ":8123; bad", false); c.Fix != "" {
+			t.Fatalf("invalid port: %+v", c)
+		}
+	})
+	t.Run("firewalld", func(t *testing.T) {
+		r := &fakeRunner{}
+		env := doctorEnv(t, "linux", nil, r)
+		env.LookPath = func(name string) (string, error) { return name, nil }
+		c := checkFirewall(t.Context(), env, ":8123", false)
+		if !strings.Contains(c.Detail, "8123") || strings.Join(r.commands(), "|") != "firewall-cmd --state" {
+			t.Fatalf("incorrect firewalld check: %+v, %q", c, r.commands())
+		}
+	})
+	t.Run("foreground", func(t *testing.T) {
+		env := doctorEnv(t, "windows", nil, &fakeRunner{fail: map[string]bool{"netsh": true}})
+		env.Status = func(context.Context) (*DaemonStatus, error) {
+			return &DaemonStatus{Addr: "[::]:8123", Foreground: true}, nil
+		}
+		c := find(Doctor(t.Context(), env), "firewall")
+		for _, part := range []string{"-Profile Private", "-RemoteAddress LocalSubnet", "-Protocol TCP -LocalPort 8123", "agent-lend.exe'"} {
+			if !strings.Contains(c.Fix, part) {
+				t.Errorf("missing %q in %q", part, c.Fix)
+			}
+		}
+	})
 }

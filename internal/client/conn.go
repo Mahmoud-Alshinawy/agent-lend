@@ -105,18 +105,27 @@ func Dial(ctx context.Context, ep Endpoints, opts DialOptions) (*Conn, error) {
 		return nil, errors.New("lender has no LAN or Tailscale endpoint")
 	}
 
-	var errs []error
+	var failures error
 	for _, a := range attempts {
 		c, err := dialOne(ctx, a.addr, a.timeout, tlsCfg, opts.NetDialer)
 		if err == nil {
 			return c, nil
 		}
-		errs = append(errs, fmt.Errorf("%s: %w", a.addr, err))
+		failure := fmt.Errorf("%s: %w", a.addr, err)
+		if failures == nil {
+			failures = failure
+		} else {
+			failures = fmt.Errorf("%w | %w", failures, failure)
+		}
 		if ctx.Err() != nil {
 			break
 		}
 	}
-	return nil, fmt.Errorf("could not reach lender: %w", errors.Join(errs...))
+	hint := "check the lender address, daemon and firewall with agent-lend doctor"
+	if errors.Is(failures, crypto.ErrSPKIMismatch) {
+		hint = "identity check failed; verify the lender and address with agent-lend peers and select the correct --peer"
+	}
+	return nil, fmt.Errorf("could not reach lender: %w (%s)", failures, hint)
 }
 
 func dialOne(ctx context.Context, addr string, timeout time.Duration, tlsCfg *tls.Config,

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
+	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
@@ -29,7 +30,9 @@ const (
 const (
 	reasonExperimentalOff = "lender hasn't enabled experimental agents"
 	reasonNotInstalled    = "not installed on the lender"
-	reasonNoAPIKeys       = "lender hasn't shared any API keys"
+	reasonNoAPIKeys       = "no supported API key is available on the lender"
+	reasonOpenCodeOff     = "lender disabled all OpenCode providers"
+	reasonCheckFailed     = "command check failed on the lender. Run agent-lend doctor there"
 )
 
 // AgentDetection is one agent's detection result plus the static facts the
@@ -141,6 +144,10 @@ func BuildAgentAvailability(dets []AgentDetection, cfg config.LenderConfig) []Ag
 			reasons = append(reasons, reasonNotInstalled)
 			details = append(details, nonEmpty(r.Problem, det.Name+" was not found on PATH"))
 			addFix(fmt.Sprintf("install %s, or: agent-lend config set lender.%s /path/to/%s", det.Name, binaryConfigKey(det.Name), det.Name))
+		case r.CheckFailed:
+			reasons = append(reasons, reasonCheckFailed)
+			details = append(details, r.Problem)
+			addFix("check the installed CLI with " + det.Name + " --version")
 		case !r.AuthOK:
 			if det.Name == "opencode" {
 				reasons = append(reasons, reasonNoAPIKeys)
@@ -154,19 +161,21 @@ func BuildAgentAvailability(dets []AgentDetection, cfg config.LenderConfig) []Ag
 			details = append(details, r.Problem)
 		}
 
-		if det.Name == "opencode" && r.Binary != "" {
-			keyed := strings.Join(r.KeyProviders, ",")
+		if det.Name == "opencode" && r.Binary != "" && !r.CheckFailed {
+			// Only suggest fixed, supported IDs in configuration commands.
+			keyed := strings.Join(sharedOpenCodeProviders(config.SupportedOpenCodeProviders(), r.KeyProviders), ",")
 			shared := sharedOpenCodeProviders(cfg.AllowedOpenCodeProviders, r.KeyProviders)
 			switch {
 			case len(cfg.AllowedOpenCodeProviders) == 0:
-				reasons = append(reasons, reasonNoAPIKeys)
+				reasons = append(reasons, reasonOpenCodeOff)
 				details = append(details, "allowed_opencode_providers is empty")
 				addFix("agent-lend config set lender.allowed_opencode_providers " + nonEmpty(keyed, "<name>"))
 			case len(shared) == 0 && r.AuthOK:
 				reasons = append(reasons, reasonNoAPIKeys)
 				details = append(details, fmt.Sprintf("no API key for any allowed provider (%s)", strings.Join(cfg.AllowedOpenCodeProviders, ", ")))
-				addFix(signInCommand("opencode"))
-				if keyed != "" {
+				if keyed == "" {
+					addFix(signInCommand("opencode"))
+				} else {
 					addFix("agent-lend config set lender.allowed_opencode_providers " + keyed)
 				}
 			}
@@ -194,6 +203,22 @@ func BuildAgentAvailability(dets []AgentDetection, cfg config.LenderConfig) []Ag
 		a.Detail = strings.Join(details, "; ")
 		a.Fixes = fixes
 		setLendModes(&a.LendableAgent, cfg)
+		if a.Available && r.ProxyProblem != "" {
+			a.Modes = []string{protocol.ModeChat}
+			a.ProxyVersion = 0
+			a.Detail = "native unavailable: " + r.ProxyProblem
+		}
+		if a.Available && r.ChatProblem != "" {
+			if !slices.Contains(a.Modes, protocol.ModeProxy) {
+				a.Modes = nil
+				a.Available = false
+				a.Reason = "lender has no compatible native or chat mode"
+				a.Detail += "; chat unavailable: " + r.ChatProblem
+			} else {
+				a.Modes = []string{protocol.ModeProxy}
+				a.Detail = "native only. Chat unavailable: " + r.ChatProblem
+			}
+		}
 		out = append(out, a)
 	}
 	return out
@@ -206,12 +231,20 @@ func nonEmpty(s, fallback string) string {
 	return s
 }
 
+func (d *Daemon) detectAgents(ctx context.Context) []AgentDetection {
+	cfg := d.policyConfig()
+	skipAgy := !cfg.AllowExperimentalAgents && geminiAvailable(d.paths, cfg)
+	return detectAgents(ctx, d.adapters, d.launcher, d.proxy.creds, skipAgy)
+}
+
 // detectAgents runs every agent's detection in parallel.
-func detectAgents(ctx context.Context, reg *adapters.Registry, claude func() adapters.DetectResult, skipAgy bool) []AgentDetection {
+func detectAgents(ctx context.Context, reg *adapters.Registry, launcher *Launcher, creds *credStore, skipAgy bool) []AgentDetection {
 	ads := reg.All()
 	out := make([]AgentDetection, 1+len(ads))
-	out[0] = AgentDetection{Name: "claude", Limits: claudeLimits, Result: claude()}
 	var wg sync.WaitGroup
+	wg.Go(func() {
+		out[0] = AgentDetection{Name: "claude", Limits: claudeLimits, Result: launcher.detectClaude(ctx, creds)}
+	})
 	for i, ad := range ads {
 		out[i+1] = AgentDetection{Name: ad.Name(), Experimental: ad.Experimental(), Limits: ad.Limits()}
 		if skipAgy && ad.Name() == "agy" {
@@ -233,11 +266,9 @@ func detectAgents(ctx context.Context, reg *adapters.Registry, claude func() ada
 	return out
 }
 
-// DetectClaude reports whether the claude binary can be started. Sign-in is
-// not checked: Claude Code may keep its login in the OS keychain, an
-// environment token or an apiKeyHelper, so a missing credentials file proves
-// nothing. An expired login is reported on the first turn instead.
-func (l *Launcher) DetectClaude() adapters.DetectResult {
+// Check the same local login the proxy uses. A valid local token cannot
+// prove the provider has not revoked it, so upstream 401 handling still applies.
+func (l *Launcher) detectClaude(ctx context.Context, creds *credStore) adapters.DetectResult {
 	res := adapters.DetectResult{Agent: "claude", AuthOK: true}
 	bin := l.claudeBinary()
 	switch l.runner.(type) {
@@ -253,6 +284,11 @@ func (l *Launcher) DetectClaude() adapters.DetectResult {
 		return res
 	}
 	res.Binary = p
+	cr, err := creds.get(ctx, apiproxy.ClaudeUpstream())
+	if err != nil || !cr.expiresAt.After(creds.now()) {
+		res.AuthOK = false
+		res.Problem = "Claude subscription login missing, unreadable or expired"
+	}
 	return res
 }
 
@@ -339,17 +375,20 @@ func DetectLendableAgents(ctx context.Context, cfg config.LenderConfig) []AgentA
 	if cfg.ClaudeBinary == "" {
 		cfg.ClaudeBinary = config.DefaultClaudeBinary
 	}
-	l := &Launcher{cfg: cfg, runner: ExecRunner{}}
+	l := NewLauncher(cfg, nil)
+	creds := newCredStore(l.credentialsDir, cfg.ClaudeBinary, "", "", "", nil)
 	ctx, cancel := context.WithTimeout(ctx, agentDetectTimeout)
 	defer cancel()
 	paths, _ := config.ResolvePaths()
-	return withGemini(BuildAgentAvailability(detectAgents(ctx, buildAdapterRegistry(cfg), l.DetectClaude, !cfg.AllowExperimentalAgents && geminiAvailable(paths, cfg)), cfg), paths, cfg)
+	skipAgy := !cfg.AllowExperimentalAgents && geminiAvailable(paths, cfg)
+	dets := detectAgents(ctx, buildAdapterRegistry(cfg), l, creds, skipAgy)
+	return withGemini(BuildAgentAvailability(dets, cfg), paths, cfg)
 }
 
 // policyConfig returns the daemon's config with the lending policy
 // (allow_experimental_agents, allowed_opencode_providers) re-read from
 // lender.json, so `agent-lend config set` applies without a restart. If the
-// file cannot be read the policy the daemon started with stays in force.
+// file becomes unreadable, disable paid OpenCode requests until repaired.
 func (d *Daemon) policyConfig() config.LenderConfig {
 	cfg := d.cfg
 	if d.configPath == "" {
@@ -358,9 +397,10 @@ func (d *Daemon) policyConfig() config.LenderConfig {
 	fresh, err := config.LoadLenderConfig(d.configPath)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		fresh = config.DefaultLenderConfig()
+		return cfg
 	case err != nil:
-		d.logf("lender config unreadable, keeping the lending policy from start-up: %v", err)
+		d.logf("lender config unreadable, disabling OpenCode until repaired: %v", err)
+		cfg.AllowedOpenCodeProviders = nil
 		return cfg
 	}
 	cfg.AllowExperimentalAgents = fresh.AllowExperimentalAgents

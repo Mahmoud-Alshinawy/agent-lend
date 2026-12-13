@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/agent-lend/agent-lend/internal/platform"
 )
 
 const tailscaleDetectTimeout = 3 * time.Second
@@ -223,9 +225,28 @@ func localIPv4Addrs() ([]netip.Addr, error) {
 			}
 		}
 	}
+	// Ask the OS which local address it would use off-link. Connecting a
+	// UDP socket to a documentation address sends no packets. Only reorder
+	// enumerated addresses; selectLANIPs still applies its normal exclusions.
+	if conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 443}); err == nil {
+		preferRoute(out, conn.LocalAddr().(*net.UDPAddr).AddrPort().Addr().Unmap())
+		_ = conn.Close()
+	}
 	return out, nil
 }
 
+func preferRoute(addrs []netip.Addr, source netip.Addr) {
+	for i, a := range addrs {
+		if a == source {
+			copy(addrs[1:i+1], addrs[:i])
+			addrs[0] = source
+			return
+		}
+	}
+}
+
 func runCommandOutput(ctx context.Context, name string, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, name, args...).Output()
+	cmd := exec.CommandContext(ctx, name, args...)
+	platform.BackgroundCommand(cmd)
+	return cmd.Output()
 }

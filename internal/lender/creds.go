@@ -423,6 +423,7 @@ func runRefreshCmd(env []string) func(ctx context.Context, rc refreshCmd) ([]byt
 		ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
 		defer cancel()
 		cmd := exec.Command(rc.name, rc.args...)
+		platform.BackgroundCommand(cmd)
 		cmd.Env = env
 		cmd.Stdin = bytes.NewReader(rc.stdin)
 		if rc.doneMarker != "" {

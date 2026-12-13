@@ -195,7 +195,7 @@ func containsFold(list []string, want string) bool {
 	return false
 }
 
-// resumeProxyLease reconnects to the newest active proxy lease.
+// resumeProxyLease reconnects to the selected active proxy lease.
 func (a *app) resumeProxyLease(ctx context.Context, env sessionEnv, r proxyRun) (*client.Conn, client.BorrowedLease, bool, error) {
 	peerID := ""
 	if r.peerFilter != "" {
@@ -211,8 +211,9 @@ func (a *app) resumeProxyLease(ctx context.Context, env sessionEnv, r proxyRun) 
 	}
 	candidates, err := env.book.Active(peerID, agent)
 	if err != nil {
-		return nil, client.BorrowedLease{}, false, nil
+		return nil, client.BorrowedLease{}, false, err
 	}
+	eligible := candidates[:0]
 	for _, l := range candidates {
 		if !l.IsProxy() || r.req.Provider != "" && !strings.EqualFold(l.Provider, r.req.Provider) {
 			continue
@@ -222,30 +223,36 @@ func (a *app) resumeProxyLease(ctx context.Context, env sessionEnv, r proxyRun) 
 				continue
 			}
 		}
-		peer, err := client.FindLender(env.paths.PeersPath(), l.PeerID, "")
-		if err != nil {
-			_ = env.book.Remove(l.LeaseID)
-			continue
-		}
-		conn, err := client.Connect(ctx, peer, a.dialOptions(env.bcfg))
-		if err != nil {
-			return nil, client.BorrowedLease{}, false, err
-		}
-		st, err := conn.LeaseStatus(ctx, l.LeaseID)
-		if err == nil && (st.State == protocol.LeaseActive || st.State == protocol.LeasePaused) {
-			fmt.Fprintf(a.err, "Resuming %s lease %s on %s.\n", l.EffectiveAgent(), sanitizeMenuText(l.LeaseID), sanitizeMenuText(peer.Name))
-			return conn, l, true, nil
-		}
-		_ = conn.Close()
-		if ctx.Err() != nil {
-			return nil, client.BorrowedLease{}, false, ctx.Err()
-		}
-		if err != nil && !strings.Contains(strings.ToLower(err.Error()), "lease not found") {
-			return nil, client.BorrowedLease{}, false, err
-		}
-		_ = env.book.Remove(l.LeaseID)
-		fmt.Fprintf(a.err, "Previous %s lease on %s has ended; starting a new one.\n", l.EffectiveAgent(), sanitizeMenuText(peer.Name))
+		eligible = append(eligible, l)
 	}
+	chosen, err := a.chooseSession(env.paths.PeersPath(), r.peerFilter, eligible, true)
+	if err != nil || chosen == nil {
+		return nil, client.BorrowedLease{}, false, err
+	}
+	l := *chosen
+	peer, err := client.FindLender(env.paths.PeersPath(), l.PeerID, "")
+	if err != nil {
+		_ = env.book.Remove(l.LeaseID)
+		return nil, client.BorrowedLease{}, false, nil
+	}
+	conn, err := client.Connect(ctx, peer, a.dialOptions(env.bcfg))
+	if err != nil {
+		return nil, client.BorrowedLease{}, false, err
+	}
+	st, err := conn.LeaseStatus(ctx, l.LeaseID)
+	if err == nil && (st.State == protocol.LeaseActive || st.State == protocol.LeasePaused) {
+		fmt.Fprintf(a.err, "Resuming %s lease %s on %s.\n", l.EffectiveAgent(), sanitizeMenuText(l.LeaseID), sanitizeMenuText(peer.Name))
+		return conn, l, true, nil
+	}
+	_ = conn.Close()
+	if ctx.Err() != nil {
+		return nil, client.BorrowedLease{}, false, ctx.Err()
+	}
+	if err != nil && !strings.Contains(strings.ToLower(err.Error()), "lease not found") {
+		return nil, client.BorrowedLease{}, false, err
+	}
+	_ = env.book.Remove(l.LeaseID)
+	fmt.Fprintf(a.err, "Previous %s lease on %s has ended; starting a new one.\n", l.EffectiveAgent(), sanitizeMenuText(peer.Name))
 	return nil, client.BorrowedLease{}, false, nil
 }
 

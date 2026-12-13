@@ -225,13 +225,6 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 		logger:           opts.Logger,
 		configPath:       opts.ConfigPath,
 	}
-	catalogCtx, catalogCancel := context.WithCancel(context.Background())
-	d.catalogCancel = catalogCancel
-	d.agentCatalog = newAgentCatalog(catalogCtx, func(ctx context.Context) []AgentDetection {
-		cfg := d.policyConfig()
-		return detectAgents(ctx, d.adapters, d.launcher.DetectClaude, !cfg.AllowExperimentalAgents && geminiAvailable(d.paths, cfg))
-	})
-
 	convs, err := loadConversationStore(paths.DataDir)
 	if err != nil {
 		return nil, fmt.Errorf("load conversations: %w", err)
@@ -254,6 +247,9 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 	}
 	d.quota = quota
 	d.proxy = newAPIProxy(d, opts.ProxyTransport)
+	catalogCtx, catalogCancel := context.WithCancel(context.Background())
+	d.catalogCancel = catalogCancel
+	d.agentCatalog = newAgentCatalog(catalogCtx, d.detectAgents)
 
 	return d, nil
 }

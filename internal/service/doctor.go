@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/agent-lend/agent-lend/internal/config"
@@ -77,14 +80,25 @@ func Doctor(ctx context.Context, env DoctorEnv) []Check {
 			Detail: "not installed; borrowers can only reach this machine on the LAN"})
 	}
 
-	if st, err := env.Status(ctx); err != nil {
-		checks = append(checks, Check{Name: "daemon", Severity: Warn, Detail: err.Error()})
+	installed := env.Installer != nil && env.Installer.Installed(ctx)
+	st, err := env.Status(ctx)
+	if err != nil || st == nil {
+		c := Check{Name: "daemon", Severity: Warn, Detail: "daemon did not return a status"}
+		if err != nil {
+			c.Detail = err.Error()
+		}
+		if installed {
+			c.Fix = "agent-lend service restart"
+			if env.GOOS == "windows" {
+				c.Detail += ". Check " + filepath.Join(env.Paths.DataDir, "daemon.log") + " if restart fails"
+			}
+		}
+		checks = append(checks, c)
 	} else {
 		checks = append(checks, Check{Name: "daemon", Severity: OK,
 			Detail: fmt.Sprintf("running on %s, %d lease(s)", st.Addr, len(st.Leases))})
 	}
 
-	installed := env.Installer != nil && env.Installer.Installed(ctx)
 	if installed {
 		checks = append(checks, Check{Name: "auto-start", Severity: OK, Detail: "installed"})
 	} else {
@@ -92,11 +106,17 @@ func Doctor(ctx context.Context, env DoctorEnv) []Check {
 			Detail: "not installed", Fix: "agent-lend service install"})
 	}
 
-	switch env.GOOS {
-	case "linux":
+	listen := cfg.ListenAddr
+	if st != nil && st.Addr != "" {
+		listen = st.Addr
+	}
+	if env.GOOS == "linux" {
 		checks = append(checks, checkLinuxSession(ctx, env, installed)...)
-	case "windows":
-		checks = append(checks, checkWindowsFirewall(ctx, env))
+	}
+	if env.GOOS == "windows" || env.GOOS == "linux" {
+		if c := checkFirewall(ctx, env, listen, st != nil && st.Foreground); c.Name != "" {
+			checks = append(checks, c)
+		}
 	}
 	return checks
 }
@@ -165,19 +185,47 @@ func missingSessionVars(getenv func(string) string) []string {
 	return missing
 }
 
-func checkWindowsFirewall(ctx context.Context, env DoctorEnv) Check {
-	if _, err := env.Run(ctx, "netsh", "advfirewall", "firewall", "show", "rule", "name=agent-lend"); err == nil {
-		return Check{Name: "firewall", Severity: OK, Detail: "inbound rule present"}
-	}
-	exe := "agent-lendd.exe"
-	if env.Installer != nil {
-		exe = env.Installer.Exe
-	}
-	return Check{Name: "firewall", Severity: Warn,
-		Detail: "no inbound rule; LAN borrowers may be blocked. Run once in an Administrator PowerShell:",
-		Fix:    FirewallRuleCommand(exe)}
-}
-
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// Only suggest rules for a validated TCP port. Never run privileged commands
+// or assume that a locally installed firewall actually blocks the borrower.
+func checkFirewall(ctx context.Context, env DoctorEnv, listen string, foreground bool) Check {
+	host, raw, err := net.SplitHostPort(listen)
+	port, errPort := strconv.ParseUint(raw, 10, 16)
+	if err != nil || errPort != nil || port == 0 {
+		return Check{Name: "firewall", Severity: Warn, Detail: "cannot determine the listening TCP port"}
+	}
+	if host == "localhost" || net.ParseIP(host).IsLoopback() {
+		return Check{Name: "firewall", Severity: Warn, Detail: "loopback-only listener; LAN connections will not reach this daemon"}
+	}
+	raw = strconv.Itoa(int(port))
+	if env.GOOS == "windows" {
+		if _, err := env.Run(ctx, "netsh", "advfirewall", "firewall", "show", "rule", "name=agent-lend"); err == nil {
+			return Check{Name: "firewall", Severity: OK, Detail: "agent-lend rule found; verify the program and TCP port " + raw + " if LAN pairing fails"}
+		}
+		c := Check{Name: "firewall", Severity: Warn, Detail: "could not confirm an inbound rule for TCP " + raw}
+		if env.Installer != nil {
+			exe := env.Installer.Exe
+			if foreground {
+				exe = filepath.Join(filepath.Dir(exe), "agent-lend.exe")
+			}
+			c.Detail += ". To allow your trusted private LAN, run in Administrator PowerShell"
+			c.Fix = FirewallRuleCommand(exe, uint16(port))
+		}
+		return c
+	}
+	if _, err := env.LookPath("firewall-cmd"); err == nil {
+		if _, err := env.Run(ctx, "firewall-cmd", "--state"); err == nil {
+			return Check{Name: "firewall", Severity: Warn, Detail: "firewalld is active. If pairing times out, allow TCP " + raw + " from the borrower IP in the trusted LAN interface's zone. Inspect zones with firewall-cmd --get-active-zones"}
+		}
+	}
+	if _, err := env.LookPath("ufw"); err == nil {
+		if out, err := env.Run(ctx, "ufw", "status"); err == nil && strings.TrimSpace(string(out)) == "Status: inactive" {
+			return Check{Name: "firewall", Severity: OK, Detail: "UFW inactive"}
+		}
+		return Check{Name: "firewall", Severity: Warn, Detail: "UFW detected. Check sudo ufw status. If blocked, replace BORROWER_IP with the trusted borrower's address", Fix: "sudo ufw allow from BORROWER_IP to any port " + raw + " proto tcp"}
+	}
+	return Check{}
 }

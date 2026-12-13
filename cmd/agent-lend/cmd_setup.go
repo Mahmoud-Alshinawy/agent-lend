@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -108,6 +109,9 @@ func cmdInit(ctx context.Context, a *app, args []string) error {
 	} else {
 		fmt.Fprintf(a.out, "Ready as %s (reserve %d%%).\n", name, reserve)
 		fmt.Fprintln(a.out, "Next: run `agent-lend lend` when you want to start lending, then `agent-lend invite`.")
+	}
+	if runtime.GOOS == "linux" || runtime.GOOS == "windows" {
+		fmt.Fprintln(a.out, "If LAN pairing times out, run `agent-lend doctor` here for firewall guidance. Only allow trusted borrowers.")
 	}
 	return nil
 }

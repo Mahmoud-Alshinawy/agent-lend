@@ -332,7 +332,7 @@ func TestOpenCodeDetect(t *testing.T) {
 		{"oauth only", `[{"integrationID":"github-copilot","value":{"type":"oauth"}}]`, "2.5.0", false, "OAuth"},
 		{"nothing", `[]`, "2.5.0", false, "no signed-in"},
 		{"garbage", `nope`, "2.5.0", false, "can't read"},
-		{"old", testOpenCodeExport, "1.14.2", false, "older than"},
+		{"old", testOpenCodeExport, "1.14.2", true, "older than"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -344,7 +344,7 @@ func TestOpenCodeDetect(t *testing.T) {
 			}}
 			oc := &OpenCode{Binary: testBinary(t), run: r.run}
 			res := oc.Detect(context.Background())
-			if res.AuthOK != tt.wantAuth || !strings.Contains(res.Problem, tt.wantProblem) {
+			if res.AuthOK != tt.wantAuth || !strings.Contains(res.Problem+res.ChatProblem, tt.wantProblem) || (tt.name == "old" && (res.Usable() || res.ProxyProblem != "")) {
 				t.Fatalf("Detect = %+v", res)
 			}
 			if tt.name == "key" && strings.Join(res.KeyProviders, ",") != "openai,anthropic" {

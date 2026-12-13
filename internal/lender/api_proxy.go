@@ -337,6 +337,14 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID, local
 		p.serveUSD(ctx, stream, rec, up, rt, model, body)
 		return
 	}
+	generation := rt.Path == "/responses" || rt.Path == "/responses/compact" || rt.Path == "/v1/messages"
+	if generation {
+		latest, _ := p.d.quota.GetLease(leaseID)
+		if msg := p.d.quota.proxyQuotaProblem(latest); msg != "" {
+			refuse(refusal{status: http.StatusForbidden, kind: apiproxy.RefusalForbidden, message: "agent-lend: " + msg})
+			return
+		}
+	}
 	resp, secrets, err := p.forward(ctx, up, rt, req, body)
 	if err != nil {
 		var r refusal
@@ -349,9 +357,12 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID, local
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	// A relative reset is measured from header receipt, not the end of a
+	// potentially long response stream.
+	receivedAt := p.d.quota.now()
 	n, scan := p.relay(ctx, stream, resp, secrets)
 	logLine(method, path, resp.StatusCode, n, model)
-	p.account(leaseID, up, resp, scan)
+	p.account(leaseID, up, resp, scan, receivedAt, generation && resp.StatusCode >= 200 && resp.StatusCode < 300)
 }
 
 // admit decides whether a new request may start now.
@@ -494,7 +505,7 @@ func (w *deadlineWriter) Write(b []byte) (int, error) {
 }
 
 // account feeds the response into the quota engine and pushes lease.usage.
-func (p *apiProxy) account(leaseID string, up apiproxy.Upstream, resp *http.Response, scan *apiproxy.UsageScanner) {
+func (p *apiProxy) account(leaseID string, up apiproxy.Upstream, resp *http.Response, scan *apiproxy.UsageScanner, receivedAt time.Time, generation bool) {
 	var win apiproxy.Windows
 	switch up.Wire {
 	case apiproxy.WireAnthropic:
@@ -502,7 +513,15 @@ func (p *apiProxy) account(leaseID string, up apiproxy.Upstream, resp *http.Resp
 			win = apiproxy.ParseClaudeHeaders(resp.Header)
 		}
 	case apiproxy.WireCodex:
-		win = apiproxy.ParseCodexHeaders(resp.Header, time.Now())
+		win = apiproxy.ParseCodexHeaders(resp.Header, receivedAt)
+		if scan != nil {
+			if w := scan.CodexWindows.FiveHour; w != nil {
+				win.FiveHour = w
+			}
+			if w := scan.CodexWindows.SevenDay; w != nil {
+				win.SevenDay = w
+			}
+		}
 	}
 	var in, out int64
 	if scan != nil {
@@ -520,10 +539,10 @@ func (p *apiProxy) account(leaseID string, up apiproxy.Upstream, resp *http.Resp
 	if pl == nil {
 		return
 	}
-	if in == 0 && out == 0 && win.Empty() {
+	if !generation && in == 0 && out == 0 && win.Empty() {
 		return
 	}
-	if _, err := p.d.quota.ingestProxy(leaseID, proxyUsage{windows: win, cumInput: cumIn, cumOutput: cumOut, deltaInput: in, deltaOutput: out}); err != nil && !errors.Is(err, ErrLeaseNotFound) {
+	if _, err := p.d.quota.ingestProxy(leaseID, proxyUsage{generation: generation, windows: win, cumInput: cumIn, cumOutput: cumOut, deltaInput: in, deltaOutput: out}); err != nil && !errors.Is(err, ErrLeaseNotFound) {
 		p.d.logf("proxy: quota update for lease %s: %v", leaseID, err)
 	}
 	p.pushUsage(leaseID)
@@ -568,11 +587,16 @@ func (d *Daemon) proxyLeaseStatus(rec LeaseRecord) protocol.LeaseStatus {
 	if rec.Balance.Version != 0 {
 		return st
 	}
-	if pct, at, ok := d.quota.agentWindow(leaseAgent(&rec)); ok {
-		st.FiveHourUtilization = pct
-		st.FiveHourResetsAt = timeOrNil(at)
-	} else {
-		st.FiveHourUtilization = 0
+	r := d.quota.AgentReading(leaseAgent(&rec), freshReadingAge)
+	st.FiveHourUtilization = 0
+	if w := r.FiveHour; w != nil && rec.MissingFiveHour < 2 {
+		st.FiveHourKnown = true
+		st.FiveHourUtilization = w.UsedPct
+		st.FiveHourResetsAt = timeOrNil(w.ResetsAt)
+	}
+	if w := r.SevenDay; w != nil && rec.MissingWeekly < 2 {
+		st.WeeklyKnown = true
+		st.WeeklyResetsAt = timeOrNil(w.ResetsAt)
 	}
 	return st
 }

@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -128,7 +131,7 @@ func TestUse_PickerListsMultipleActiveLeasesAndLenders(t *testing.T) {
 	// Picking a lender when multiple lenders are paired works interactively.
 	var out, errBuf bytes.Buffer
 	a := newApp(streams{in: strings.NewReader("2\n"), out: &out, err: &errBuf})
-	peer, err := a.resolveOrPickLender(h.paths.PeersPath(), "", "", true)
+	peer, err := a.resolveOrPickLender(h.paths.PeersPath(), "", "alice", true)
 	if err != nil {
 		t.Fatalf("resolveOrPickLender: %v", err)
 	}
@@ -339,4 +342,47 @@ func TestPickLeaseRequest(t *testing.T) {
 			t.Errorf("picker shown before the lender answered:\n%s", h.stderr.String())
 		}
 	})
+}
+
+func TestNativeUsePicksBeforeDial(t *testing.T) {
+	bin := t.TempDir()
+	for _, name := range []string{"claude", "codex"} {
+		if runtime.GOOS == "windows" {
+			name += ".exe"
+		}
+		if err := os.WriteFile(filepath.Join(bin, name), nil, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin)
+	h := newHarness(t)
+	for _, name := range []string{"alice", "bob"} {
+		if err := client.SaveLender(h.paths.PeersPath(), config.Peer{ID: name + "-id", Name: name, Role: config.RoleLender, Token: "fake", Endpoints: config.PeerEndpoints{LAN: "127.0.0.1:1"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	book := client.NewLeaseBook(h.paths.DataDir)
+	for i, agent := range []string{"claude", "codex"} {
+		if err := book.Add(client.BorrowedLease{LeaseID: agent, Agent: agent, PeerID: "alice-id", PeerName: "alice", Mode: protocol.ModeProxy, GrantedAt: time.Now().Add(time.Duration(i) * time.Minute)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tt := range []struct {
+		name, input string
+		args, want  []string
+	}{
+		{"two leases", "q\n", []string{"use", "--peer", "alice"}, []string{"codex @ alice", "claude @ alice", "Start a new session"}},
+		{"one match, other lender", "2\nq\n", []string{"borrow", "codex"}, []string{"codex @ alice", "Paired lenders:", "bob"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if code := h.run(t, tt.input, tt.args...); code != exitOK {
+				t.Fatalf("exit %d: %s", code, h.stderr.String())
+			}
+			for _, want := range tt.want {
+				if !strings.Contains(h.stderr.String(), want) {
+					t.Fatalf("missing %q in %s", want, h.stderr.String())
+				}
+			}
+		})
+	}
 }

@@ -28,11 +28,15 @@ type ProxyStatus struct {
 	HaveFiveHour bool      `json:"have_five_hour"`
 	ResetsAt     time.Time `json:"resets_at,omitzero"`
 	// CapPct is the lease's 5-hour cap (0 = none); UsedPct its share used.
-	CapPct  float64 `json:"cap_pct,omitempty"`
-	UsedPct float64 `json:"used_pct,omitempty"`
-	Paused  bool    `json:"paused,omitempty"`
-	Ended   bool    `json:"ended,omitempty"`
-	Reason  string  `json:"reason,omitempty"`
+	CapPct         float64   `json:"cap_pct,omitempty"`
+	UsedPct        float64   `json:"used_pct,omitempty"`
+	HaveWeekly     bool      `json:"have_weekly,omitempty"`
+	WeeklyCapPct   float64   `json:"weekly_cap_pct,omitempty"`
+	UsedWeeklyPct  float64   `json:"used_weekly_pct,omitempty"`
+	WeeklyResetsAt time.Time `json:"weekly_resets_at,omitzero"`
+	Paused         bool      `json:"paused,omitempty"`
+	Ended          bool      `json:"ended,omitempty"`
+	Reason         string    `json:"reason,omitempty"`
 }
 
 // StatusBoard holds the current ProxyStatus and notifies watchers.
@@ -81,10 +85,15 @@ func (b *StatusBoard) ApplyLeaseStatus(s protocol.LeaseStatus) {
 			st.Provider = CleanText(s.Provider, 40)
 			st.Mode = s.Mode
 		}
-		if s.FiveHourResetsAt != nil || s.FiveHourUtilization > 0 {
-			st.FiveHourPct = s.FiveHourUtilization
-			st.HaveFiveHour = true
+		st.FiveHourPct = s.FiveHourUtilization
+		st.HaveFiveHour = s.FiveHourKnown || s.FiveHourResetsAt != nil || s.FiveHourUtilization > 0
+		st.HaveWeekly = s.WeeklyKnown
+		st.WeeklyCapPct, st.UsedWeeklyPct = s.WeeklyCapPct, s.UsedWeeklyPct
+		st.WeeklyResetsAt = time.Time{}
+		if s.WeeklyResetsAt != nil {
+			st.WeeklyResetsAt = *s.WeeklyResetsAt
 		}
+		st.ResetsAt = time.Time{}
 		if s.FiveHourResetsAt != nil {
 			st.ResetsAt = *s.FiveHourResetsAt
 		} else if s.ResetsAt != nil && s.State == protocol.LeasePaused {
@@ -109,6 +118,11 @@ func (b *StatusBoard) ApplyLeaseStatus(s protocol.LeaseStatus) {
 func (b *StatusBoard) ApplyPause(p protocol.LeasePause) {
 	b.update(func(st *ProxyStatus) {
 		st.Paused = p.Paused
+		if !p.Paused && !st.ResetsAt.After(time.Now()) {
+			st.HaveFiveHour = false
+			st.ResetsAt = time.Time{}
+			st.UsedPct = 0
+		}
 		if p.ResetsAt != nil && p.Paused {
 			st.ResetsAt = *p.ResetsAt
 		}
@@ -178,8 +192,23 @@ func clock(t, now time.Time) string {
 	return t.Format("15:04")
 }
 
-// FormatStatusLine renders the one-line status shown by `_statusline` and
-// the bottom bar: "◈ BORROWED from <lender> · 5h 42% · cap 10% · resets 14:30".
+// LeaseWindowText labels attributed usage separately from account usage.
+// A missing reading is not evidence that the borrower has spent 0%.
+func LeaseWindowText(label string, used, cap float64, known bool) string {
+	value := "pending"
+	if known {
+		value = fmt.Sprintf("%.1f%%", used)
+		if used > 0 && used < 0.05 {
+			value = "<0.1%"
+		}
+	}
+	if cap > 0 {
+		value += fmt.Sprintf("/%g%%", cap)
+	}
+	return label + " " + value
+}
+
+// FormatStatusLine renders both the Claude status line and the proxy bar.
 func FormatStatusLine(st ProxyStatus, now time.Time) string {
 	if st.Balance.Version != 0 {
 		if label := st.geminiState(); label != "" {
@@ -191,11 +220,16 @@ func FormatStatusLine(st ProxyStatus, now time.Time) string {
 	if st.Lender != "" {
 		parts[0] += " from " + st.Lender
 	}
-	if st.HaveFiveHour {
-		parts = append(parts, fmt.Sprintf("5h %.0f%%", st.FiveHourPct))
+	five := st.HaveFiveHour && (st.ResetsAt.IsZero() || st.ResetsAt.After(now))
+	weekly := st.HaveWeekly && (st.WeeklyResetsAt.IsZero() || st.WeeklyResetsAt.After(now))
+	if five || st.CapPct > 0 || st.UsedPct > 0 || (!weekly && (st.Agent == "codex" || st.Agent == "claude")) {
+		parts = append(parts, LeaseWindowText("5h", st.UsedPct, st.CapPct, five))
 	}
-	if st.CapPct > 0 {
-		parts = append(parts, fmt.Sprintf("cap %.0f%%", st.CapPct))
+	if weekly || st.WeeklyCapPct > 0 || st.UsedWeeklyPct > 0 {
+		parts = append(parts, LeaseWindowText("wk", st.UsedWeeklyPct, st.WeeklyCapPct, weekly || st.UsedWeeklyPct > 0))
+	}
+	if five && !st.Paused && !st.Ended {
+		parts = append(parts, fmt.Sprintf("lender 5h %.0f%%", st.FiveHourPct))
 	}
 	switch {
 	case st.Ended:
@@ -215,7 +249,7 @@ func FormatStatusLine(st ProxyStatus, now time.Time) string {
 	return strings.Join(parts, " · ")
 }
 
-// FormatTitle renders the window title: "◈ BORROWED · <agent> · 5h 42%".
+// FormatTitle labels the account window explicitly.
 func FormatTitle(st ProxyStatus, child string) string {
 	if st.Balance.Version != 0 {
 		if label := st.geminiState(); label != "" {
@@ -228,7 +262,7 @@ func FormatTitle(st ProxyStatus, child string) string {
 		parts = append(parts, st.Agent)
 	}
 	if st.HaveFiveHour {
-		parts = append(parts, fmt.Sprintf("5h %.0f%%", st.FiveHourPct))
+		parts = append(parts, fmt.Sprintf("lender 5h %.0f%%", st.FiveHourPct))
 	}
 	if st.Paused {
 		parts = append(parts, "PAUSED")

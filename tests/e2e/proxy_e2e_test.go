@@ -168,7 +168,7 @@ func TestProxyModeEndToEnd(t *testing.T) {
 	}
 	board.ApplyLeaseStatus(st)
 	got, err := client.FetchStatus(px.Addr(), px.StatusKey(), time.Second)
-	if err != nil || !strings.HasPrefix(client.FormatStatusLine(got, time.Now()), "◈ BORROWED from lender-box · 5h 42% · cap 30%") {
+	if err != nil || !strings.HasPrefix(client.FormatStatusLine(got, time.Now()), "◈ BORROWED from lender-box · 5h 0.0%/30% · lender 5h 42%") {
 		t.Errorf("status line = %q (%v)", client.FormatStatusLine(got, time.Now()), err)
 	}
 
