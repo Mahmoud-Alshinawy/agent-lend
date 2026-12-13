@@ -172,13 +172,12 @@ func cmdWatch(ctx context.Context, a *app, args []string) error {
 					if ierr != nil {
 						notice = "Invite failed: " + ierr.Error()
 					} else if resp.Pair != nil {
-						if resp.Pair.LAN != "" || resp.Pair.Tailscale != "" {
-							tok := encodeInviteToken(resp.Pair)
-							notice = fmt.Sprintf("Invite ready (until %s) — Code: %s  |  Run: agent-lend join %s",
-								resp.Pair.ExpiresAt.Local().Format("15:04"), resp.Pair.Code, tok)
-						} else {
-							notice = fmt.Sprintf("Invite code: %s (until %s) — no LAN/Tailscale IP detected; pass --lan and --pin %s",
-								resp.Pair.Code, resp.Pair.ExpiresAt.Local().Format("15:04"), resp.Pair.SPKIPin)
+						cmd, hasAddress := inviteCommand(resp.Pair)
+						// The command gets a line of its own so it copies intact.
+						notice = fmt.Sprintf("Invite (single use, until %s; share privately):\n%s",
+							resp.Pair.ExpiresAt.Local().Format("15:04"), cmd)
+						if !hasAddress {
+							notice += "\nNo LAN/Tailscale address detected: fill in <lender-host:port>."
 						}
 					}
 					redraw()
@@ -262,7 +261,10 @@ func renderWatchScreen(st *service.DaemonStatus, cursor int, notice, confirmLabe
 	if confirmLabel != "" {
 		fmt.Fprintf(&b, "\n%s\n", style("1;33", fmt.Sprintf("Revoke %s? Press [y] to confirm, any other key to cancel.", sanitizeMenuText(confirmLabel))))
 	} else if notice != "" {
-		fmt.Fprintf(&b, "\n%s\n", style("36", sanitizeMenuText(notice)))
+		b.WriteString("\n")
+		for _, line := range strings.Split(notice, "\n") {
+			fmt.Fprintf(&b, "%s\n", style("36", sanitizeMenuText(line)))
+		}
 	}
 
 	if interactive {

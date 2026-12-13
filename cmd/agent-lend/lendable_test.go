@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -245,18 +244,7 @@ func TestUse_RefusesUnlendableAgentsBeforeApproval(t *testing.T) {
 	}
 	defer func() { _ = d.Stop() }()
 
-	if code := lenderSide.run(t, "", "pair"); code != exitOK {
-		t.Fatalf("pair: %s", lenderSide.stderr.String())
-	}
-	out := lenderSide.stdout.String()
-	pairCode := regexp.MustCompile(`Pairing code: (\S+)`).FindStringSubmatch(out)
-	joinLine := regexp.MustCompile(`(?m)^  (agent-lend join .*)$`).FindStringSubmatch(out)
-	if pairCode == nil || joinLine == nil {
-		t.Fatalf("pair output:\n%s", out)
-	}
-	if code := borrower.run(t, pairCode[1]+"\n", strings.Fields(joinLine[1])[1:]...); code != exitOK {
-		t.Fatalf("join: %s", borrower.stderr.String())
-	}
+	pairWith(t, lenderSide, borrower)
 
 	for _, tt := range []struct {
 		args []string

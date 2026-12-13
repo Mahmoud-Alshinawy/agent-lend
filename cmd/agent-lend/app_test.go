@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -70,7 +69,7 @@ func TestRun_UsageAndExitCodes(t *testing.T) {
 		{name: "bad flag", args: []string{"status", "--bogus"}, wantCode: exitUsage, wantErr: "flag provided but not defined"},
 		{name: "command help", args: []string{"request", "-h"}, wantCode: exitOK, wantErr: "-allow-rollover"},
 		{name: "version", args: []string{"--version"}, wantCode: exitOK, wantOut: "agent-lend dev"},
-		{name: "join needs pin", args: []string{"join", "ABCD-EFGH"}, wantCode: exitUsage, wantErr: "--pin"},
+		{name: "join needs an invite", args: []string{"join", "ABCD-EFGH"}, wantCode: exitUsage, wantErr: "join needs the invite"},
 		{name: "revoke rejects extra args", args: []string{"revoke", "a", "b"}, wantCode: exitUsage, wantErr: "at most one lease id"},
 		{name: "request rejects other agents", args: []string{"request", "--agent", "bogus-agent"}, wantCode: exitUsage, wantErr: "unsupported agent"},
 		{name: "request bounds percentages", args: []string{"request", "--weekly", "150"}, wantCode: exitUsage, wantErr: "--weekly"},
@@ -240,29 +239,13 @@ func TestPairJoinStatusRevoke(t *testing.T) {
 	}
 	defer func() { _ = d.Stop() }()
 
+	// The alias `pair` prints the same single-use join command as `invite`.
 	if code := lenderSide.run(t, "", "pair"); code != exitOK {
 		t.Fatalf("pair exit %d: %s", code, lenderSide.stderr.String())
 	}
-	out := lenderSide.stdout.String()
-	code := regexp.MustCompile(`Pairing code: (\S+)`).FindStringSubmatch(out)
-	joinLine := regexp.MustCompile(`(?m)^  (agent-lend join .*)$`).FindStringSubmatch(out)
-	if code == nil || joinLine == nil {
-		t.Fatalf("pair output:\n%s", out)
-	}
-	if !strings.Contains(joinLine[1], "alend1:") {
-		t.Errorf("join command should use compact invite token: %s", joinLine[1])
-	}
-	if strings.Contains(joinLine[1], code[1]) {
-		t.Error("the printed join command embeds the pairing code")
-	}
-
-	// Run the printed compact join command; the code arrives on stdin, not argv.
-	args := strings.Fields(joinLine[1])[1:]
-	if c := borrower.run(t, code[1]+"\n", args...); c != exitOK {
+	args := joinArgs(t, lenderSide.stdout.String())
+	if c := borrower.run(t, "", args...); c != exitOK {
 		t.Fatalf("join exit %d: %s", c, borrower.stderr.String())
-	}
-	if !strings.Contains(borrower.stderr.String(), "Pairing code:") {
-		t.Error("join did not prompt for the code")
 	}
 	peers, err := config.LoadPeers(borrower.paths.PeersPath())
 	if err != nil || len(peers.Peers) != 1 || peers.Peers[0].Token == "" || peers.Peers[0].Name != "lender box" {
@@ -327,22 +310,5 @@ func TestDaemon_StopsOnCancel(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("daemon did not stop")
-	}
-}
-
-func TestShellArg(t *testing.T) {
-	t.Parallel()
-	tests := []struct{ in, want string }{
-		{"192.168.1.5:7433", "192.168.1.5:7433"},
-		{"box.tail-net.ts.net:7433", "box.tail-net.ts.net:7433"},
-		{"[fd7a::1]:7433", "'[fd7a::1]:7433'"},
-		{"lender box", "'lender box'"},
-		{"o'neil", `'o'\''neil'`},
-		{"", "''"},
-	}
-	for _, tt := range tests {
-		if got := shellArg(tt.in); got != tt.want {
-			t.Errorf("shellArg(%q) = %s, want %s", tt.in, got, tt.want)
-		}
 	}
 }

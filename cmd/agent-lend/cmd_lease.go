@@ -5,19 +5,21 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/client"
 	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/crypto"
 	"github.com/agent-lend/agent-lend/internal/gate"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 	"github.com/agent-lend/agent-lend/internal/service"
 )
 
 func cmdPair(ctx context.Context, a *app, args []string) error {
-	if _, err := parse(a.flags("pair", ""), args); err != nil {
+	if _, err := parse(a.flags("invite", ""), args); err != nil {
 		return err
 	}
 	paths, err := a.resolvePaths()
@@ -29,99 +31,81 @@ func cmdPair(ctx context.Context, a *app, args []string) error {
 		return err
 	}
 	p := resp.Pair
-	fmt.Fprintf(a.out, "Pairing code: %s (valid until %s, single use)\n\n", p.Code, p.ExpiresAt.Local().Format("15:04"))
-	tok := encodeInviteToken(p)
-	if p.LAN != "" || p.Tailscale != "" {
-		fmt.Fprintln(a.out, "On the borrower, run this and enter the code when asked:")
-		fmt.Fprintf(a.out, "  agent-lend join %s\n", tok)
-	} else {
-		fmt.Fprintln(a.out, "On the borrower, run this and enter the code when asked:")
-		fmt.Fprintf(a.out, "  agent-lend join --name %s --lan <host:port> --pin %s\n", shellArg(p.Name), p.SPKIPin)
-		fmt.Fprintln(a.err, "warning: no LAN or Tailscale address detected; pass --lan host:port on the borrower")
+	if p == nil {
+		return errors.New("the lender daemon returned no invite")
+	}
+	cmd, hasAddress := inviteCommand(p)
+	fmt.Fprintf(a.out, "On the borrower, run this (single use, expires %s):\n\n", p.ExpiresAt.Local().Format("15:04"))
+	fmt.Fprintf(a.out, "  %s\n\n", cmd)
+	fmt.Fprintln(a.out, "Share it privately: until it is used or expires, anyone with this command can pair as a borrower.")
+	if !hasAddress {
+		port := "7433"
+		if cfg, err := loadLender(paths); err == nil {
+			if _, pt, err := net.SplitHostPort(cfg.ListenAddr); err == nil && pt != "" {
+				port = pt
+			}
+		}
+		fmt.Fprintf(a.err, "warning: no LAN or Tailscale address was detected for this machine. Replace <lender-host:port> with an address the borrower can reach (port %s).\n", port)
 	}
 	return nil
 }
 
-// shellArg quotes s for a POSIX shell when it needs quoting.
-func shellArg(s string) string {
-	if s != "" && strings.IndexFunc(s, func(r rune) bool {
-		return !strings.ContainsRune("-_.:/@+=,", r) && !(r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z')
-	}) < 0 {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
 func cmdJoin(ctx context.Context, a *app, args []string) error {
-	fs := a.flags("join", "[invite-token | code]")
-	pin := fs.String("pin", "", "lender certificate fingerprint (sha256:...), printed by `agent-lend invite`")
-	lan := fs.String("lan", "", "lender LAN address host:port")
-	ts := fs.String("tailscale", "", "lender Tailscale address host:port")
+	fs := a.flags("join", "[agent-lend join command | alend1:invite]")
+	pin := fs.String("pin", "", "expected lender certificate fingerprint; must match the invite's")
+	lan := fs.String("lan", "", "lender LAN address host:port (overrides the invite's)")
+	ts := fs.String("tailscale", "", "lender Tailscale address host:port (overrides the invite's)")
 	alias := fs.String("name", "", "name to save this lender under (default: the lender's own name)")
 	as := fs.String("as", "", "how this machine appears in the lender's approval dialogs")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
 	}
-	if len(pos) > 2 {
-		return usagef("join takes at most [invite-token] [code]")
+	// Accept a pasted whole command: `agent-lend join agent-lend join alend1:...`.
+	if len(pos) >= 2 && pos[0] == "agent-lend" && pos[1] == "join" {
+		pos = pos[2:]
 	}
-
-	var tokenArg, code string
-	switch len(pos) {
-	case 1:
-		if isInviteToken(pos[0]) {
-			tokenArg = pos[0]
-		} else {
-			code = pos[0]
-		}
-	case 2:
-		if !isInviteToken(pos[0]) {
-			return usagef("expected invite token starting with %s, got %q", inviteTokenPrefix, pos[0])
-		}
-		tokenArg = pos[0]
-		code = pos[1]
-	}
-
-	// If neither an invite token nor --pin/--lan/--tailscale was given,
-	// prompt for the compact invite token interactively so borrowers never
-	// have to memorize flags.
-	if tokenArg == "" && *pin == "" && *lan == "" && *ts == "" && code == "" {
-		tok, err := a.prompt("Invite token (from `agent-lend invite`)", "")
+	var tokenArg string
+	switch {
+	case len(pos) == 0:
+		answer, err := a.prompt("Paste the invite from the lender (the `agent-lend join alend1:...` command)", "")
 		if err != nil {
 			return err
 		}
-		if strings.EqualFold(tok, "q") || strings.EqualFold(tok, "cancel") {
+		if strings.EqualFold(answer, "q") || strings.EqualFold(answer, "cancel") {
 			return errPickCancelled
 		}
-		tokenArg = tok
+		tokenArg = answer
+	case len(pos) == 1 && isInviteToken(pos[0]):
+		tokenArg = pos[0]
+	case isInviteToken(pos[0]):
+		return usagef("the invite already contains the pairing code; run the join command exactly as the lender printed it")
+	default:
+		return usagef("join needs the invite the lender printed: agent-lend join alend1:...")
 	}
 
-	if tokenArg != "" {
-		payload, err := decodeInviteToken(tokenArg)
-		if err != nil {
-			return usageError{err.Error()}
-		}
-		if *pin == "" {
-			*pin = payload.Pin
-		}
-		if *lan == "" {
-			*lan = payload.LAN
-		}
-		if *ts == "" {
-			*ts = payload.Tailscale
-		}
-		if *alias == "" {
-			*alias = payload.Name
+	payload, err := decodeInviteToken(tokenArg)
+	if err != nil {
+		return usageError{err.Error()}
+	}
+	if *pin != "" {
+		want, err1 := crypto.NormalizeSPKIFingerprint(payload.Pin)
+		got, err2 := crypto.NormalizeSPKIFingerprint(*pin)
+		if err1 != nil || err2 != nil || want != got {
+			return usagef("--pin does not match the certificate pin in the invite; ask the lender for a new invite")
 		}
 	}
-
-	if *pin == "" {
-		return usagef("join needs an invite token or --pin (copy the command `agent-lend invite` prints)")
+	*pin = payload.Pin
+	if *lan == "" && *ts == "" {
+		*lan, *ts = payload.LAN, payload.Tailscale
 	}
 	if *lan == "" && *ts == "" {
-		return usagef("join needs an invite token or --lan/--tailscale")
+		return usagef("the invite has no address for the lender (it found no LAN or Tailscale address); add --lan <lender-host:port>")
 	}
+	if *alias == "" {
+		*alias = payload.Name
+	}
+	code := payload.Code
 
 	paths, err := a.resolvePaths()
 	if err != nil {
@@ -132,14 +116,6 @@ func cmdJoin(ctx context.Context, a *app, args []string) error {
 		return err
 	}
 
-	if code == "" {
-		if code, err = a.prompt("Pairing code", ""); err != nil {
-			return err
-		}
-		if strings.EqualFold(code, "q") || strings.EqualFold(code, "cancel") {
-			return errPickCancelled
-		}
-	}
 	myName := firstNonEmpty(*as, bcfg.DisplayName)
 	if myName == "" {
 		myName, _ = os.Hostname()
@@ -147,6 +123,9 @@ func cmdJoin(ctx context.Context, a *app, args []string) error {
 
 	peer, err := client.Join(ctx, client.Endpoints{LAN: *lan, Tailscale: *ts, SPKIPin: *pin}, code, myName, *alias, a.dialOptions(bcfg))
 	if err != nil {
+		if reason, ok := strings.CutPrefix(err.Error(), "pairing rejected: "); ok {
+			return fmt.Errorf("the lender refused this invite (%s); each invite works once, so ask the lender for a new one", reason)
+		}
 		return err
 	}
 	if err := client.SaveLender(paths.PeersPath(), peer); err != nil {

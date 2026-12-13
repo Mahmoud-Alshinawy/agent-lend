@@ -80,13 +80,13 @@ func commands() []command {
 		{name: "service", group: "Setup", args: "install|uninstall|status", summary: "Manage the auto-start lender daemon", run: cmdService},
 
 		{name: "lend", group: "Lend", summary: "Start the lender daemon in the foreground", run: cmdLend},
-		{name: "invite", aliases: []string{"pair"}, group: "Lend", summary: "Create a one-time invite token & code for a borrower", run: cmdPair},
+		{name: "invite", aliases: []string{"pair"}, group: "Lend", summary: "Print a single-use join command for a borrower", run: cmdPair},
 		{name: "watch", group: "Lend", summary: "Live dashboard of active leases and quota", run: cmdWatch},
 		{name: "peers", group: "Lend", args: "[list|remove|trust|untrust]", summary: "Manage paired friends and auto-approve rules", run: cmdPeers},
 		{name: "stop", group: "Lend", args: "[lease-id]", summary: "End a borrowed or lent lease", run: cmdStop},
 		{name: "status", group: "Lend", summary: "Show leases you hold and lend", run: cmdStatus},
 
-		{name: "join", group: "Borrow", args: "[invite-token]", summary: "Pair with a lender", run: cmdJoin},
+		{name: "join", group: "Borrow", args: "[alend1:invite]", summary: "Pair with a lender using its invite", run: cmdJoin},
 		{name: "use", aliases: []string{"borrow"}, group: "Borrow", args: "[agent] [-- agent args]", summary: "Run a borrowed agent: your CLI, the lender's account", run: cmdUse},
 
 		// Backward-compatible aliases (hidden from grouped help, still runnable).
@@ -154,14 +154,14 @@ func (a *app) usage(w io.Writer) {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Lend:")
 	fmt.Fprintln(w, "  lend       Start the lender daemon in the foreground")
-	fmt.Fprintln(w, "  invite     Create a one-time invite token & code for a borrower")
+	fmt.Fprintln(w, "  invite     Print a single-use join command for a borrower")
 	fmt.Fprintln(w, "  watch      Live dashboard of active leases and quota")
 	fmt.Fprintln(w, "  peers      Manage paired friends and auto-approve rules")
 	fmt.Fprintln(w, "  stop       End a borrowed or lent lease")
 	fmt.Fprintln(w, "  status     Show leases you hold and lend")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Borrow:")
-	fmt.Fprintln(w, "  join       Pair with a lender (paste invite token or flags)")
+	fmt.Fprintln(w, "  join       Pair with a lender (run or paste the invite command)")
 	fmt.Fprintln(w, "  use        Start or resume a borrowed agent chat")
 	fmt.Fprintln(w, "  stop       End a borrowed or lent lease")
 	fmt.Fprintln(w, "  status     Show leases you hold and lend")

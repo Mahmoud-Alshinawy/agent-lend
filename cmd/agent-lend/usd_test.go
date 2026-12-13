@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -96,14 +95,7 @@ case "$OPENCODE_CONFIG_CONTENT" in *127.0.0.1*deepseek*|*deepseek*127.0.0.1*) ex
 		t.Fatal(err)
 	}
 	defer d.Stop()
-	if l.run(t, "", "pair") != exitOK {
-		t.Fatal(l.stderr.String())
-	}
-	pair := regexp.MustCompile(`Pairing code: (\S+)`).FindStringSubmatch(l.stdout.String())
-	join := regexp.MustCompile(`(?m)^  (agent-lend join .*)$`).FindStringSubmatch(l.stdout.String())
-	if u.run(t, pair[1]+"\n", strings.Fields(join[1])[1:]...) != exitOK {
-		t.Fatal(u.stderr.String())
-	}
+	pairWith(t, l, u)
 	for i, cmd := range []string{"borrow", "use"} {
 		if u.run(t, "", cmd, "opencode", "--provider", "deepseek", "--usd", "2.50", "--hours", "3", "--no-bar") != exitOK || !strings.Contains(u.stderr.String(), "Budget       $2.50") {
 			t.Fatal(u.stderr.String())

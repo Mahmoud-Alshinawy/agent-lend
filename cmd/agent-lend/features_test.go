@@ -143,36 +143,6 @@ func TestAutoApprovePolicy_Allows(t *testing.T) {
 	}
 }
 
-func TestInviteToken_RoundTrip(t *testing.T) {
-	t.Parallel()
-
-	tok := encodeInviteToken(&service.PairInfo{
-		Code:      "SECRET-1234",
-		Name:      "my desktop",
-		LAN:       "192.168.1.5:7433",
-		Tailscale: "100.64.0.1:7433",
-		SPKIPin:   "sha256:abcdef",
-	})
-	if !isInviteToken(tok) {
-		t.Fatalf("unexpected token: %q", tok)
-	}
-	if strings.Contains(tok, "SECRET") {
-		t.Fatal("invite token must never embed the pairing code")
-	}
-	got, err := decodeInviteToken(tok)
-	if err != nil {
-		t.Fatalf("decodeInviteToken: %v", err)
-	}
-	if got.Name != "my desktop" || got.LAN != "192.168.1.5:7433" || got.Tailscale != "100.64.0.1:7433" || got.Pin != "sha256:abcdef" {
-		t.Fatalf("decoded = %+v", got)
-	}
-	// Pasting the whole `agent-lend join alend1:...` line also decodes cleanly.
-	got2, err := decodeInviteToken("  agent-lend join " + tok + "\n")
-	if err != nil || got2.Pin != got.Pin || got2.LAN != got.LAN {
-		t.Fatalf("decodeInviteToken pasted command = (%+v, %v)", got2, err)
-	}
-}
-
 func TestPeers_ListTrustUntrustAndRemove(t *testing.T) {
 	t.Parallel()
 
