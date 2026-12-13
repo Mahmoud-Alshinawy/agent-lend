@@ -53,7 +53,12 @@ func geminiContent(raw []byte) bool {
 	return true
 }
 
-func geminiBody(body []byte) ([]byte, error) {
+type geminiPayload struct {
+	prefix []byte
+	maxOut int64
+}
+
+func geminiBody(body []byte) (*geminiPayload, error) {
 	m, err := geminiFields(body, "contents", "generationConfig", "systemInstruction", "tools")
 	if err != nil {
 		return nil, err
@@ -96,18 +101,27 @@ func geminiBody(body []byte) ([]byte, error) {
 	if n, ok := cfg["candidateCount"]; ok && string(n) != "1" {
 		return nil, errGeminiFeature
 	}
+	maxOut := int64(65536)
 	if v, ok := cfg["maxOutputTokens"]; ok {
-		var n int
-		if json.Unmarshal(v, &n) != nil || n < 1 || n > 65536 {
+		if string(v) == "null" || json.Unmarshal(v, &maxOut) != nil || maxOut < 1 || maxOut > 65536 {
 			return nil, errGeminiFeature
 		}
-	} else {
-		cfg["maxOutputTokens"] = json.RawMessage("65536")
+		delete(cfg, "maxOutputTokens")
 	}
 	cfg["candidateCount"] = json.RawMessage("1")
-	m["generationConfig"], err = json.Marshal(cfg)
+	delete(m, "generationConfig")
+	base, err := json.Marshal(m)
 	if err != nil {
 		return nil, err
 	}
-	return json.Marshal(m)
+	gen, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, err
+	}
+	// Leave the nested output limit for atomic admission. Both objects
+	// are nonempty (contents and candidateCount are required).
+	prefix := append(base[:len(base)-1], `,"generationConfig":`...)
+	prefix = append(prefix, gen[:len(gen)-1]...)
+	prefix = append(prefix, `,"maxOutputTokens":`...)
+	return &geminiPayload{prefix, maxOut}, nil
 }

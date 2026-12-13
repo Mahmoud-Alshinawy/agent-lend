@@ -35,20 +35,23 @@ func geminiPrice(model string, prompt int64, now time.Time) (geminiRates, error)
 	return geminiRates{}, ErrPricing
 }
 
-// Reserve full documented input and output limits, including hidden thinking.
+// Use the highest applicable input tier and include hidden thinking in the output cap.
 // CountTokens is not a hard ceiling. Never issue an unreserved API preflight.
 // These products are bounded by the three reviewed rate rows above.
-func GeminiReserve(model string, now time.Time) (USD, error) {
+func reservationRates(model string, now time.Time) (geminiRates, error) {
 	r, err := geminiPrice(model, 1048576, now)
 	// Reserve the higher rate across the transition without applying it
 	// to a completed December request.
 	if err == nil && model == GeminiFlash && now.Before(flashChange) && !now.Before(flashChange.Add(-24*time.Hour)) {
 		r, err = geminiPrice(model, 1048576, flashChange)
 	}
-	if err != nil {
-		return 0, err
-	}
-	return 1048576*r.input + 65536*r.output, nil
+	return r, err
+}
+
+// GeminiReserve is the minimum hold for a single output token.
+func GeminiReserve(model string, now time.Time) (USD, error) {
+	r, err := reservationRates(model, now)
+	return 1048576*r.input + r.output, err
 }
 
 type GeminiBiller struct{ Now func() time.Time }
@@ -57,7 +60,7 @@ type geminiPlan struct {
 	now   func() time.Time
 	start time.Time
 	model string
-	body  []byte
+	body  *geminiPayload
 }
 
 func (b GeminiBiller) Preflight(_ context.Context, r USDRequest, _ CountTokensFunc) (USDPlan, error) {
@@ -80,14 +83,11 @@ func (b GeminiBiller) Preflight(_ context.Context, r USDRequest, _ CountTokensFu
 }
 
 func (p *geminiPlan) Bound(available USD) (USDBound, error) {
-	amount, err := GeminiReserve(p.model, p.now())
+	r, err := reservationRates(p.model, p.now())
 	if err != nil {
 		return USDBound{}, err
 	}
-	if amount > available {
-		return USDBound{}, ErrInsufficient
-	}
-	return USDBound{Body: p.body, MaxCharge: amount}, nil
+	return boundedOutput(available, 1048576, r.input, p.body.maxOut, r.output, p.body.prefix, "}}")
 }
 
 // CheckGeminiBudget runs before approval on both ends. A hold is not a fee.

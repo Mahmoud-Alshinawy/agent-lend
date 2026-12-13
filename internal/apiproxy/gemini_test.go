@@ -2,6 +2,7 @@ package apiproxy
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -32,8 +33,20 @@ func TestGeminiBounds(t *testing.T) {
 		if err != nil || b.MaxCharge != tc.cost || !strings.Contains(string(b.Body), `"candidateCount":1`) {
 			t.Errorf("%s: %d %v", tc.model, b.MaxCharge, err)
 		}
-		if _, err = p.Bound(tc.cost - 1); err == nil {
+		reduced, err := p.Bound(tc.cost - 1)
+		if err != nil || reduced.MaxCharge >= tc.cost || !strings.Contains(string(reduced.Body), `"maxOutputTokens":65535`) || !json.Valid(reduced.Body) {
+			t.Fatalf("did not reduce output: %s, %v", reduced.Body, err)
+		}
+		minimum, err := GeminiReserve(tc.model, geminiTestTime)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = p.Bound(minimum - 1); err == nil {
 			t.Fatal("underfunded request")
+		}
+		one, err := p.Bound(minimum)
+		if err != nil || one.MaxCharge != minimum || !strings.Contains(string(one.Body), `"maxOutputTokens":1}`) {
+			t.Fatalf("single-token boundary: %s, %v", one.Body, err)
 		}
 	}
 	for _, tc := range []struct {
@@ -109,6 +122,27 @@ func TestGeminiUsage(t *testing.T) {
 		fmt.Fprintf(s, "data: %s\n\n", row)
 		if _, err := s.Finish(); err == nil {
 			t.Fatal("ambiguous usage accepted", row)
+		}
+	}
+}
+
+func TestGeminiSmallBalance(t *testing.T) {
+	b := GeminiBiller{Now: func() time.Time { return geminiTestTime }}
+	for _, tc := range []struct{ requested, want int64 }{{65536, 25237}, {500, 500}} {
+		body := strings.Replace(textRequest, "65536", fmt.Sprint(tc.requested), 1)
+		p, err := b.Preflight(t.Context(), USDRequest{"POST", GeminiPath(GeminiLite), GeminiLite, []byte(body)}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bound, err := p.Bound(30 * Cent)
+		var got struct {
+			GenerationConfig struct {
+				MaxOutputTokens int64
+				CandidateCount  int
+			}
+		}
+		if err != nil || json.Unmarshal(bound.Body, &got) != nil || got.GenerationConfig.MaxOutputTokens != tc.want || got.GenerationConfig.CandidateCount != 1 || bound.MaxCharge != 262144000000+USD(tc.want)*1500000 || bound.MaxCharge > 30*Cent {
+			t.Fatalf("bound=%+v err=%v", bound, err)
 		}
 	}
 }

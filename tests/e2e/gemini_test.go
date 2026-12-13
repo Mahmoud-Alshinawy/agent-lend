@@ -38,6 +38,9 @@ func (g *geminiTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if !strings.Contains(string(b), `"candidateCount":1`) {
 		g.t.Error("unnormalized request")
 	}
+	if strings.Contains(string(b), "small-balance") && !strings.Contains(string(b), `"maxOutputTokens":25237}`) {
+		g.t.Error("did not enforce the affordable output limit on the wire")
+	}
 	if strings.Contains(string(b), "mid-generation") {
 		reader, writer := io.Pipe()
 		go func() {
@@ -157,7 +160,7 @@ func TestGeminiBorrow(t *testing.T) {
 			wg.Wait()
 			want := apiproxy.USD(3 * 2700000000)
 			expected := 3
-			if budget >= 2*apiproxy.Dollar {
+			if budget >= 2*apiproxy.Dollar || budget == apiproxy.Dollar && time.Now().Before(time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)) {
 				post(apiproxy.GeminiFlash, "switched", 200)
 				expected++
 				flashCost := apiproxy.USD(7800000000)
@@ -257,5 +260,18 @@ func TestGeminiExhaustionAndRedaction(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != 502 || strings.Contains(string(data), fakeGeminiKey) || resp.Header.Get("X-Project-Id") != "" {
 		t.Fatal("upstream diagnostics leaked")
+	}
+}
+
+func TestGeminiSmallBalance(t *testing.T) {
+	_, _, peer := geminiWorld(t)
+	_, _, px := geminiBorrow(t, peer, 30*apiproxy.Cent)
+	resp := geminiPost(t, px, "small-balance")
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatal(resp.StatusCode)
+	}
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		t.Fatal(err)
 	}
 }

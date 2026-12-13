@@ -50,6 +50,7 @@ func TestGeminiCatalogAndApproval(t *testing.T) {
 	if !manualUSD("agy", r) || d.geminiLease(r) != nil || protocol.UsesUSD("agy", protocol.ModeChat) {
 		t.Fatal("incorrect financial policy")
 	}
+	r.Budget, r.MaxUSD = 50*apiproxy.Cent, 0.5
 	r.RequestedModel = apiproxy.GeminiFlash
 	if d.geminiLease(r) == nil {
 		t.Fatal("unaffordable model accepted")

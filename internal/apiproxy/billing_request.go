@@ -10,7 +10,7 @@ import (
 )
 
 var errFeature = errors.New("unsupported USD request or billing feature")
-var ErrInsufficient = errors.New("insufficient available borrowing budget for this model's safe request bound")
+var ErrInsufficient = errors.New("not enough available budget for this request")
 
 type pricePlan struct {
 	rates
@@ -18,6 +18,7 @@ type pricePlan struct {
 	start, until time.Time
 	prefix       []byte
 	maxOut       int64
+	inputRate    USD
 }
 
 func (p *pricePlan) Bound(available USD) (USDBound, error) {
@@ -26,19 +27,32 @@ func (p *pricePlan) Bound(available USD) (USDBound, error) {
 	}
 	// Count estimates cannot cap billable input. Reserve the whole documented
 	// context at the most expensive permitted input/cache tariff.
-	input, err := USD(0).AddTokens(p.Context, max(p.InputRate, p.Write5, p.Write60))
-	if err != nil || available <= input {
-		return USDBound{}, ErrInsufficient
+	return boundedOutput(available, p.Context, p.inputRate, p.maxOut, p.OutputRate, p.prefix, "}")
+}
+
+// Preflight has already normalized the request. Insert exactly the limit we
+// reserve, rounding down to whole tokens under the ledger lock.
+func boundedOutput(available USD, context int64, inputRate USD, maxOut int64, outputRate USD, prefix []byte, suffix string) (USDBound, error) {
+	input, err := USD(0).AddTokens(context, inputRate)
+	if err != nil || outputRate <= 0 || maxOut <= 0 {
+		return USDBound{}, ErrPricing
 	}
-	n := min(p.maxOut, int64((available-input)/p.OutputRate))
-	if n <= 0 {
-		return USDBound{}, ErrInsufficient
+	minimum, err := input.AddTokens(1, outputRate)
+	if err != nil {
+		return USDBound{}, ErrPricing
 	}
-	amount, err := input.AddTokens(n, p.OutputRate)
+	if available < minimum {
+		// Round the minimum up and available funds down, never promising a
+		// request will fit on the basis of rounded display values.
+		cents := (minimum-1)/Cent + 1
+		return USDBound{}, fmt.Errorf("%w: need $%d.%02d in whole cents, %s available; request not sent", ErrInsufficient, cents/100, cents%100, available/Cent*Cent)
+	}
+	n := min(maxOut, int64((available-input)/outputRate))
+	amount, err := input.AddTokens(n, outputRate)
 	if err != nil {
 		return USDBound{}, err
 	}
-	return USDBound{Body: append(p.prefix[:len(p.prefix):len(p.prefix)], fmt.Sprintf("%d}", n)...), MaxCharge: amount}, nil
+	return USDBound{Body: append(prefix[:len(prefix):len(prefix)], fmt.Sprintf("%d%s", n, suffix)...), MaxCharge: amount}, nil
 }
 
 // Limit admission to single-generation text, local function tools, and
@@ -209,5 +223,12 @@ func (b *ProviderBiller) Preflight(ctx context.Context, req USDRequest, _ CountT
 		return nil, errFeature
 	}
 	prefix := append(body[:len(body)-1], []byte(`,"`+key+`":`)...)
-	return &pricePlan{r, now, start, until, prefix, maxOut}, nil
+	// All keys (including nested ones) are decoded and re-encoded above.
+	// Without a cache breakpoint there is no Anthropic cache write. Keep the
+	// settlement rates intact so an unexpected write still gets reported.
+	inputRate := r.InputRate
+	if r.Provider == "anthropic" && bytes.Contains(body, []byte(`"cache_control":`)) {
+		inputRate = max(inputRate, r.Write5, r.Write60)
+	}
+	return &pricePlan{r, now, start, until, prefix, maxOut, inputRate}, nil
 }

@@ -3,6 +3,7 @@ package apiproxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -139,5 +140,31 @@ func TestRouterAuthoritativeCharge(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Fatal(calls)
+	}
+}
+
+func TestAnthropicCacheReservation(t *testing.T) {
+	b := ProviderBiller{Provider: "anthropic", Now: billingClock}
+	for _, tc := range []struct {
+		extra  string
+		cached bool
+	}{
+		{`"messages":[{"role":"user","content":"hello"}]`, false},
+		{`"cache_control":{"type":"ephemeral"}`, true},
+		{`"system":[{"type":"text","text":"a","cache\u005fcontrol":{"type":"ephemeral","ttl":"1h"}}]`, true},
+	} {
+		body := []byte(`{"model":"claude-haiku-4-5","max_tokens":100,` + tc.extra + "}")
+		p, err := b.Preflight(t.Context(), USDRequest{"POST", "/v1/messages", "claude-haiku-4-5", body}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bound, err := p.Bound(25 * Cent)
+		if tc.cached {
+			if !errors.Is(err, ErrInsufficient) || !strings.Contains(err.Error(), "$0.41") {
+				t.Fatal("did not reserve cache writes", err)
+			}
+		} else if err != nil || bound.MaxCharge != 205300000000 {
+			t.Fatal(bound.MaxCharge, err)
+		}
 	}
 }
