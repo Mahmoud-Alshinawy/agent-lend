@@ -15,6 +15,10 @@ func mergeUsage(dst *protocol.TurnEvent, src protocol.TurnEvent) *protocol.TurnE
 		cp := src
 		return &cp
 	}
+	if src.Balance.Version != 0 && src.Balance.Sequence >= dst.Balance.Sequence {
+		dst.Balance = src.Balance
+		dst.Provider = src.Provider
+	}
 	if src.FiveHourPct != nil {
 		v := *src.FiveHourPct
 		dst.FiveHourPct = &v
@@ -88,7 +92,9 @@ func formatUsageBar(agent, peerName string, ev *protocol.TurnEvent, now time.Tim
 	}
 	parts := []string{borrowedBadge, header}
 
-	if ev != nil {
+	if ev != nil && ev.Balance.Version != 0 {
+		parts = []string{borrowedBadge, USDStatus(ev.Provider, ev.Balance)}
+	} else if ev != nil {
 		if ev.FiveHourCapPct != nil && *ev.FiveHourCapPct > 0 {
 			used := 0.0
 			if ev.UsedFiveHourPct != nil {

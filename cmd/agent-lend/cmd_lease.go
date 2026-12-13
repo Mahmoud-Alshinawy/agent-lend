@@ -212,7 +212,7 @@ func cmdRequest(ctx context.Context, a *app, args []string) error {
 	provider := fs.String("provider", "", "provider for opencode (must be in lender's allowed_opencode_providers)")
 	weekly := fs.Float64("weekly", 0, "cap on the lender's weekly quota, in percent")
 	fiveHour := fs.Float64("5h", 0, "cap on the lender's 5-hour quota, in percent")
-	usd := fs.Float64("usd", 0, "cap in US dollars (API-key lenders or OpenCode)")
+	rawUSD := fs.String("usd", "", "USD budget, required for new OpenCode leases (minimum $0.01; incompatible with --5h, --weekly, --tokens, --turns and --allow-rollover)")
 	turns := fs.Int64("turns", 0, "cap on total turns")
 	tokens := fs.Int64("tokens", 0, "cap on total input+output tokens")
 	hours := fs.Float64("hours", 0, "lease length in hours (default: the lender's default)")
@@ -230,12 +230,21 @@ func cmdRequest(ctx context.Context, a *app, args []string) error {
 	default:
 		return usagef("unsupported agent %q (expected claude, codex, opencode, agy, or antigravity)", *agent)
 	}
+	mode := protocol.ModeChat
+	if !explicit["agent"] && explicit["provider"] {
+		agentName = "opencode"
+		explicit["agent"] = true
+	}
+	usd, budget, err := parseLeaseUSD(agentName, mode, *rawUSD, explicit)
+	if err != nil {
+		return err
+	}
 	for name, v := range map[string]float64{"--weekly": *weekly, "--5h": *fiveHour} {
 		if v < 0 || v > 100 {
 			return usagef("%s must be between 0 and 100", name)
 		}
 	}
-	if *usd < 0 || *hours < 0 || *turns < 0 || *tokens < 0 {
+	if usd < 0 || *hours < 0 || *turns < 0 || *tokens < 0 {
 		return usagef("--usd, --hours, --turns, and --tokens must not be negative")
 	}
 
@@ -249,7 +258,8 @@ func cmdRequest(ctx context.Context, a *app, args []string) error {
 		Provider:       strings.TrimSpace(*provider),
 		WeeklyPct:      *weekly,
 		FiveHourPct:    *fiveHour,
-		MaxUSD:         *usd,
+		MaxUSD:         usd,
+		Budget:         budget,
 		MaxTurns:       *turns,
 		MaxTokens:      *tokens,
 		MaxHours:       *hours,
@@ -264,12 +274,12 @@ func cmdRequest(ctx context.Context, a *app, args []string) error {
 	}
 	defer func() { _ = conn.Close() }()
 
-	interactive := *sf.exec == "" && !hasAnyLeaseLimitFlag(explicit)
+	interactive := *sf.exec == "" && (!hasAnyLeaseLimitFlag(explicit) || protocol.UsesUSD(agentName, mode))
 	if err := a.prepareLease(ctx, conn, env.peer.Name, &req, explicit["agent"], interactive); err != nil {
 		return err
 	}
 
-	fmt.Fprintf(a.err, "Waiting for %s to approve the %s lease...\n", env.peer.Name, canonicalAgent(req.Agent))
+	a.waitingForApproval(req, env.peer.Name)
 	approval, err := conn.RequestLease(ctx, req)
 	if err != nil {
 		return err
@@ -279,6 +289,8 @@ func cmdRequest(ctx context.Context, a *app, args []string) error {
 		PeerID:    env.peer.ID,
 		PeerName:  env.peer.Name,
 		Agent:     canonicalAgent(approval.Agent),
+		Provider:  req.Provider,
+		Balance:   protocol.Balance{Version: approval.USDVersion, Limit: approval.Budget},
 		GrantedAt: time.Now().UTC(),
 		ExpiresAt: approval.ExpiresAt,
 	}); err != nil {
@@ -389,6 +401,21 @@ func (a *app) runSession(ctx context.Context, conn *client.Conn, env sessionEnv,
 	if *sf.exec != "" {
 		// A one-off run gets its own conversation.
 		sessionID = ""
+	}
+	if l, ok, _ := env.book.Find(leaseID); ok && protocol.UsesUSD(l.Agent, l.Mode) {
+		st, err := conn.LeaseStatus(ctx, leaseID)
+		if err != nil {
+			return err
+		}
+		if st.Balance.Version != protocol.USDVersion || st.Balance.Limit != l.Balance.Limit || !strings.EqualFold(st.Provider, l.Provider) {
+			return errors.New("incompatible USD lease; request a new lease with --new")
+		}
+		board := client.NewStatusBoard(l.PeerName, l.Agent)
+		board.ApplyLeaseStatus(st)
+		defer func() {
+			a.printProxySummary(ctx, conn, l, board, client.ProxyStats{})
+			_ = env.book.SetBalance(leaseID, board.Get().Balance)
+		}()
 	}
 	res, err := client.RunSession(ctx, conn, client.SessionOptions{
 		LeaseID:   leaseID,

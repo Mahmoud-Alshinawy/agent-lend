@@ -46,6 +46,10 @@ func (e *QuotaEngine) ingestAdapterSampleForSession(leaseID, sessionID string, s
 		e.mu.Unlock()
 		return nil, ErrLeaseNotFound
 	}
+	if rec.Balance.Version != 0 {
+		e.mu.Unlock()
+		return nil, nil
+	}
 	now := e.now().UTC()
 	agent := leaseAgent(rec)
 	key := sessionID
@@ -137,7 +141,7 @@ func (e *QuotaEngine) ingestAdapterSampleForSession(leaseID, sessionID string, s
 
 	// Enforce weekly %, USD, turn, and token caps on leases of this agent.
 	for _, l := range e.leases {
-		if l.IsTerminal() || leaseAgent(l) != agent {
+		if l.IsTerminal() || l.Balance.Version != 0 || leaseAgent(l) != agent {
 			continue
 		}
 		switch {
@@ -202,7 +206,7 @@ func (e *QuotaEngine) applyAgentSevenDayLocked(agent string, ws *agentWindowStat
 		ws.lastSevenDayResetsAt = resetsAt
 		ws.lastSevenDayPct = util
 		for _, l := range e.leases {
-			if !l.IsTerminal() && leaseAgent(l) == agent && l.LastResetsAt.IsZero() {
+			if !l.IsTerminal() && l.Balance.Version == 0 && leaseAgent(l) == agent && l.LastResetsAt.IsZero() {
 				l.LastResetsAt = resetsAt
 				l.LastPct = util
 			}
@@ -212,7 +216,7 @@ func (e *QuotaEngine) applyAgentSevenDayLocked(agent string, ws *agentWindowStat
 
 	if !resetsAt.IsZero() && !ws.lastSevenDayResetsAt.IsZero() && resetsAt.After(ws.lastSevenDayResetsAt) {
 		for _, l := range e.leases {
-			if l.IsTerminal() || leaseAgent(l) != agent {
+			if l.IsTerminal() || l.Balance.Version != 0 || leaseAgent(l) != agent {
 				continue
 			}
 			if l.StopAtWeeklyReset {
@@ -233,12 +237,12 @@ func (e *QuotaEngine) applyAgentSevenDayLocked(agent string, ws *agentWindowStat
 		ws.lastSevenDayPct = util
 		var totalAct float64
 		for _, l := range e.leases {
-			if !l.IsTerminal() && leaseAgent(l) == agent && e.pendingWeeklyAct[l.ID] > 0 {
+			if !l.IsTerminal() && l.Balance.Version == 0 && leaseAgent(l) == agent && e.pendingWeeklyAct[l.ID] > 0 {
 				totalAct += e.pendingWeeklyAct[l.ID]
 			}
 		}
 		for _, l := range e.leases {
-			if l.IsTerminal() || leaseAgent(l) != agent {
+			if l.IsTerminal() || l.Balance.Version != 0 || leaseAgent(l) != agent {
 				continue
 			}
 			if totalAct > 0 && e.pendingWeeklyAct[l.ID] > 0 {
@@ -262,7 +266,7 @@ func (e *QuotaEngine) applyAgentFiveHourLocked(agent string, ws *agentWindowStat
 		ws.lastFiveHourResetsAt = resetsAt
 		ws.lastFiveHourPct = util
 		for _, l := range e.leases {
-			if !l.IsTerminal() && leaseAgent(l) == agent {
+			if !l.IsTerminal() && l.Balance.Version == 0 && leaseAgent(l) == agent {
 				l.FiveHourResetsAt = resetsAt
 			}
 		}
@@ -270,7 +274,7 @@ func (e *QuotaEngine) applyAgentFiveHourLocked(agent string, ws *agentWindowStat
 		ws.lastFiveHourPct = 0
 		ws.lastFiveHourResetsAt = resetsAt
 		for _, l := range e.leases {
-			if l.IsTerminal() || leaseAgent(l) != agent {
+			if l.IsTerminal() || l.Balance.Version != 0 || leaseAgent(l) != agent {
 				continue
 			}
 			l.UsedFiveHourPct = 0
@@ -290,12 +294,12 @@ func (e *QuotaEngine) applyAgentFiveHourLocked(agent string, ws *agentWindowStat
 	if deltaFH > 0 {
 		var totalAct float64
 		for _, l := range e.leases {
-			if !l.IsTerminal() && leaseAgent(l) == agent && e.pending5hAct[l.ID] > 0 {
+			if !l.IsTerminal() && l.Balance.Version == 0 && leaseAgent(l) == agent && e.pending5hAct[l.ID] > 0 {
 				totalAct += e.pending5hAct[l.ID]
 			}
 		}
 		for _, l := range e.leases {
-			if l.IsTerminal() || leaseAgent(l) != agent {
+			if l.IsTerminal() || l.Balance.Version != 0 || leaseAgent(l) != agent {
 				continue
 			}
 			if totalAct > 0 && e.pending5hAct[l.ID] > 0 {
@@ -314,7 +318,7 @@ func (e *QuotaEngine) applyAgentFiveHourLocked(agent string, ws *agentWindowStat
 	if reserveBreached {
 		reason := fmt.Sprintf("lender 5h safety reserve reached for %s (%.1f%% used, %d%% reserve)", agent, ws.lastFiveHourPct, e.reservePct)
 		for _, l := range e.leases {
-			if l.IsTerminal() || leaseAgent(l) != agent {
+			if l.IsTerminal() || l.Balance.Version != 0 || leaseAgent(l) != agent {
 				continue
 			}
 			if !resetsAt.IsZero() {
@@ -334,7 +338,7 @@ func (e *QuotaEngine) applyAgentFiveHourLocked(agent string, ws *agentWindowStat
 
 	// Enforce per-lease 5h burst cap and resume cleared reserve pauses for this agent.
 	for _, l := range e.leases {
-		if l.IsTerminal() || leaseAgent(l) != agent {
+		if l.IsTerminal() || l.Balance.Version != 0 || leaseAgent(l) != agent {
 			continue
 		}
 		if l.FiveHourCapPct > 0 && l.UsedFiveHourPct >= l.FiveHourCapPct-1e-9 {

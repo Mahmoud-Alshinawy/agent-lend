@@ -33,10 +33,11 @@ type AgentsListRequest struct{}
 // capabilities (such as the modes an agent can be lent in) go here as
 // optional fields, so older borrowers keep working.
 type LendableAgent struct {
-	Name      string    `json:"name"`
-	Available bool      `json:"available"`
-	Reason    string    `json:"reason,omitempty"`
-	QuotaKind QuotaKind `json:"quota_kind,omitempty"`
+	USDVersion int       `json:"usd_version,omitempty"`
+	Name       string    `json:"name"`
+	Available  bool      `json:"available"`
+	Reason     string    `json:"reason,omitempty"`
+	QuotaKind  QuotaKind `json:"quota_kind,omitempty"`
 	// Experimental marks agents that need allow_experimental_agents.
 	Experimental bool `json:"experimental,omitempty"`
 	// Providers lists, for OpenCode, the integrations the lender both allows

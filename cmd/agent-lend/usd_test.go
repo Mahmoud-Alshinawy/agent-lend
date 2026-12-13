@@ -1,0 +1,91 @@
+package main
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/agent-lend/agent-lend/internal/adapters"
+	"github.com/agent-lend/agent-lend/internal/apiproxy"
+	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/lender"
+	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/service"
+)
+
+func TestUSDPartialAndInvalid(t *testing.T) {
+	src := fakeSource{list: []protocol.LendableAgent{{Name: "opencode", Available: true, USDVersion: 1, Providers: []string{"openai", "deepseek"}, ProxyProviders: []string{"deepseek"}}}}
+	a, out := lineApp("1\n6\n2.50\n")
+	r := protocol.LeaseRequest{Agent: "opencode", Mode: "proxy", MaxHours: 3}
+	if err := a.prepareLease(t.Context(), src, "peer", &r, true, true); err != nil || r.Provider != "deepseek" || r.Budget != 250*apiproxy.Cent || strings.Contains(out.String(), "OpenAI") {
+		t.Fatalf("%+v %v %s", r, err, out)
+	}
+	for _, s := range []string{"-1", "0", "NaN", "Inf", "1.0001", "oops"} {
+		a, _ := lineApp("6\n" + s + "\n")
+		if err := a.pickUSD(&protocol.LeaseRequest{}); err == nil {
+			t.Error(s)
+		}
+	}
+	r.Budget = 0
+	r.MaxUSD = 0
+	if err := a.prepareLease(t.Context(), src, "peer", &r, true, false); err == nil || !strings.Contains(err.Error(), "--usd") {
+		t.Fatal(err)
+	}
+	if err := a.prepareLease(t.Context(), fakeSource{}, "peer", &r, true, false); err == nil {
+		t.Fatal("old lender accepted")
+	}
+	for _, cmd := range []string{"use", "borrow", "request"} {
+		for _, arg := range []string{"--tokens=0", "--turns=0", "--5h=0", "--weekly=0", "--allow-rollover=false", "--usd=0", "--usd=NaN", "--usd=-1", "--usd=Inf"} {
+			h := newHarness(t)
+			if code := h.run(t, "", cmd, "--agent", "opencode", arg); code == exitOK || !strings.Contains(h.stderr.String(), "--usd") {
+				t.Errorf("%s %s: %s", cmd, arg, h.stderr.String())
+			}
+		}
+	}
+}
+
+func TestUSDNativeAliasesAndResume(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture")
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte(`#!/bin/sh
+case "$OPENCODE_CONFIG_CONTENT" in *127.0.0.1*deepseek*|*deepseek*127.0.0.1*) exit 0;; *) exit 2;; esac
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("OPENCODE_CONFIG_CONTENT", "")
+	l, u := newHarness(t), newHarness(t)
+	reg, _ := adapters.NewRegistry(&stubDetect{Adapter: adapters.NewOpenCode(), res: adapters.DetectResult{Agent: "opencode", Binary: "opencode", AuthOK: true, KeyProviders: []string{"deepseek"}}})
+	cfg := config.DefaultLenderConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.AllowedOpenCodeProviders = []string{"deepseek"}
+	cfg.AutoApproveTrusted = true
+	approver := &countingApprover{}
+	d, err := service.StartDaemon(context.Background(), service.DaemonOptions{Paths: l.paths, Config: &cfg, Lender: lender.DaemonOptions{Platform: approver, Adapters: reg}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Stop()
+	if l.run(t, "", "pair") != exitOK {
+		t.Fatal(l.stderr.String())
+	}
+	pair := regexp.MustCompile(`Pairing code: (\S+)`).FindStringSubmatch(l.stdout.String())
+	join := regexp.MustCompile(`(?m)^  (agent-lend join .*)$`).FindStringSubmatch(l.stdout.String())
+	if u.run(t, pair[1]+"\n", strings.Fields(join[1])[1:]...) != exitOK {
+		t.Fatal(u.stderr.String())
+	}
+	for i, cmd := range []string{"borrow", "use"} {
+		if u.run(t, "", cmd, "opencode", "--provider", "deepseek", "--usd", "2.50", "--hours", "3", "--no-bar") != exitOK || !strings.Contains(u.stderr.String(), "Budget       $2.50") {
+			t.Fatal(u.stderr.String())
+		}
+		if u.run(t, "", cmd, "opencode", "--provider", "deepseek") != exitOK || !strings.Contains(u.stderr.String(), "Resuming") || approver.n.Load() != int32(i+1) {
+			t.Fatal(u.stderr.String(), approver.n.Load())
+		}
+	}
+}

@@ -656,6 +656,10 @@ func (s *session) showStatus(ctx context.Context) {
 	if st.ExpiresAt != nil {
 		s.r.line(fmt.Sprintf("  Time left: %s (until %s)", strings.TrimPrefix(countdown(st.ExpiresAt.Sub(now)), "in "), st.ExpiresAt.Local().Format("Mon 15:04")))
 	}
+	if st.Balance.Version != 0 {
+		s.r.line(USDStatus(st.Provider, st.Balance) + " · " + st.Balance.Source())
+		return
+	}
 	s.r.line(fmt.Sprintf("  Lender 5-hour usage: %.0f%% (the lender keeps %d%% in reserve)", st.FiveHourUtilization, st.ReservePct))
 	if st.FiveHourCapPct > 0 {
 		s.r.line(fmt.Sprintf("  5-hour quota used by this lease: %.1f%% / %.0f%%", st.UsedFiveHourPct, st.FiveHourCapPct))

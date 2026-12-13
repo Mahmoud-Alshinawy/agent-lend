@@ -89,7 +89,7 @@ func withControlRule(t *testing.T, agents []byte) []byte {
 }
 
 func (f *openCodeFixture) opts() PrepareOpts {
-	return PrepareOpts{
+	return PrepareOpts{ProxyURL: "http://127.0.0.1:9876", ProxyKey: "fake-local-key",
 		SessionID: "s1",
 		SelfExe:   "/opt/agent-lend/bin/agent-lend",
 		Provider:  "openai",
@@ -138,26 +138,9 @@ func TestOpenCodePrepareIsolatesEverything(t *testing.T) {
 		t.Fatalf("Dir = %q", spec.Dir)
 	}
 
-	// The credential import got only the lease provider's API key.
-	imports := f.runner.callsWith("auth", "import")
-	if len(imports) != 1 {
-		t.Fatalf("auth import ran %d times", len(imports))
+	if len(f.runner.callsWith("auth", "import")) != 0 || len(f.runner.callsWith("auth", "export")) != 0 {
+		t.Fatal("adapter must never import or export real keys")
 	}
-	stdin := string(imports[0].Stdin)
-	if !strings.Contains(stdin, "sk-openai") || strings.Contains(stdin, "sk-anthropic") || strings.Contains(stdin, "oauth") {
-		t.Fatalf("import stdin = %s", stdin)
-	}
-	for _, c := range f.runner.calls {
-		for _, a := range c.Args {
-			if strings.Contains(a, "sk-") {
-				t.Fatalf("a secret was passed in argv: %v", c.Args)
-			}
-		}
-	}
-	if exports := f.runner.callsWith("auth", "export", "openai"); len(exports) != 1 || exports[0].Env[0] != "HOME=/home/lender" {
-		t.Fatal("the export must read the lender's own store")
-	}
-
 	// The self-test ran against the session config and the control.
 	agentCalls := f.runner.callsWith("debug", "agents")
 	if len(agentCalls) != 2 {
@@ -169,6 +152,9 @@ func TestOpenCodePrepareIsolatesEverything(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(root, "session-config.json"))
 	if err != nil || json.Unmarshal(data, &cfg) != nil {
 		t.Fatalf("read session config: %v", err)
+	}
+	if !strings.Contains(string(data), "fake-local-key") || !strings.Contains(string(data), "http://127.0.0.1:9876") || strings.Contains(string(data), "sk-openai") {
+		t.Fatal("wrong proxy credentials")
 	}
 	servers := cfg["mcp"].(map[string]any)["servers"].(map[string]any)
 	if len(servers) != 1 || servers["remote"] == nil {
@@ -233,12 +219,6 @@ func TestOpenCodePrepareFailuresLeaveNothing(t *testing.T) {
 		{"no agents listed", func(f *openCodeFixture) {
 			f.agents = func(*testing.T, string) []byte { return []byte("[]") }
 		}, "debug agents"},
-		{"provider has only OAuth", func(f *openCodeFixture) {
-			f.runner.handle = wrapHandle(f.runner.handle, "auth export", []byte(`[{"integrationID":"openai","value":{"type":"oauth"}}]`))
-		}, "OAuth"},
-		{"provider missing", func(f *openCodeFixture) {
-			f.runner.handle = wrapHandle(f.runner.handle, "auth export", []byte(`[]`))
-		}, "no openai credential"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -255,15 +235,6 @@ func TestOpenCodePrepareFailuresLeaveNothing(t *testing.T) {
 				t.Fatalf("credential imported despite the failure (%d imports)", n)
 			}
 		})
-	}
-}
-
-func wrapHandle(next func(runRequest) ([]byte, error), prefix string, out []byte) func(runRequest) ([]byte, error) {
-	return func(req runRequest) ([]byte, error) {
-		if strings.HasPrefix(strings.Join(req.Args, " "), prefix) {
-			return out, nil
-		}
-		return next(req)
 	}
 }
 
@@ -342,17 +313,12 @@ func TestOpenCodeConfigLockdown(t *testing.T) {
 	}
 }
 
-func TestSelectOpenCodeCredentials(t *testing.T) {
-	out, err := selectOpenCodeCredentials([]byte(testOpenCodeExport), "anthropic")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got []map[string]any
-	if err := json.Unmarshal(out, &got); err != nil || len(got) != 1 || got[0]["id"] != "c2" {
-		t.Fatalf("selected = %s", out)
-	}
-	if _, err := selectOpenCodeCredentials([]byte("{"), "openai"); err == nil {
-		t.Fatal("invalid export must fail")
+func TestOpenCodeWithoutProxyRefused(t *testing.T) {
+	f := newOpenCodeFixture(t)
+	o := f.opts()
+	o.ProxyKey = ""
+	if _, err := f.oc.Prepare(context.Background(), o); err == nil {
+		t.Fatal("unmetered chat allowed")
 	}
 }
 

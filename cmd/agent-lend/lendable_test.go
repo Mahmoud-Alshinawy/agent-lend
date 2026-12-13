@@ -29,7 +29,7 @@ func (f fakeSource) LendableAgents(context.Context) ([]protocol.LendableAgent, e
 var mixedLendable = lendableAgents{
 	{Name: "claude", Reason: "not installed on the lender", QuotaKind: protocol.QuotaPercentWindows},
 	{Name: "codex", Available: true, QuotaKind: protocol.QuotaPercentWindows},
-	{Name: "opencode", Available: true, QuotaKind: protocol.QuotaUSDTokensTurns, Providers: []string{"openai", "groq"}},
+	{Name: "opencode", Available: true, USDVersion: protocol.USDVersion, QuotaKind: protocol.QuotaUSDTokensTurns, Providers: []string{"openai", "groq"}},
 	{Name: "agy", Experimental: true, Reason: "lender hasn't enabled experimental agents", QuotaKind: protocol.QuotaUSDTokensTurns},
 }
 
@@ -62,7 +62,7 @@ func TestPickAgent_OffersOnlyLendableAgents(t *testing.T) {
 			"2) codex",
 			"3) opencode",
 			"-) agy: lender hasn't enabled experimental agents",
-			"OpenCode provider:", "1) openai", "2) groq",
+			"OpenCode provider:", "1) OpenAI", "2) groq",
 			"That option isn't available; pick another.",
 		} {
 			if !strings.Contains(out, want) {
@@ -147,7 +147,7 @@ func TestPrepareLease(t *testing.T) {
 			}
 		}
 		a, _ := lineApp("")
-		req := protocol.LeaseRequest{Agent: "opencode", Provider: "GROQ"}
+		req := protocol.LeaseRequest{Agent: "opencode", Provider: "GROQ", MaxUSD: 1, Budget: 1000000000000}
 		if err := a.prepareLease(context.Background(), src, "alice", &req, true, false); err != nil || req.Provider != "groq" {
 			t.Errorf("shared provider: err = %v, provider = %q", err, req.Provider)
 		}

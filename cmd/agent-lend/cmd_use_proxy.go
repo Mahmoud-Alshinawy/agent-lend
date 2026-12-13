@@ -53,6 +53,11 @@ type proxyRun struct {
 
 // useProxy creates or resumes a proxy lease and runs the agent CLI.
 func (a *app) useProxy(ctx context.Context, env sessionEnv, r proxyRun) error {
+	if r.agent == "opencode" {
+		if err := client.ValidateOpenCodeArgs(r.agentArgs); err != nil {
+			return err
+		}
+	}
 	if r.agentSpecified {
 		if _, err := client.FindAgentCLI(r.agent); err != nil {
 			return a.notInstalled(r.agent)
@@ -101,12 +106,18 @@ func (a *app) useProxy(ctx context.Context, env sessionEnv, r proxyRun) error {
 			return err
 		}
 		if !r.agentSpecified {
+			if agent == "opencode" {
+				if err := client.ValidateOpenCodeArgs(r.agentArgs); err != nil {
+					_ = conn.Close()
+					return err
+				}
+			}
 			if _, err := client.FindAgentCLI(agent); err != nil {
 				_ = conn.Close()
 				return a.notInstalled(agent)
 			}
 		}
-		fmt.Fprintf(a.err, "Waiting for %s to approve the %s lease...\n", sanitizeMenuText(peer.Name), agent)
+		a.waitingForApproval(req, peer.Name)
 		approval, err := conn.RequestLease(ctx, req)
 		if err != nil {
 			_ = conn.Close()
@@ -118,6 +129,9 @@ func (a *app) useProxy(ctx context.Context, env sessionEnv, r proxyRun) error {
 			_ = conn.Close()
 			return errLenderTooOld(peer.Name)
 		}
+		if agent == "opencode" && r.req.RequestedModel == "" {
+			r.req.RequestedModel = approval.Model
+		}
 		lease = client.BorrowedLease{
 			LeaseID:   approval.LeaseID,
 			PeerID:    peer.ID,
@@ -127,6 +141,8 @@ func (a *app) useProxy(ctx context.Context, env sessionEnv, r proxyRun) error {
 			ExpiresAt: approval.ExpiresAt,
 			Mode:      protocol.ModeProxy,
 			Provider:  req.Provider,
+			Model:     approval.Model,
+			Balance:   protocol.Balance{Version: approval.USDVersion, Limit: approval.Budget},
 			// Models pin the CLI to what the lender allows.
 			AllowedModels: approval.AllowedModels,
 		}
@@ -197,7 +213,7 @@ func (a *app) resumeProxyLease(ctx context.Context, env sessionEnv, r proxyRun) 
 		return nil, client.BorrowedLease{}, false, nil
 	}
 	for _, l := range candidates {
-		if !l.IsProxy() {
+		if !l.IsProxy() || r.req.Provider != "" && !strings.EqualFold(l.Provider, r.req.Provider) {
 			continue
 		}
 		if !r.agentSpecified {
@@ -243,6 +259,9 @@ func (a *app) runProxy(ctx context.Context, conn *client.Conn, env sessionEnv, l
 	if st.Mode != "" && st.Mode != protocol.ModeProxy {
 		return fmt.Errorf("lease %s is a chat lease; use --chat", sanitizeMenuText(lease.LeaseID))
 	}
+	if protocol.UsesUSD(agent, st.Mode) && (st.Balance.Version != protocol.USDVersion || st.Balance.Limit != lease.Balance.Limit || !strings.EqualFold(st.Provider, lease.Provider)) {
+		return errors.New("incompatible USD lease; request a new lease with --new")
+	}
 	board.ApplyLeaseStatus(st)
 
 	wire := apiproxy.WireAnthropic
@@ -251,6 +270,9 @@ func (a *app) runProxy(ctx context.Context, conn *client.Conn, env sessionEnv, l
 		wire = apiproxy.WireCodex
 	case "opencode":
 		wire = client.OpenCodeWire(lease.Provider)
+		if r.req.RequestedModel == "" {
+			r.req.RequestedModel = lease.Model
+		}
 	}
 	px, err := client.StartAPIProxy(client.APIProxyOptions{Conn: conn, LeaseID: lease.LeaseID, Wire: wire, Board: board})
 	if err != nil {
@@ -309,6 +331,9 @@ func (a *app) runProxy(ctx context.Context, conn *client.Conn, env sessionEnv, l
 	})
 	stopEvents()
 	a.printProxySummary(ctx, conn, lease, board, px.Stats())
+	if board.Get().Balance.Version != 0 {
+		_ = env.book.SetBalance(lease.LeaseID, board.Get().Balance)
+	}
 	if runErr != nil {
 		return runErr
 	}
@@ -374,8 +399,14 @@ func (a *app) printProxyBanner(lease client.BorrowedLease, st client.ProxyStatus
 func (a *app) printProxySummary(ctx context.Context, conn *client.Conn, lease client.BorrowedLease, board *client.StatusBoard, s client.ProxyStats) {
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
+	fresh := false
 	if st, err := conn.LeaseStatus(sctx, lease.LeaseID); err == nil {
+		fresh = true
 		board.ApplyLeaseStatus(st)
+	}
+	if st := board.Get(); st.Balance.Version != 0 {
+		fmt.Fprint(a.err, client.USDReport(st, fresh))
+		return
 	}
 	fmt.Fprintf(a.err, "\n%s session ended: %d requests", client.Badge, s.Requests)
 	if s.Refused > 0 {

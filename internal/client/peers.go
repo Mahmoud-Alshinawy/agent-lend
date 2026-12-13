@@ -12,6 +12,7 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/crypto"
+	"github.com/agent-lend/agent-lend/internal/protocol"
 )
 
 // handshakeTimeout bounds the pair or auth exchange after connecting.
@@ -150,18 +151,20 @@ func loadPeers(path string) (*config.PeerStore, error) {
 
 // BorrowedLease is the borrower's record of a lease it holds.
 type BorrowedLease struct {
-	LeaseID   string     `json:"lease_id"`
-	PeerID    string     `json:"peer_id"`
-	PeerName  string     `json:"peer_name"`
-	Agent     string     `json:"agent,omitempty"`
-	GrantedAt time.Time  `json:"granted_at"`
-	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	Balance   protocol.Balance `json:"balance,omitzero"`
+	LeaseID   string           `json:"lease_id"`
+	PeerID    string           `json:"peer_id"`
+	PeerName  string           `json:"peer_name"`
+	Agent     string           `json:"agent,omitempty"`
+	GrantedAt time.Time        `json:"granted_at"`
+	ExpiresAt *time.Time       `json:"expires_at,omitempty"`
 	// SessionID is the session `agent-lend open` re-attaches to, so the
 	// conversation carries on after a disconnect or a lender restart.
 	SessionID string `json:"session_id,omitempty"`
 	// Mode is protocol.ModeProxy for proxy leases; empty means chat.
 	Mode string `json:"mode,omitempty"`
-	// Provider is the OpenCode provider of a proxy lease.
+	// Model and provider are the defaults granted by the lender.
+	Model    string `json:"model,omitempty"`
 	Provider string `json:"provider,omitempty"`
 	// AllowedModels are the lender's model restrictions for the lease.
 	AllowedModels []string `json:"allowed_models,omitempty"`
@@ -228,6 +231,21 @@ func (b *LeaseBook) Add(l BorrowedLease) error {
 		}
 	}
 	return config.WriteJSONAtomic(b.path, leaseBookFile{Leases: append(kept, l)})
+}
+
+// SetBalance caches the last lender snapshot for offline menus only.
+func (b *LeaseBook) SetBalance(id string, balance protocol.Balance) error {
+	leases, err := b.List()
+	if err != nil {
+		return err
+	}
+	for i, l := range leases {
+		if l.LeaseID == id && l.Balance.Sequence <= balance.Sequence {
+			leases[i].Balance = balance
+			return config.WriteJSONAtomic(b.path, leaseBookFile{Leases: leases})
+		}
+	}
+	return nil
 }
 
 // SetSession records the session to re-attach to on a lease.

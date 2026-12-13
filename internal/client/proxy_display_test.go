@@ -569,6 +569,9 @@ func TestBuildLaunchNeverWritesConfig(t *testing.T) {
 	if err := json.Unmarshal([]byte(envValue(spec.Env, "OPENCODE_CONFIG_CONTENT")), &cfg); err != nil {
 		t.Fatal(err)
 	}
+	if got := cfg["enabled_providers"].([]any); len(got) != 1 || got[0] != "deepseek" {
+		t.Fatal(got)
+	}
 	opts := cfg["provider"].(map[string]any)["deepseek"].(map[string]any)["options"].(map[string]any)
 	if opts["baseURL"] != "http://127.0.0.1:5555" || opts["apiKey"] != "al-secret" || opts["timeout"] != float64(5) || cfg["theme"] != "dark" {
 		t.Errorf("opencode config = %v", cfg)

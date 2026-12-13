@@ -58,6 +58,7 @@ type EphemeralDirMaker interface {
 
 // PrepareOpts configures one borrower session.
 type PrepareOpts struct {
+	ProxyURL, ProxyKey string
 	// SessionID names the session; it becomes part of the ephemeral dir name.
 	SessionID string
 	// SelfExe is the agent-lend executable that serves `_mcp-bridge` and

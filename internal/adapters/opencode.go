@@ -44,10 +44,9 @@ func (o *OpenCode) Name() string       { return "opencode" }
 func (o *OpenCode) Aliases() []string  { return nil }
 func (o *OpenCode) Experimental() bool { return false }
 
-// Limits: OpenCode has no 5h or weekly windows. Cost comes from OpenCode's
-// price list and is missing for models it has no price for.
+// OpenCode is billed exclusively by the lender proxy.
 func (o *OpenCode) Limits() QuotaCapabilities {
-	return QuotaCapabilities{USD: true, Tokens: true, Turns: true}
+	return QuotaCapabilities{USD: true}
 }
 
 // opencodeCredential is one entry of `opencode auth export`.
@@ -116,8 +115,7 @@ func (o *OpenCode) Detect(ctx context.Context) DetectResult {
 
 // Prepare builds a private HOME, private XDG dirs and a locked-down
 // opencode.json. It checks that OpenCode really uses those dirs and that the
-// lockdown holds (see selfTest), then copies only the lease's integration
-// credential into the session's database.
+// lockdown holds (see selfTest), then connects only to the metered proxy.
 func (o *OpenCode) Prepare(ctx context.Context, opts PrepareOpts) (*LaunchSpec, error) {
 	if opts.SelfExe == "" {
 		return nil, errors.New("PrepareOpts.SelfExe must be set")
@@ -207,22 +205,35 @@ func (o *OpenCode) Prepare(ctx context.Context, opts PrepareOpts) (*LaunchSpec, 
 	if err := o.selfTest(ctx, bin, env, controlEnv, cwd, dir.Path); err != nil {
 		return nil, err
 	}
-	if err := writeJSONPrivate(configPath, opencodeConfig(provider, opts.SelfExe, instructionsPath, true)); err != nil {
-		return nil, err
+	if opts.ProxyURL == "" || opts.ProxyKey == "" {
+		return nil, errors.New("OpenCode requires a metered lender proxy")
 	}
-	if err := o.importCredential(ctx, bin, provider, env, cwd); err != nil {
-		return nil, err
-	}
-
 	model := opts.Model
 	if model != "" {
 		if prefix, _, hasSlash := strings.Cut(model, "/"); hasSlash {
-			if !strings.EqualFold(prefix, provider) {
+			if provider == "openrouter" && !strings.EqualFold(prefix, provider) {
+				model = provider + "/" + model
+			} else if !strings.EqualFold(prefix, provider) {
 				return nil, fmt.Errorf("opencode model %q does not match allowed provider %q", model, provider)
 			}
 		} else {
 			model = provider + "/" + model
 		}
+	}
+	cfg := opencodeConfig(provider, opts.SelfExe, instructionsPath, true)
+	cfg["enabled_providers"] = []string{provider}
+	integration := map[string]any{"options": map[string]string{"baseURL": opts.ProxyURL, "apiKey": opts.ProxyKey}}
+	if model != "" {
+		cfg["model"] = model
+		cfg["small_model"] = model
+		if provider == "openai" {
+			id := strings.TrimPrefix(model, provider+"/")
+			integration["models"] = map[string]any{id: map[string]string{"name": id}}
+		}
+	}
+	cfg["provider"] = map[string]any{strings.ToLower(provider): integration}
+	if err := writeJSONPrivate(configPath, cfg); err != nil {
+		return nil, err
 	}
 	var once sync.Once
 	var cleanupErr error
@@ -427,61 +438,6 @@ func pathInside(path, root string) bool {
 	}
 	rel, err := filepath.Rel(root, path)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
-}
-
-// importCredential pipes the lender's credential for provider, and only
-// that one, from `opencode auth export` into the session database. The
-// secret never touches disk.
-func (o *OpenCode) importCredential(ctx context.Context, bin, provider string, env []string, cwd string) error {
-	raw, err := o.run(ctx, runRequest{Name: bin, Args: []string{"auth", "export", provider, "--standalone"}, Env: o.lenderEnv, Timeout: opencodeCmdTimeout})
-	defer wipe(raw)
-	if err != nil {
-		return fmt.Errorf("read the lender's %s credential: %w", provider, err)
-	}
-	selected, err := selectOpenCodeCredentials(raw, provider)
-	defer wipe(selected)
-	if err != nil {
-		return err
-	}
-	if _, err := o.run(ctx, runRequest{Name: bin, Args: []string{"auth", "import", "--standalone"}, Env: env, Dir: cwd, Stdin: selected, Timeout: opencodeCmdTimeout}); err != nil {
-		return fmt.Errorf("copy the %s credential into the session: %w", provider, err)
-	}
-	return nil
-}
-
-// selectOpenCodeCredentials keeps the API-key credentials of provider from an
-// `opencode auth export` document, preserving every other field as exported.
-func selectOpenCodeCredentials(raw []byte, provider string) ([]byte, error) {
-	var entries []json.RawMessage
-	if err := json.Unmarshal(raw, &entries); err != nil {
-		return nil, fmt.Errorf("parse OpenCode credential export: %w", err)
-	}
-	var keep []json.RawMessage
-	var oauth bool
-	for _, e := range entries {
-		var c opencodeCredential
-		if json.Unmarshal(e, &c) != nil || c.IntegrationID != provider {
-			continue
-		}
-		if c.Value.Type != "key" {
-			oauth = true
-			continue
-		}
-		keep = append(keep, e)
-	}
-	if len(keep) == 0 {
-		if oauth {
-			return nil, fmt.Errorf("the lender's %s credential is OAuth; only API-key integrations can be lent for now", provider)
-		}
-		return nil, fmt.Errorf("the lender has no %s credential in OpenCode", provider)
-	}
-	return json.Marshal(keep)
-}
-
-func wipe(b []byte) {
-	for i := range b {
-		b[i] = 0
-	}
 }
 
 // StartTelemetry polls `opencode stats --json --all` against the session's

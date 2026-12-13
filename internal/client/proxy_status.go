@@ -17,8 +17,11 @@ const Badge = "◈ BORROWED"
 // ProxyStatus is what the borrower knows about a proxy lease, built only
 // from the lender's lease messages.
 type ProxyStatus struct {
-	Lender string `json:"lender"`
-	Agent  string `json:"agent"`
+	Balance  protocol.Balance `json:"balance,omitzero"`
+	Provider string           `json:"provider,omitempty"`
+	Mode     string           `json:"mode,omitempty"`
+	Lender   string           `json:"lender"`
+	Agent    string           `json:"agent"`
 	// FiveHourPct is the lender's real 5-hour window utilization.
 	FiveHourPct  float64   `json:"five_hour_pct"`
 	HaveFiveHour bool      `json:"have_five_hour"`
@@ -72,6 +75,11 @@ func (b *StatusBoard) update(fn func(*ProxyStatus)) {
 // ApplyLeaseStatus folds a lease.status / lease.usage payload in.
 func (b *StatusBoard) ApplyLeaseStatus(s protocol.LeaseStatus) {
 	b.update(func(st *ProxyStatus) {
+		if s.Balance.Version == protocol.USDVersion && s.Balance.Sequence >= st.Balance.Sequence {
+			st.Balance = s.Balance
+			st.Provider = CleanText(s.Provider, 40)
+			st.Mode = s.Mode
+		}
 		if s.FiveHourResetsAt != nil || s.FiveHourUtilization > 0 {
 			st.FiveHourPct = s.FiveHourUtilization
 			st.HaveFiveHour = true
@@ -172,6 +180,9 @@ func clock(t, now time.Time) string {
 // FormatStatusLine renders the one-line status shown by `_statusline` and
 // the bottom bar: "◈ BORROWED from <lender> · 5h 42% · cap 10% · resets 14:30".
 func FormatStatusLine(st ProxyStatus, now time.Time) string {
+	if st.Balance.Version != 0 {
+		return Badge + " · " + USDStatus(st.Provider, st.Balance)
+	}
 	parts := []string{Badge}
 	if st.Lender != "" {
 		parts[0] += " from " + st.Lender
@@ -202,6 +213,9 @@ func FormatStatusLine(st ProxyStatus, now time.Time) string {
 
 // FormatTitle renders the window title: "◈ BORROWED · <agent> · 5h 42%".
 func FormatTitle(st ProxyStatus, child string) string {
+	if st.Balance.Version != 0 {
+		return Badge + " · " + USDStatus(st.Provider, st.Balance)
+	}
 	parts := []string{Badge}
 	if st.Agent != "" {
 		parts = append(parts, st.Agent)

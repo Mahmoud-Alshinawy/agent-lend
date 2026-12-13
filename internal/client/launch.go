@@ -174,18 +174,29 @@ func BuildLaunch(p LaunchParams) (LaunchSpec, error) {
 		if provider == "" {
 			return LaunchSpec{}, errors.New("opencode needs a provider")
 		}
+		if err := ValidateOpenCodeArgs(p.AgentArgs); err != nil {
+			return LaunchSpec{}, err
+		}
 		spec.Wire = OpenCodeWire(provider)
 		base := p.ProxyURL
 		if spec.Wire == apiproxy.WireAnthropic {
 			base += "/v1"
 		}
+		integration := map[string]any{"options": map[string]any{"baseURL": base, "apiKey": p.Secret}}
 		cfg := map[string]any{
-			"provider": map[string]any{provider: map[string]any{"options": map[string]any{"baseURL": base, "apiKey": p.Secret}}},
+			"enabled_providers": []string{provider},
+			"provider":          map[string]any{provider: integration},
 		}
 		if model != "" {
 			full := model
-			if !strings.Contains(full, "/") {
+			if !strings.HasPrefix(full, provider+"/") {
 				full = provider + "/" + model
+			}
+			if provider == "openai" {
+				// A missing catalog entry otherwise makes OpenCode resolve a different
+				// integration before it applies the local base URL.
+				id := strings.TrimPrefix(full, provider+"/")
+				integration["models"] = map[string]any{id: map[string]string{"name": id}}
 			}
 			cfg["model"] = full
 			// Title generation must use an allowed model too.
@@ -248,10 +259,38 @@ func envValue(env []string, key string) string {
 	return ""
 }
 
+// ValidateOpenCodeArgs keeps the borrowed badge tied to the child process
+// configured by this run. Alternate services never receive our environment.
+func ValidateOpenCodeArgs(args []string) error {
+	for i, arg := range args {
+		if arg == "--" {
+			break
+		}
+		name, val, eq := strings.Cut(strings.ToLower(strings.TrimLeft(arg, "-")), "=")
+		if !strings.HasPrefix(arg, "-") {
+			if i == 0 && (name == "attach" || name == "serve" || name == "service" || name == "machine" || name == "api" || name == "pair") {
+				return errors.New("OpenCode must run locally in standalone mode")
+			}
+			continue
+		}
+		if name == "server" || name == "attach" || name == "no-standalone" || name == "standalone" && (eq && val != "true" || !eq && i+1 < len(args) && (strings.EqualFold(args[i+1], "false") || args[i+1] == "0")) {
+			return errors.New("borrowed OpenCode requires --standalone and cannot attach to another server")
+		}
+	}
+	return nil
+}
+
 // openCodeArgs adds --standalone: without it OpenCode talks to the
 // borrower's background service, which never sees our environment.
 func openCodeArgs(args []string) []string {
-	if hasFlag(args, "--standalone") || hasFlag(args, "--server") {
+	flags := args
+	for i, arg := range args {
+		if arg == "--" {
+			flags = args[:i]
+			break
+		}
+	}
+	if hasFlag(flags, "--standalone") {
 		return append([]string(nil), args...)
 	}
 	if len(args) > 0 {
@@ -271,6 +310,9 @@ func mergeOpenCodeConfig(existing string, ours map[string]any) (string, error) {
 		if err := json.Unmarshal([]byte(existing), &base); err != nil {
 			return "", fmt.Errorf("your OPENCODE_CONFIG_CONTENT is not valid JSON: %w", err)
 		}
+	}
+	if base == nil {
+		base = map[string]any{}
 	}
 	deepMerge(base, ours)
 	b, err := json.Marshal(base)

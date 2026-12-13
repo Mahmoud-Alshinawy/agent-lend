@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"slices"
 	"strings"
@@ -191,7 +192,24 @@ func (s *chatSession) ensureAdapterPrepared(ctx context.Context, model string) e
 	}
 
 	rec, _ := s.d.quota.GetLease(s.leaseID)
+	var ln net.Listener
+	var base, key string
+	if s.adapter.Name() == "opencode" {
+		if rec.Balance.Version != protocol.USDVersion || s.d.proxy == nil {
+			return errLedger
+		}
+		ln, key, err = s.d.proxy.chatListener(rec)
+		if err != nil {
+			return err
+		}
+		base = "http://" + ln.Addr().String()
+		if strings.EqualFold(rec.Provider, "anthropic") {
+			base += "/v1"
+		}
+	}
 	spec, err := s.adapter.Prepare(ctx, adapters.PrepareOpts{
+		ProxyURL:            base,
+		ProxyKey:            key,
 		SessionID:           s.id,
 		SelfExe:             s.d.launcher.selfExe,
 		Model:               model,
@@ -204,18 +222,29 @@ func (s *chatSession) ensureAdapterPrepared(ctx context.Context, model string) e
 		Dirs:                s.d.plat,
 	})
 	if err != nil {
+		if ln != nil {
+			_ = ln.Close()
+		}
 		if agySrv != nil {
 			_ = agySrv.Close()
 		}
 		return err
 	}
 
+	if ln != nil {
+		cleanup := spec.Cleanup
+		spec.Cleanup = func() error { _ = ln.Close(); return cleanup() }
+	}
 	parser := spec.NewParser()
 	// ctx only bounds Prepare; telemetry lives until stopTel is called.
-	stopTel, telErr := s.adapter.StartTelemetry(context.WithoutCancel(ctx), spec, func(sample adapters.TelemetrySample) {
-		_, _ = s.d.quota.ingestAdapterSampleForSession(s.leaseID, instID, sample)
-		s.emitSampleUsage("", sample)
-	})
+	var stopTel func()
+	var telErr error
+	if rec.Balance.Version == 0 {
+		stopTel, telErr = s.adapter.StartTelemetry(context.WithoutCancel(ctx), spec, func(sample adapters.TelemetrySample) {
+			_, _ = s.d.quota.ingestAdapterSampleForSession(s.leaseID, instID, sample)
+			s.emitSampleUsage("", sample)
+		})
+	}
 	if telErr != nil {
 		s.d.logf("lease %s session %s: adapter telemetry error: %v", s.leaseID, s.id, telErr)
 	}
@@ -241,6 +270,8 @@ func (s *chatSession) leaseUsageEvent(turnID string) protocol.TurnEvent {
 	if !ok {
 		return ev
 	}
+	ev.Balance = rec.Balance
+	ev.Provider = rec.Provider
 	fh := rec.UsedFiveHourPct
 	wk := rec.UsedWeeklyPct
 	usd := rec.UsedUSD
@@ -269,6 +300,10 @@ func (s *chatSession) leaseUsageEvent(turnID string) protocol.TurnEvent {
 
 func (s *chatSession) emitSampleUsage(turnID string, sample adapters.TelemetrySample) {
 	ev := s.leaseUsageEvent(turnID)
+	if ev.Balance.Version != 0 {
+		s.send(ev)
+		return
+	}
 	ev.FiveHourPct = sample.FiveHourUsedPct
 	ev.WeeklyPct = sample.SevenDayUsedPct
 	ev.CostUSD = sample.TotalCostUSD

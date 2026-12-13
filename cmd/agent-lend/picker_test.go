@@ -274,14 +274,13 @@ func TestPickLeaseRequest(t *testing.T) {
 
 	t.Run("opencode picks provider and USD budget", func(t *testing.T) {
 		t.Parallel()
-		// Agent=3 (opencode), provider, Duration=2 (2h), cap type=1 (USD), USD=2 ($5)
 		var out, errBuf bytes.Buffer
-		a := newApp(streams{in: strings.NewReader("3\nopenrouter/anthropic\n2\n1\n2\n"), out: &out, err: &errBuf})
+		a := newApp(streams{in: strings.NewReader("3\nopenrouter\n4\n"), out: &out, err: &errBuf})
 		req := protocol.LeaseRequest{Agent: "claude"}
 		if err := a.pickLeaseRequest(&req, false); err != nil {
 			t.Fatalf("pickLeaseRequest: %v", err)
 		}
-		if req.Agent != "opencode" || req.Provider != "openrouter/anthropic" || req.MaxHours != 2 || req.MaxUSD != 5 {
+		if req.Agent != "opencode" || req.Provider != "openrouter" || req.MaxHours != 0 || req.MaxUSD != 5 {
 			t.Fatalf("got %+v", req)
 		}
 		if strings.Contains(errBuf.String(), "% of 5h window") {
@@ -289,28 +288,18 @@ func TestPickLeaseRequest(t *testing.T) {
 		}
 	})
 
-	t.Run("opencode offers token and turn caps", func(t *testing.T) {
-		t.Parallel()
-		for _, tc := range []struct {
-			in         string
-			wantTokens int64
-			wantTurns  int64
-		}{
-			{"2\n2\n", 500_000, 0},
-			{"3\n4\n15\n", 0, 15},
-		} {
-			var out, errBuf bytes.Buffer
-			a := newApp(streams{in: strings.NewReader("1\n" + tc.in), out: &out, err: &errBuf})
-			req := protocol.LeaseRequest{Agent: "opencode", Provider: "openai"}
-			if err := a.pickLeaseRequest(&req, true); err != nil {
-				t.Fatalf("pickLeaseRequest: %v", err)
-			}
-			if req.MaxTokens != tc.wantTokens || req.MaxTurns != tc.wantTurns || req.MaxUSD != 0 {
-				t.Fatalf("input %q: got %+v", tc.in, req)
+	t.Run("opencode only offers dollars", func(t *testing.T) {
+		for _, v := range []struct {
+			input string
+			want  float64
+		}{{"1\n", 0.50}, {"2\n", 1}, {"\n", 2}, {"4\n", 5}, {"5\n", 10}, {"6\n2.50\n", 2.50}} {
+			a, out := lineApp(v.input)
+			req := protocol.LeaseRequest{Agent: "opencode", Provider: "deepseek", MaxHours: 3}
+			if err := a.pickLeaseRequest(&req, true); err != nil || req.MaxUSD != v.want || req.MaxHours != 3 || strings.Contains(out.String(), "Tokens") || strings.Contains(out.String(), "Turns") {
+				t.Fatalf("%v: %+v %s", err, req, out)
 			}
 		}
 	})
-
 	t.Run("agy gets percent usage caps, never a turn cap", func(t *testing.T) {
 		t.Parallel()
 		// Agent=4 (agy), Duration=5 (lender default), 5h=2 (20%), weekly=3 (10%)

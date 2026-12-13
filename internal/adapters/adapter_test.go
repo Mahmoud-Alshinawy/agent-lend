@@ -97,7 +97,7 @@ func TestLimits(t *testing.T) {
 		want QuotaCapabilities
 	}{
 		{NewCodex(), QuotaCapabilities{FiveHourPct: true, WeeklyPct: true, Tokens: true, Turns: true}},
-		{NewOpenCode(), QuotaCapabilities{USD: true, Tokens: true, Turns: true}},
+		{NewOpenCode(), QuotaCapabilities{USD: true}},
 		{NewAntigravity(), QuotaCapabilities{FiveHourPct: true, WeeklyPct: true, Turns: true}},
 	}
 	for _, tt := range tests {

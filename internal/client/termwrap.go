@@ -299,7 +299,11 @@ func (w *wrapper) drawLocked(force bool) {
 	if !w.bar || w.closed || w.opts.Board == nil {
 		return
 	}
-	text := barText(FormatStatusLine(w.opts.Board.Get(), w.opts.Now()), w.cols)
+	st := w.opts.Board.Get()
+	text := barText(FormatStatusLine(st, w.opts.Now()), w.cols)
+	if st.Balance.Version != 0 {
+		text = usdBar(st, w.cols)
+	}
 	if !force && text == w.lastBar {
 		return
 	}

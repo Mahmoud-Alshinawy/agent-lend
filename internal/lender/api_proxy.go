@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/apiproxy"
+	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
 
@@ -35,6 +36,7 @@ const (
 // apiProxy serves StreamAPI streams: one HTTP request each, forwarded to the
 // lease's fixed upstream with the lender's credentials.
 type apiProxy struct {
+	billers   map[apiproxy.USDKey]apiproxy.USDBiller
 	d         *Daemon
 	creds     *credStore
 	client    *http.Client
@@ -135,7 +137,7 @@ func (p *apiProxy) upstreamFor(rec LeaseRecord) (apiproxy.Upstream, error) {
 	case "codex":
 		return apiproxy.CodexUpstream(), nil
 	case "opencode":
-		return apiproxy.OpenCodeUpstream(rec.Provider, p.d.cfg.OpenCodeProviderEndpoints)
+		return apiproxy.OpenCodeUpstream(rec.Provider, nil)
 	}
 	return apiproxy.Upstream{}, fmt.Errorf("%s can't be lent in proxy mode", rec.Agent)
 }
@@ -172,11 +174,15 @@ func (r refusal) write(w io.Writer, wire apiproxy.Wire) {
 
 // handleStream serves one StreamAPI stream for leaseID.
 func (p *apiProxy) handleStream(pc *peerConn, stream net.Conn, leaseID string) {
+	p.serveStream(pc.peer, stream, leaseID, "")
+}
+
+func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID, localKey string) {
 	defer func() { _ = stream.Close() }()
 	start := time.Now()
 	wire := apiproxy.WireAnthropic
 	logLine := func(method, path string, status int, n int64, model string) {
-		p.d.logf("proxy: peer=%s lease=%s %s %s -> %d %dB %s model=%q", pc.peer.Name, leaseID, method, path, status, n, time.Since(start).Round(time.Millisecond), model)
+		p.d.logf("proxy: peer=%s lease=%s %s %s -> %d %dB %s model=%q", peer.Name, leaseID, method, path, status, n, time.Since(start).Round(time.Millisecond), model)
 	}
 	select {
 	case p.handlers <- struct{}{}:
@@ -202,7 +208,16 @@ func (p *apiProxy) handleStream(pc *peerConn, stream net.Conn, leaseID string) {
 	}
 
 	rec, ok := p.d.quota.GetLease(leaseID)
-	if !ok || rec.PeerID != pc.peer.ID || rec.Mode != protocol.ModeProxy || rec.IsTerminal() {
+	local := localKey != ""
+	if !ok || rec.PeerID != peer.ID || (rec.Mode == protocol.ModeProxy) == local || local && (!chatAuthorized(req.Header, localKey) || rec.Balance.Version != protocol.USDVersion) {
+		refuse(refusal{status: 403, kind: apiproxy.RefusalForbidden, message: "not authorized for this lease"})
+		return
+	}
+	if rec.Balance.Exhausted() {
+		refuse(refusal{status: 402, kind: apiproxy.RefusalEnded, message: exhaustedMessage(rec.Balance)})
+		return
+	}
+	if rec.IsTerminal() {
 		refuse(refusal{status: http.StatusForbidden, kind: apiproxy.RefusalEnded, message: "agent-lend: this is not an active proxy lease of yours"})
 		return
 	}
@@ -303,6 +318,10 @@ func (p *apiProxy) handleStream(pc *peerConn, stream net.Conn, leaseID string) {
 		return
 	}
 
+	if rec.Balance.Version != 0 || protocol.UsesUSD(rec.Agent, rec.Mode) {
+		p.serveUSD(ctx, stream, rec, up, rt, model, body)
+		return
+	}
 	resp, secrets, err := p.forward(ctx, up, rt, req, body)
 	if err != nil {
 		var r refusal
@@ -531,6 +550,9 @@ func (p *apiProxy) pushUsage(leaseID string) {
 func (d *Daemon) proxyLeaseStatus(rec LeaseRecord) protocol.LeaseStatus {
 	st := d.leaseStatus(rec)
 	st.Mode = rec.Mode
+	if rec.Balance.Version != 0 {
+		return st
+	}
 	if pct, at, ok := d.quota.agentWindow(leaseAgent(&rec)); ok {
 		st.FiveHourUtilization = pct
 		st.FiveHourResetsAt = timeOrNil(at)

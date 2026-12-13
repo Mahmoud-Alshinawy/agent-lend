@@ -133,6 +133,10 @@ func cmdStatus(ctx context.Context, a *app, args []string) error {
 		fmt.Fprintln(w, "  no active leases")
 	}
 	for _, l := range report.Borrowed {
+		if l.Balance.Version != 0 {
+			fmt.Fprintf(w, "  %s\t%s (last known)\n", l.LeaseID, formatBorrowedOption(l, false))
+			continue
+		}
 		fmt.Fprintf(w, "  %s\t%s\tfrom %s\t%s\n", l.LeaseID, l.EffectiveAgent(), l.PeerName, untilText(l.ExpiresAt))
 	}
 	fmt.Fprintln(w)
@@ -147,6 +151,10 @@ func cmdStatus(ctx context.Context, a *app, args []string) error {
 		fmt.Fprintln(w, "  no leases")
 	}
 	for _, l := range st.Leases {
+		if l.Balance.Version != 0 {
+			fmt.Fprintf(w, "  %s\t%s\n", l.ID, formatLentOption(l, false))
+			continue
+		}
 		state := l.State
 		if l.PauseCause != "" {
 			state += " (" + l.PauseCause + ")"

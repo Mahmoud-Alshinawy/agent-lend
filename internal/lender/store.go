@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
@@ -25,11 +26,13 @@ const (
 // LeaseRecord stores numeric-only quota and lifecycle metadata for a lease.
 // It deliberately never persists chat text, prompts, or free-form user strings.
 type LeaseRecord struct {
-	ID       string `json:"id"`
-	PeerID   string `json:"peer_id"`
-	Agent    string `json:"agent,omitempty"`
-	Provider string `json:"provider,omitempty"`
-	Model    string `json:"model,omitempty"` // default model for sessions that name none
+	Balance  protocol.Balance              `json:"balance,omitzero"`
+	Holds    [apiproxy.MaxInFlight]usdHold `json:"holds,omitzero"`
+	ID       string                        `json:"id"`
+	PeerID   string                        `json:"peer_id"`
+	Agent    string                        `json:"agent,omitempty"`
+	Provider string                        `json:"provider,omitempty"`
+	Model    string                        `json:"model,omitempty"` // default model for sessions that name none
 	// Mode is protocol.ModeProxy or empty (chat).
 	Mode              string              `json:"mode,omitempty"`
 	State             protocol.LeaseState `json:"state"`

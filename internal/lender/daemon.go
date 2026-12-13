@@ -606,6 +606,9 @@ func (d *Daemon) handleQuotaTransition(tr QuotaTransition) {
 			withSummary = withSummary && d.takeReleaseSummary(tr.LeaseID)
 		}
 		d.goTeardown(func() {
+			if r, ok := d.quota.GetLease(tr.LeaseID); ok && r.Balance.Version != 0 {
+				d.notifyPeer(r.PeerID, protocol.MsgLeaseUsage, d.leaseStatus(r))
+			}
 			// Handoffs read the workspace, so they go before it is wiped.
 			var wg sync.WaitGroup
 			for _, s := range d.leaseSessions(tr.LeaseID) {
@@ -811,6 +814,9 @@ func (d *Daemon) currentUsage(cancel <-chan struct{}) UsageReading {
 func (d *Daemon) leaseStatus(rec LeaseRecord) protocol.LeaseStatus {
 	snap := d.quota.Snapshot()
 	st := protocol.LeaseStatus{
+		Balance:             rec.Balance,
+		Provider:            rec.Provider,
+		Mode:                rec.Mode,
 		LeaseID:             rec.ID,
 		Agent:               rec.Agent,
 		State:               rec.State,
@@ -838,6 +844,14 @@ func (d *Daemon) leaseStatus(rec LeaseRecord) protocol.LeaseStatus {
 		st.Reason = pauseText(rec.PauseCause)
 	} else if !rec.FiveHourResetsAt.IsZero() {
 		st.ResetsAt = timeOrNil(rec.FiveHourResetsAt)
+	}
+	if rec.Balance.Version != 0 {
+		st.ReservePct = 0
+		st.FiveHourUtilization = 0
+		st.ResetsAt = nil
+		if rec.Balance.Exhausted() {
+			st.Reason = exhaustedMessage(rec.Balance)
+		}
 	}
 	st.ActiveSessions = len(d.leaseSessions(rec.ID))
 	return st

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"os"
 	"os/exec"
 	"slices"
@@ -361,6 +360,7 @@ func (d *Daemon) policyConfig() config.LenderConfig {
 	}
 	cfg.AllowExperimentalAgents = fresh.AllowExperimentalAgents
 	cfg.AllowedOpenCodeProviders = fresh.AllowedOpenCodeProviders
+	cfg.OpenCodeProviderEndpoints = fresh.OpenCodeProviderEndpoints
 	return cfg
 }
 
@@ -404,11 +404,19 @@ func setLendModes(a *protocol.LendableAgent, cfg config.LenderConfig) {
 		proxy = true
 	case "opencode":
 		for _, p := range a.Providers {
-			if _, err := apiproxy.OpenCodeUpstream(p, cfg.OpenCodeProviderEndpoints); err == nil {
+			if _, reason := selectUSDModel(cfg, protocol.LeaseRequest{Provider: p}); reason == "" && verifiedProvider(cfg, p) {
 				a.ProxyProviders = append(a.ProxyProviders, p)
 			}
 		}
+		a.Providers = a.ProxyProviders
 		proxy = len(a.ProxyProviders) > 0
+		if proxy {
+			a.USDVersion = protocol.USDVersion
+		} else {
+			a.Available = false
+			a.Reason = "no verified USD provider pricing"
+			a.Modes = nil
+		}
 	}
 	if proxy {
 		a.Modes = []string{protocol.ModeProxy, protocol.ModeChat}

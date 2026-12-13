@@ -17,6 +17,7 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/lender"
+	"github.com/agent-lend/agent-lend/internal/protocol"
 )
 
 // The control channel lets CLI commands (pair, revoke, status) reach the
@@ -87,16 +88,18 @@ type DaemonStatus struct {
 
 // LeaseSummary is one lease as the lender sees it.
 type LeaseSummary struct {
-	ID            string     `json:"id"`
-	Peer          string     `json:"peer"`
-	Agent         string     `json:"agent,omitempty"`
-	State         string     `json:"state"`
-	PauseCause    string     `json:"pause_cause,omitempty"`
-	UsedWeeklyPct float64    `json:"used_weekly_pct"`
-	WeeklyCapPct  float64    `json:"weekly_cap_pct,omitempty"`
-	UsedUSD       float64    `json:"used_usd"`
-	MaxUSD        float64    `json:"max_usd,omitempty"`
-	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+	Balance       protocol.Balance `json:"balance,omitzero"`
+	Provider      string           `json:"provider,omitempty"`
+	ID            string           `json:"id"`
+	Peer          string           `json:"peer"`
+	Agent         string           `json:"agent,omitempty"`
+	State         string           `json:"state"`
+	PauseCause    string           `json:"pause_cause,omitempty"`
+	UsedWeeklyPct float64          `json:"used_weekly_pct"`
+	WeeklyCapPct  float64          `json:"weekly_cap_pct,omitempty"`
+	UsedUSD       float64          `json:"used_usd"`
+	MaxUSD        float64          `json:"max_usd,omitempty"`
+	ExpiresAt     *time.Time       `json:"expires_at,omitempty"`
 }
 
 type controlInfo struct {

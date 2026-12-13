@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"io"
 	"math"
 	"net"
@@ -429,7 +428,12 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		agent = ad.Name()
 		var reason string
 		var resetsAt *time.Time
-		if lister, ok := ad.(adapters.ModelLister); ok {
+		if protocol.UsesUSD(agent, req.Mode) {
+			if agent == "opencode" {
+				req.Provider = strings.ToLower(canonicalOpenCodeProvider(policy.AllowedOpenCodeProviders, req.Provider))
+				leaseModel, reason = selectUSDModel(policy, req)
+			}
+		} else if lister, ok := ad.(adapters.ModelLister); ok {
 			leaseModel, reason, resetsAt = chooseLeaseModel(context.Background(), pc.daemon.quota, ad, lister, pc.daemon.cfg.AllowedModels, req.RequestedModel)
 		} else {
 			reason, resetsAt = adapterNoQuotaReason(context.Background(), pc.daemon.quota, ad, req.RequestedModel)
@@ -444,22 +448,12 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 			})
 			return
 		}
-		if agent == "opencode" {
-			req.Provider = canonicalOpenCodeProvider(policy.AllowedOpenCodeProviders, req.Provider)
-			if proxyMode {
-				if _, err := apiproxy.OpenCodeUpstream(req.Provider, policy.OpenCodeProviderEndpoints); err != nil {
-					_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
-						RequestID: req.RequestID,
-						Agent:     agent,
-						Approved:  false,
-						Reason:    err.Error() + " (or use --chat)",
-					})
-					return
-				}
-			}
-		}
 	}
 
+	if reason := financialProblem(agent, req, policy); reason != "" {
+		_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{RequestID: req.RequestID, Agent: agent, Reason: reason})
+		return
+	}
 	livePeer, peerOK := pc.daemon.lookupLivePeer(pc.peer.ID)
 	if !peerOK || livePeer.Revoked {
 		_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
@@ -470,9 +464,10 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		return
 	}
 
-	approved := pc.daemon.cfg.AutoApproveTrusted
+	manual := manualUSD(agent, req)
+	approved := !manual && pc.daemon.cfg.AutoApproveTrusted
 	autoApprovedByPolicy := false
-	if !approved && livePeer.AutoApprove.Allows(agent, ad != nil && ad.Experimental(), req.AllowRollover, dur, req.FiveHourPct, req.WeeklyPct, req.MaxUSD, req.MaxTurns) {
+	if !manual && !approved && livePeer.AutoApprove.Allows(agent, ad != nil && ad.Experimental(), req.AllowRollover, dur, req.FiveHourPct, req.WeeklyPct, req.MaxUSD, req.MaxTurns) {
 		approved = true
 		autoApprovedByPolicy = true
 	}
@@ -547,6 +542,7 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		WeeklyCapPct:   req.WeeklyPct,
 		FiveHourCapPct: req.FiveHourPct,
 		MaxUSD:         req.MaxUSD,
+		Budget:         req.Budget,
 		MaxTurns:       req.MaxTurns,
 		MaxTokens:      req.MaxTokens,
 		AllowRollover:  req.AllowRollover,
@@ -576,7 +572,7 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 	}
 
 	var resetsAt *time.Time
-	if !snap.SevenDayResetsAt.IsZero() {
+	if !protocol.UsesUSD(agent, req.Mode) && !snap.SevenDayResetsAt.IsZero() {
 		t := snap.SevenDayResetsAt
 		resetsAt = &t
 	}
@@ -586,6 +582,8 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		LeaseID:                rec.ID,
 		Agent:                  rec.Agent,
 		Approved:               true,
+		USDVersion:             req.USDVersion,
+		Budget:                 req.Budget,
 		GrantedDurationSeconds: int64(dur.Seconds()),
 		ExpiresAt:              rec.ExpiresAt,
 		ResetsAt:               resetsAt,
@@ -861,6 +859,9 @@ func (pc *peerConn) handleSessionClose(env protocol.Envelope) {
 }
 
 func buildApprovalPopup(peerName, agent string, experimental bool, req protocol.LeaseRequest, snap QuotaSnapshot, reading UsageReading, dur, timeout time.Duration) platform.ApprovalRequest {
+	if protocol.UsesUSD(agent, req.Mode) {
+		return financialPopup(peerName, agent, req, dur, timeout)
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Borrower: %s\n", peerName)
 	if agent == "" {
@@ -933,6 +934,9 @@ func proxyLeaseProblem(agent string, req protocol.LeaseRequest) string {
 	case "claude", "codex", "opencode":
 	default:
 		return agent + " can't be lent in proxy mode; use `agent-lend use " + agent + " --chat`"
+	}
+	if protocol.UsesUSD(agent, protocol.ModeProxy) {
+		return ""
 	}
 	if req.MaxUSD > 0 {
 		return "--usd caps aren't supported in proxy mode (use --5h, --weekly or --tokens)"

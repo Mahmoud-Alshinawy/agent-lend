@@ -237,7 +237,8 @@ func summarize(rec lender.LeaseRecord, names map[string]string) LeaseSummary {
 	if agent == "" {
 		agent = "claude"
 	}
-	return LeaseSummary{
+	return LeaseSummary{Balance: rec.Balance,
+		Provider:      rec.Provider,
 		ID:            rec.ID,
 		Peer:          peer,
 		Agent:         agent,

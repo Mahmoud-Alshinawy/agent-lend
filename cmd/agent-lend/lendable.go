@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
 
@@ -157,7 +158,11 @@ func (a *app) pickOpenCodeProvider(req *protocol.LeaseRequest, lendable lendable
 		if len(ag.Providers) == 0 {
 			return errors.New("opencode: " + reasonOr(ag.Reason, "lender hasn't shared any API keys"))
 		}
-		idx, err := a.pick("OpenCode provider:", "Pick a provider", ag.Providers, 0)
+		labels := make([]string, len(ag.Providers))
+		for i, p := range ag.Providers {
+			labels[i] = apiproxy.ProviderLabel(p)
+		}
+		idx, err := a.pick("OpenCode provider:", "Pick a provider", labels, 0)
 		if err != nil {
 			return err
 		}
@@ -206,6 +211,26 @@ func (a *app) prepareLeaseList(ctx context.Context, src lendableSource, lenderNa
 			return nil, err
 		}
 	}
+	if interactive && !agentSpecified {
+		if err := a.pickAgent(req, lendable); err != nil {
+			return nil, err
+		}
+		agentSpecified = true
+	}
+	if protocol.UsesUSD(req.Agent, req.Mode) {
+		ag, ok := lendable.find(req.Agent)
+		if !ok || ag.USDVersion != protocol.USDVersion {
+			return nil, errors.New("updated lender with USD budget enforcement required")
+		}
+		req.USDVersion = protocol.USDVersion
+		if req.Mode == protocol.ModeProxy && req.Agent == "opencode" {
+			for i := range lendable {
+				if lendable[i].Name == req.Agent {
+					lendable[i].Providers = ag.ProxyProviders
+				}
+			}
+		}
+	}
 	if interactive {
 		if err := a.pickLeaseRequestFrom(req, agentSpecified, lendable); err != nil {
 			return nil, err
@@ -224,6 +249,14 @@ func (a *app) prepareLeaseList(ctx context.Context, src lendableSource, lenderNa
 			return nil, errors.New("opencode: pass --provider (shared: " + strings.Join(ag.Providers, ", ") + ")")
 		}
 		req.Provider = matchProvider(ag.Providers, req.Provider)
+	}
+	if protocol.UsesUSD(req.Agent, req.Mode) {
+		if req.Budget == 0 {
+			return nil, errors.New(missingUSD)
+		}
+		if err := req.ValidateUSD(); err != nil {
+			return nil, err
+		}
 	}
 	return lendable, nil
 }

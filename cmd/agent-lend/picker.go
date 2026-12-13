@@ -11,7 +11,6 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/agent-lend/agent-lend/internal/adapters"
 	"github.com/agent-lend/agent-lend/internal/client"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
@@ -362,6 +361,9 @@ func formatBorrowedOption(l client.BorrowedLease, tag bool) string {
 		prefix = "[borrowed] "
 	}
 	var details []string
+	if l.Balance.Version != 0 {
+		details = append(details, client.USDStatus(l.Provider, l.Balance))
+	}
 	if until := strings.TrimSpace(untilText(l.ExpiresAt)); until != "" {
 		details = append(details, until)
 	}
@@ -394,7 +396,9 @@ func formatLentOption(l service.LeaseSummary, tag bool) string {
 	} else if l.UsedWeeklyPct > 0 {
 		details = append(details, fmt.Sprintf("wk %.1f%%", l.UsedWeeklyPct))
 	}
-	if l.MaxUSD > 0 {
+	if l.Balance.Version != 0 {
+		details = append(details, client.USDStatus(l.Provider, l.Balance), l.Balance.Source())
+	} else if l.MaxUSD > 0 {
 		details = append(details, fmt.Sprintf("$%.2f/$%.2f", l.UsedUSD, l.MaxUSD))
 	} else if l.UsedUSD > 0 {
 		details = append(details, fmt.Sprintf("$%.2f", l.UsedUSD))
@@ -482,6 +486,9 @@ func (a *app) pickLeaseRequestFrom(req *protocol.LeaseRequest, agentSpecified bo
 		}
 	}
 
+	if protocol.UsesUSD(agent, req.Mode) {
+		return a.pickUSD(req)
+	}
 	if agent == "agy" && req.RequestedModel == "" {
 		if err := a.pickAgyModel(req, lendable); err != nil {
 			return err
@@ -511,22 +518,7 @@ func (a *app) pickLeaseRequestFrom(req *protocol.LeaseRequest, agentSpecified bo
 		req.MaxHours = h
 	}
 
-	// Quota caps tailored to the chosen agent: a % of the agent's own
-	// windows where it reports them, otherwise a budget, token or turn cap.
-	if agentHasPercentWindows(agent) {
-		return a.pickPercentCaps(req)
-	}
-	return a.pickBudgetCap(req)
-}
-
-// agentHasPercentWindows reports whether the agent's quota comes in 5h and
-// weekly windows (claude, codex, agy) rather than as cost or tokens.
-func agentHasPercentWindows(agent string) bool {
-	if agent == "claude" {
-		return true
-	}
-	ad, ok := adapters.DefaultRegistry().Lookup(agent)
-	return ok && ad.Limits().HasPercentWindows()
+	return a.pickPercentCaps(req)
 }
 
 func (a *app) pickPercentCaps(req *protocol.LeaseRequest) error {
@@ -570,84 +562,6 @@ func (a *app) pickPercentCaps(req *protocol.LeaseRequest) error {
 			return err
 		}
 		req.WeeklyPct = pct
-	}
-	return nil
-}
-
-func (a *app) pickBudgetCap(req *protocol.LeaseRequest) error {
-	kind := 1 // proxy leases count tokens only
-	if req.Mode != protocol.ModeProxy {
-		var err error
-		kind, err = a.pick("Cap type:", "Pick cap type", []string{
-			"Budget (USD)",
-			"Tokens",
-			"Turns",
-		}, 0)
-		if err != nil {
-			return err
-		}
-	}
-	switch kind {
-	case 0:
-		usdPresets := []float64{2, 5, 10}
-		uIdx, err := a.pick("Budget cap (USD):", "Pick budget cap", []string{
-			"$2",
-			"$5",
-			"$10",
-			"Custom $...",
-		}, 0)
-		if err != nil {
-			return err
-		}
-		if uIdx < len(usdPresets) {
-			req.MaxUSD = usdPresets[uIdx]
-			return nil
-		}
-		usd, err := a.promptFloat("Budget cap in USD (e.g. 3.50)", 0, 10000, false)
-		if err != nil {
-			return err
-		}
-		req.MaxUSD = usd
-	case 1:
-		tokPresets := []int64{100_000, 500_000, 1_000_000}
-		tIdx, err := a.pick("Token cap:", "Pick token cap", []string{
-			"100k tokens",
-			"500k tokens",
-			"1M tokens",
-			"Custom tokens...",
-		}, 0)
-		if err != nil {
-			return err
-		}
-		if tIdx < len(tokPresets) {
-			req.MaxTokens = tokPresets[tIdx]
-			return nil
-		}
-		n, err := a.promptInt("Token cap (e.g. 250000)", 1, 1_000_000_000)
-		if err != nil {
-			return err
-		}
-		req.MaxTokens = n
-	default:
-		turnPresets := []int64{10, 25, 50}
-		tIdx, err := a.pick("Turn cap:", "Pick turn cap", []string{
-			"10 turns",
-			"25 turns",
-			"50 turns",
-			"Custom turns...",
-		}, 0)
-		if err != nil {
-			return err
-		}
-		if tIdx < len(turnPresets) {
-			req.MaxTurns = turnPresets[tIdx]
-			return nil
-		}
-		turns, err := a.promptInt("Turn cap (e.g. 15)", 1, 10000)
-		if err != nil {
-			return err
-		}
-		req.MaxTurns = turns
 	}
 	return nil
 }

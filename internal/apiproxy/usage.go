@@ -82,6 +82,8 @@ const maxEventBytes = 4 << 20
 // message_delta, Responses response.completed, Chat Completions' final
 // chunk) or from a plain JSON body. It never alters or holds back the stream.
 type UsageScanner struct {
+	onEvent  func([]byte)
+	dropped  bool
 	line     []byte
 	overflow bool
 	whole    []byte
@@ -103,6 +105,8 @@ func (s *UsageScanner) Write(p []byte) (int, error) {
 	if !s.sse {
 		if len(s.whole)+len(p) <= maxEventBytes {
 			s.whole = append(s.whole, p...)
+		} else {
+			s.dropped = true
 		}
 		return len(p), nil
 	}
@@ -125,6 +129,7 @@ func (s *UsageScanner) appendLine(p []byte) {
 	}
 	if len(s.line)+len(p) > maxEventBytes {
 		s.overflow = true
+		s.dropped = true
 		s.line = s.line[:0]
 		return
 	}
@@ -171,6 +176,10 @@ type usageFields struct {
 }
 
 func (s *UsageScanner) event(data []byte) {
+	if s.onEvent != nil {
+		s.onEvent(data)
+		return
+	}
 	if len(data) == 0 || data[0] != '{' {
 		return
 	}

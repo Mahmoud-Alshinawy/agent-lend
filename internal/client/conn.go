@@ -322,6 +322,11 @@ func (c *Conn) Authenticate(ctx context.Context, peerID, token string) (string, 
 // RequestLease asks the lender for a lease and waits for the lender's
 // decision, which may take as long as the lender's approval dialog.
 func (c *Conn) RequestLease(ctx context.Context, req protocol.LeaseRequest) (protocol.LeaseApproval, error) {
+	if protocol.UsesUSD(req.Agent, req.Mode) {
+		if err := req.ValidateUSD(); err != nil {
+			return protocol.LeaseApproval{}, err
+		}
+	}
 	if req.RequestID == "" {
 		req.RequestID = newID("req")
 	}
@@ -335,6 +340,10 @@ func (c *Conn) RequestLease(ctx context.Context, req protocol.LeaseRequest) (pro
 	}
 	if !resp.Approved {
 		return resp, fmt.Errorf("lease denied: %s", resp.Reason)
+	}
+	if protocol.UsesUSD(req.Agent, req.Mode) && (resp.USDVersion != protocol.USDVersion || resp.Budget != req.Budget || resp.Agent != req.Agent || (resp.Mode == protocol.ModeProxy) != (req.Mode == protocol.ModeProxy)) {
+		_ = c.ReleaseLease(ctx, resp.LeaseID, "USD enforcement unsupported", false)
+		return resp, fmt.Errorf("lender did not confirm the approved USD budget")
 	}
 	return resp, nil
 }

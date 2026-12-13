@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
@@ -123,6 +124,7 @@ type QuotaSnapshot struct {
 
 // LeaseCreateParams specifies parameters for creating a new active lease.
 type LeaseCreateParams struct {
+	Budget         apiproxy.USD
 	ID             string
 	PeerID         string
 	Agent          string
@@ -142,6 +144,7 @@ type LeaseCreateParams struct {
 // QuotaEngine enforces lender safety reserve, borrower 5h burst cap, borrower weekly % cap,
 // API-key USD fallback, concurrent lender+borrower attribution, and weekly epoch rollovers.
 type QuotaEngine struct {
+	usdBlocked bool
 	mu         sync.Mutex
 	store      *LeaseStore
 	reservePct int
@@ -250,6 +253,9 @@ func NewQuotaEngine(store *LeaseStore, reservePct int, opts ...QuotaOption) (*Qu
 		}
 		for i := range records {
 			rec := records[i]
+			if err := restoreUSD(&rec, e.now().UTC()); err != nil {
+				return nil, err
+			}
 			e.leases[rec.ID] = &rec
 			if !isClaudeLease(&rec) {
 				continue
@@ -322,7 +328,18 @@ func (e *QuotaEngine) CreateLease(p LeaseCreateParams) (LeaseRecord, error) {
 		UpdatedAt:         now,
 		ExpiresAt:         cloneTimePtr(p.ExpiresAt),
 	}
-	if isClaudeLease(rec) {
+	if e.leases[p.ID] != nil {
+		e.mu.Unlock()
+		return LeaseRecord{}, errors.New("lease already exists")
+	}
+	if p.Budget != 0 || protocol.UsesUSD(agent, p.Mode) {
+		if p.Budget < apiproxy.Cent || p.Budget%apiproxy.Cent != 0 || p.Budget.Float64() != p.MaxUSD || p.WeeklyCapPct != 0 || p.FiveHourCapPct != 0 || p.MaxTokens != 0 || p.MaxTurns != 0 || p.AllowRollover {
+			e.mu.Unlock()
+			return LeaseRecord{}, errors.New("invalid USD lease")
+		}
+		rec.Balance = protocol.Balance{Version: protocol.USDVersion, Limit: p.Budget}
+		rec.StopAtWeeklyReset = false
+	} else if isClaudeLease(rec) {
 		rec.LastPct = e.lastSevenDayPct
 		rec.LastResetsAt = e.lastSevenDayResetsAt
 		rec.FiveHourResetsAt = e.lastFiveHourResetsAt
@@ -343,6 +360,9 @@ func (e *QuotaEngine) CreateLease(p LeaseCreateParams) (LeaseRecord, error) {
 	e.leases[rec.ID] = rec
 	cp := *rec
 	err := e.persistLocked()
+	if err != nil {
+		delete(e.leases, rec.ID)
+	}
 	e.mu.Unlock()
 	return cp, err
 }
@@ -484,6 +504,10 @@ func (e *QuotaEngine) IngestStatusLine(leaseID, sessionID string, payload Status
 		return nil, ErrLeaseNotFound
 	}
 
+	if rec != nil && rec.Balance.Version != 0 {
+		e.mu.Unlock()
+		return nil, nil
+	}
 	// 1. Track per-session cost delta and accumulate unattributed borrower cost.
 	var deltaCost float64
 	if rec != nil && payload.Cost != nil && payload.Cost.TotalCostUSD >= 0 {
@@ -873,6 +897,12 @@ func (e *QuotaEngine) FormatStatusBar(leaseID string) string {
 	rec, ok := e.leases[leaseID]
 	if !ok {
 		return "[agent-lend] unknown lease"
+	}
+	if b := rec.Balance; b.Version != 0 {
+		if b.Exhausted() {
+			return exhaustedMessage(b)
+		}
+		return fmt.Sprintf("[agent-lend] %s · %s / %s · %s remaining", apiproxy.ProviderLabel(rec.Provider), b.Spent(), b.Limit, b.Available())
 	}
 	now := e.now().UTC()
 
