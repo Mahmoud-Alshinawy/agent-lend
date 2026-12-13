@@ -318,6 +318,7 @@ func cmdOpen(ctx context.Context, a *app, args []string) error {
 		if err != nil {
 			return err
 		}
+		active = chatLeases(active)
 		switch {
 		case len(active) == 0:
 			return fmt.Errorf("no active lease from %s; run `agent-lend use` first", env.peer.Name)
@@ -337,6 +338,9 @@ func cmdOpen(ctx context.Context, a *app, args []string) error {
 	}
 	// Re-attach to the lease's last session so its conversation carries on.
 	if l, ok, err := env.book.Find(id); err == nil && ok {
+		if l.IsProxy() {
+			return fmt.Errorf("native lease: resume with agent-lend use %s", sanitizeMenuText(l.EffectiveAgent()))
+		}
 		env.sessionID = l.SessionID
 	}
 	conn, err := client.Connect(ctx, env.peer, a.dialOptions(env.bcfg))

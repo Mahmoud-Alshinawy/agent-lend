@@ -11,7 +11,7 @@ const USDVersion = 1
 
 // UsesUSD selects financial admission independently of the agent's other modes.
 func UsesUSD(agent, mode string) bool {
-	return strings.EqualFold(strings.TrimSpace(agent), "opencode")
+	return strings.EqualFold(strings.TrimSpace(agent), "opencode") || (mode == ModeProxy && strings.EqualFold(strings.TrimSpace(agent), "agy"))
 }
 
 func (r LeaseRequest) ValidateUSD() error {

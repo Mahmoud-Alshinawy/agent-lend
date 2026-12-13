@@ -41,18 +41,18 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 	args, agentArgs, hasAgentArgs := splitAgentArgs(args)
 	fs := a.flags("use", "[agent] [prompt] [-- agent args...]")
 	sf := addSessionFlags(fs)
-	agentFlag := fs.String("agent", "", "agent to run: claude, codex, opencode, agy (experimental)")
+	agentFlag := fs.String("agent", "", "agent to run: claude, codex, opencode, agy (Gemini API, experimental with --chat)")
 	provider := fs.String("provider", "", "provider for opencode (must be in lender's allowed_opencode_providers)")
 	weekly := fs.Float64("weekly", 0, "cap on the lender's weekly quota, in percent")
 	fiveHour := fs.Float64("5h", 0, "cap on the lender's 5-hour quota, in percent")
-	rawUSD := fs.String("usd", "", "USD budget, required for new OpenCode leases (minimum $0.01; incompatible with --5h, --weekly, --tokens, --turns and --allow-rollover)")
+	rawUSD := fs.String("usd", "", "USD budget, required for OpenCode and native Antigravity (minimum $0.01; incompatible with --5h, --weekly, --tokens, --turns and --allow-rollover)")
 	turns := fs.Int64("turns", 0, "cap on total turns")
 	tokens := fs.Int64("tokens", 0, "cap on total input+output tokens")
 	hours := fs.Float64("hours", 0, "lease length in hours (default: the lender's default)")
 	rollover := fs.Bool("allow-rollover", false, "keep the lease across the lender's weekly reset")
 	private := fs.Bool("private", false, "ask the lender to keep the conversation only in the lease workspace")
 	forceNew := fs.Bool("new", false, "request a fresh lease instead of resuming an active one")
-	chat := fs.Bool("chat", false, "run the lender's agent headless in agent-lend's chat (the only mode for agy)")
+	chat := fs.Bool("chat", false, "run the lender's agent headless in agent-lend's chat (experimental for agy)")
 	bar := fs.Bool("bar", false, "always show agent-lend's bottom status bar")
 	noBar := fs.Bool("no-bar", false, "never show agent-lend's bottom status bar")
 
@@ -103,6 +103,10 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 		return usagef("use takes at most [agent] [prompt]")
 	}
 
+	agentName = canonicalAgent(agentName)
+	if agentName == "agy" && !*chat && *sf.exec != "" {
+		return usagef("use --chat for subscription chat or -- -p PROMPT for native Gemini API borrowing")
+	}
 	mode := protocol.ModeChat
 	if !*chat && *sf.exec == "" {
 		mode = protocol.ModeProxy
@@ -145,11 +149,9 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 	}
 
 	// Proxy mode is the default: the borrower's own agent CLI talks to the
-	// lender's account. --chat, one-shot prompts and agy use the chat.
+	// lender's account. --chat and one-shot prompts use the chat.
 	proxy := !*chat && *sf.exec == "" && (!agentSpecified || proxyCapable(agentName))
-	if agentSpecified && agentName == "agy" && !*chat {
-		fmt.Fprintln(a.err, "agy runs in chat mode (--chat).")
-	}
+
 	if !proxy && hasAgentArgs {
 		return usagef("arguments after -- go to the agent CLI, which only runs in proxy mode (without --chat or a prompt)")
 	}
@@ -183,10 +185,7 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 				WorkdirHint:    env.project,
 			},
 		})
-		if !errors.Is(err, errChatFallback) {
-			return err
-		}
-		agentName, agentSpecified = "agy", true
+		return err
 	}
 
 	if !wantsFresh {

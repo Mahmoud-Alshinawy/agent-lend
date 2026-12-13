@@ -138,9 +138,13 @@ func loadBorrower(p config.Paths) (config.BorrowerConfig, error) {
 }
 
 func cmdConfig(_ context.Context, a *app, args []string) error {
+	if len(args) > 0 && args[0] == "gemini" {
+		return cmdConfigGemini(a, args[1:])
+	}
 	fs := a.flags("config", "get|set <key> [value]")
 	fs.Usage = func() {
 		fmt.Fprintln(a.err, "Usage: agent-lend config get <key>")
+		fmt.Fprintln(a.err, "       agent-lend config gemini [--status|--remove]")
 		fmt.Fprintln(a.err, "       agent-lend config set <key> <value>")
 		fmt.Fprintln(a.err, "\nKeys:")
 		for _, k := range configKeys() {

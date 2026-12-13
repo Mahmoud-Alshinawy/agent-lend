@@ -28,9 +28,11 @@ type LaunchParams struct {
 	AgentArgs     []string
 	AllowedModels []string
 	// Model is the borrower's --model for the lease, if any.
-	Model   string
-	Cwd     string
-	BaseEnv []string
+	Model string
+	// LeaseModel is the approved default on resume, below explicit CLI choices.
+	LeaseModel string
+	Cwd        string
+	BaseEnv    []string
 	// StatusLine is the Claude status-line decision (Claude only).
 	StatusLine StatusLineDecision
 }
@@ -54,6 +56,8 @@ var ErrAgentNotInstalled = errors.New("agent CLI is not installed")
 // InstallHint is the install command for an agent CLI.
 func InstallHint(agent string) string {
 	switch agent {
+	case "agy":
+		return "https://antigravity.google/docs/install/?tab=cli"
 	case "claude":
 		return "npm install -g @anthropic-ai/claude-code   (or: curl -fsSL https://claude.ai/install.sh | bash)"
 	case "codex":
@@ -117,6 +121,8 @@ func BuildLaunch(p LaunchParams) (LaunchSpec, error) {
 	}
 
 	switch p.Agent {
+	case "agy":
+		return agyLaunch(path, p)
 	case "claude":
 		spec.Wire = apiproxy.WireAnthropic
 		add = append(add,

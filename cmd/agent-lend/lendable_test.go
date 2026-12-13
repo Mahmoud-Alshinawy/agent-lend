@@ -262,8 +262,8 @@ func TestUse_RefusesUnlendableAgentsBeforeApproval(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"use", "--agent", "agy", "--exec", "hi"}, "agy: lender hasn't enabled experimental agents"},
-		{[]string{"use", "agy", "hi"}, "agy: lender hasn't enabled experimental agents"},
+		{[]string{"use", "--chat", "--agent", "agy", "--exec", "hi"}, "agy: lender hasn't enabled experimental agents"},
+		{[]string{"use", "--chat", "agy", "hi"}, "agy: lender hasn't enabled experimental agents"},
 		{[]string{"request", "--agent", "codex", "--hours", "1"}, "codex: not installed on the lender"},
 		{[]string{"use", "--exec", "hi"}, "claude: not installed on the lender"},
 		{[]string{"use", "--agent", "opencode", "--provider", "anthropic", "--exec", "hi"}, `opencode: lender hasn't shared provider "anthropic" (shared: openai)`},

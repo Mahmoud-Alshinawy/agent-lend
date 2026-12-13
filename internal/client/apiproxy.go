@@ -136,6 +136,10 @@ func (p *APIProxy) refuse(w http.ResponseWriter, status int, msg string) {
 }
 
 func (p *APIProxy) authorized(r *http.Request) bool {
+	if p.opts.Wire == apiproxy.WireGemini {
+		keys := r.Header.Values("X-Goog-Api-Key")
+		return len(keys) == 1 && subtle.ConstantTimeCompare([]byte(keys[0]), []byte(p.secret)) == 1
+	}
 	cand := r.Header.Get("X-Api-Key")
 	if v := r.Header.Get("Authorization"); cand == "" && v != "" {
 		if f := strings.Fields(v); len(f) == 2 && strings.EqualFold(f[0], "Bearer") {
@@ -147,11 +151,11 @@ func (p *APIProxy) authorized(r *http.Request) bool {
 
 // ServeHTTP implements http.Handler.
 func (p *APIProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == StatusPath {
+	if p.opts.Wire != apiproxy.WireGemini && r.URL.Path == StatusPath {
 		p.serveStatus(w, r)
 		return
 	}
-	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && r.URL.Path == "/api/hello" {
+	if p.opts.Wire != apiproxy.WireGemini && (r.Method == http.MethodGet || r.Method == http.MethodHead) && r.URL.Path == "/api/hello" {
 		// Claude Code's connectivity check; nothing to forward.
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"message":"hello"}`)
@@ -160,6 +164,19 @@ func (p *APIProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !p.authorized(r) {
 		p.refuse(w, http.StatusUnauthorized, "agent-lend: this request didn't carry the run's proxy key (an apiKeyHelper, ANTHROPIC_API_KEY or provider key in your own config may be overriding it)")
 		return
+	}
+	if p.opts.Wire == apiproxy.WireGemini {
+		if _, err := apiproxy.GeminiUpstream().Match(r); err != nil {
+			p.refuse(w, 403, "Unsupported Gemini route or model. Choose Gemini 3.1 Flash-Lite, 3.6 Flash or 3.1 Pro.")
+			return
+		}
+		if b := p.opts.Board; b != nil {
+			st := b.Get()
+			if st.Balance.Exhausted() || st.Ended {
+				p.refuse(w, 403, "Gemini borrowing ended or budget exhausted")
+				return
+			}
+		}
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, apiproxy.MaxRequestBody+1))
 	if err != nil {
@@ -206,6 +223,9 @@ func (p *APIProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if p.opts.Wire == apiproxy.WireGemini && p.opts.Board != nil && resp.StatusCode == 200 {
+		p.opts.Board.update(func(st *ProxyStatus) { st.Routed = true })
+	}
 	p.relayResponse(w, resp)
 }
 

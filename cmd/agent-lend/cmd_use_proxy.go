@@ -28,7 +28,7 @@ func splitAgentArgs(args []string) (own, agent []string, found bool) {
 // proxyAgents are the agents whose real CLI runs on the borrower.
 func proxyCapable(agent string) bool {
 	switch agent {
-	case "claude", "codex", "opencode":
+	case "claude", "codex", "opencode", "agy":
 		return true
 	}
 	return false
@@ -96,10 +96,8 @@ func (a *app) useProxy(ctx context.Context, env sessionEnv, r proxyRun) error {
 		}
 		agent := canonicalAgent(req.Agent)
 		if !proxyCapable(agent) {
-			// agy (picked interactively) keeps the headless chat.
 			_ = conn.Close()
-			fmt.Fprintf(a.err, "%s runs in chat mode (--chat).\n", agent)
-			return errChatFallback
+			return errors.New("agent does not support native proxy mode")
 		}
 		if err := proxySupported(lendable, peer.Name, agent, req.Provider); err != nil {
 			_ = conn.Close()
@@ -115,6 +113,12 @@ func (a *app) useProxy(ctx context.Context, env sessionEnv, r proxyRun) error {
 			if _, err := client.FindAgentCLI(agent); err != nil {
 				_ = conn.Close()
 				return a.notInstalled(agent)
+			}
+		}
+		if agent == "agy" {
+			if err := a.prepareAgyProxy(ctx, &req, r.agentArgs); err != nil {
+				_ = conn.Close()
+				return err
 			}
 		}
 		a.waitingForApproval(req, peer.Name)
@@ -155,9 +159,6 @@ func (a *app) useProxy(ctx context.Context, env sessionEnv, r proxyRun) error {
 	defer func() { _ = conn.Close() }()
 	return a.runProxy(ctx, conn, env, lease, r)
 }
-
-// errChatFallback sends cmdUse back to the chat flow.
-var errChatFallback = errors.New("chat fallback")
 
 func (a *app) notInstalled(agent string) error {
 	fmt.Fprintf(a.err, "%s is not installed on this machine. Install it with:\n  %s\nor run the lender's copy headless with: agent-lend use %s --chat\n", agent, client.InstallHint(agent), agent)
@@ -266,6 +267,14 @@ func (a *app) runProxy(ctx context.Context, conn *client.Conn, env sessionEnv, l
 
 	wire := apiproxy.WireAnthropic
 	switch agent {
+	case "agy":
+		if st.Mode != protocol.ModeProxy || st.Provider != "gemini" {
+			return errors.New("expected native Gemini lease")
+		}
+		if err := client.CheckAgy(ctx); err != nil {
+			return err
+		}
+		wire = apiproxy.WireGemini
 	case "codex":
 		wire = apiproxy.WireCodex
 	case "opencode":
@@ -298,6 +307,7 @@ func (a *app) runProxy(ctx context.Context, conn *client.Conn, env sessionEnv, l
 		AgentArgs:     r.agentArgs,
 		AllowedModels: lease.AllowedModels,
 		Model:         r.req.RequestedModel,
+		LeaseModel:    lease.Model,
 		Cwd:           cwd,
 		BaseEnv:       os.Environ(),
 	}
@@ -383,7 +393,11 @@ func (a *app) printProxyBanner(lease client.BorrowedLease, st client.ProxyStatus
 	fmt.Fprintf(a.err, "\n%s %s from %s\n", client.Badge, agent, st.Lender)
 	fmt.Fprintf(a.err, "  %s\n", client.FormatStatusLine(st, time.Now()))
 	fmt.Fprintf(a.err, "  Your %s runs here; its API calls go through %s to %s's account.\n", agent, px.Addr(), st.Lender)
-	fmt.Fprintf(a.err, "  Your own %s login is not used. The lender sees prompts and replies, not your files.\n", agent)
+	if agent == "agy" {
+		fmt.Fprintln(a.err, "  Gemini Developer API billing. The lender sees prompts, replies and any file contents sent by tools.")
+	} else {
+		fmt.Fprintf(a.err, "  Your own %s login is not used. The lender sees prompts and replies, not your files.\n", agent)
+	}
 	switch {
 	case spec.NativeStatus && !bar:
 		fmt.Fprintf(a.err, "  Quota shows in %s's status line.\n", agent)

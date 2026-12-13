@@ -24,6 +24,9 @@ func USDStatus(provider string, b protocol.Balance) string {
 }
 
 func usdBar(st ProxyStatus, cols int) string {
+	if label := st.geminiState(); label != "" {
+		return barText(label, cols)
+	}
 	b := st.Balance
 	text := Badge + " · " + USDStatus(st.Provider, b)
 	if utf8.RuneCountInString(text) >= cols {
@@ -32,8 +35,14 @@ func usdBar(st ProxyStatus, cols int) string {
 			left = "BUDGET EXHAUSTED"
 		}
 		text = "◈ " + CleanText(apiproxy.ProviderLabel(st.Provider), 40) + " · " + left
+		if st.Agent == "agy" {
+			text = Badge + " · Gemini · " + left
+		}
 		if utf8.RuneCountInString(text) >= cols {
 			text = left
+			if st.Agent == "agy" {
+				text = Badge + " · " + left
+			}
 		}
 	}
 	// Approved budgets are whole cents, so dividing before multiplying is exact.

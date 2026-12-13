@@ -75,7 +75,7 @@ type command struct {
 func commands() []command {
 	return []command{
 		{name: "init", group: "Setup", summary: "Quick setup wizard for this machine", run: cmdInit},
-		{name: "config", group: "Setup", args: "get|set <key> [value]", summary: "Read or change a setting", run: cmdConfig},
+		{name: "config", group: "Setup", args: "get|set <key> [value] | gemini [--status|--remove]", summary: "Read or change a setting", run: cmdConfig},
 		{name: "doctor", group: "Setup", summary: "Check this machine for problems", run: cmdDoctor},
 		{name: "service", group: "Setup", args: "install|uninstall|status", summary: "Manage the auto-start lender daemon", run: cmdService},
 

@@ -15,8 +15,10 @@ import (
 )
 
 func (p *apiProxy) usdBiller(rec LeaseRecord) (apiproxy.USDBiller, apiproxy.CountTokensFunc, error) {
-	key := apiproxy.USDKey{Agent: rec.Agent,
-		Mode: rec.Mode, Provider: strings.ToLower(rec.Provider)}
+	key := apiproxy.USDKey{Agent: rec.Agent, Mode: rec.Mode, Provider: strings.ToLower(rec.Provider)}
+	if key == (apiproxy.USDKey{Agent: "agy", Mode: protocol.ModeProxy, Provider: "gemini"}) {
+		return apiproxy.GeminiBiller{}, nil, nil
+	}
 	if key.Agent != "opencode" {
 		return nil, nil, apiproxy.ErrPricing
 	}
@@ -76,7 +78,14 @@ func (p *apiProxy) serveUSD(ctx context.Context, stream net.Conn, r LeaseRecord,
 		}
 	}
 	credCtx, cancel := context.WithTimeout(ctx, proxyCredsTimeout)
-	cr, err := p.creds.get(credCtx, up)
+	var cr upstreamCreds
+	if up.Wire == apiproxy.WireGemini {
+		var key string
+		key, err = p.d.paths.GeminiKey()
+		cr = upstreamCreds{headers: map[string]string{"X-Goog-Api-Key": key}, secrets: []string{key}}
+	} else {
+		cr, err = p.creds.get(credCtx, up)
+	}
 	cancel()
 	if err != nil {
 		reject(503, "lender authentication unavailable")
@@ -106,7 +115,11 @@ func (p *apiProxy) serveUSD(ctx context.Context, stream net.Conn, r LeaseRecord,
 	}
 	// Rebuild headers to exclude borrower-controlled billing, beta, auth and
 	// retry options. Never automatically replay a potentially billable POST.
-	out, err := http.NewRequestWithContext(ctx, rt.Method, up.Target(rt, "").String(), bytes.NewReader(body))
+	query := ""
+	if up.Wire == apiproxy.WireGemini {
+		query = "alt=sse"
+	}
+	out, err := http.NewRequestWithContext(ctx, rt.Method, up.Target(rt, query).String(), bytes.NewReader(body))
 	if err != nil || ctx.Err() != nil {
 		usage = &apiproxy.USDUsage{}
 		reject(400, "request cancelled before dispatch")
@@ -131,7 +144,11 @@ func (p *apiProxy) serveUSD(ctx context.Context, stream net.Conn, r LeaseRecord,
 		return
 	}
 	// Do not relay provider account identifiers, diagnostics or redirect URLs.
-	resp.Header = http.Header{"Content-Type": {resp.Header.Get("Content-Type")}}
+	contentType := resp.Header.Get("Content-Type")
+	if up.Wire == apiproxy.WireGemini {
+		contentType = "text/event-stream"
+	}
+	resp.Header = http.Header{"Content-Type": {contentType}}
 	if plan == nil {
 		p.relay(ctx, stream, resp, cr.secrets)
 		return

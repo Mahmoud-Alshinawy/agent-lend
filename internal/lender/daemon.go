@@ -228,7 +228,8 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 	catalogCtx, catalogCancel := context.WithCancel(context.Background())
 	d.catalogCancel = catalogCancel
 	d.agentCatalog = newAgentCatalog(catalogCtx, func(ctx context.Context) []AgentDetection {
-		return detectAgents(ctx, d.adapters, d.launcher.DetectClaude)
+		cfg := d.policyConfig()
+		return detectAgents(ctx, d.adapters, d.launcher.DetectClaude, !cfg.AllowExperimentalAgents && geminiAvailable(d.paths, cfg))
 	})
 
 	convs, err := loadConversationStore(paths.DataDir)

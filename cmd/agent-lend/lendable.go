@@ -113,6 +113,9 @@ func agentLabel(ag protocol.LendableAgent) string {
 	if !ag.Available {
 		return ag.Name + ": " + ag.Reason
 	}
+	if ag.Name == "agy" && !ag.Experimental {
+		return "Antigravity · Gemini Developer API"
+	}
 	if ag.Experimental {
 		return ag.Name + " (experimental)"
 	}
@@ -203,6 +206,13 @@ func (a *app) prepareLeaseList(ctx context.Context, src lendableSource, lenderNa
 	if err != nil {
 		return nil, err
 	}
+	if lendable != nil {
+		lendable = append(lendableAgents{}, lendable...)
+	}
+	agyMode(lendable, req.Mode)
+	if req.Mode == protocol.ModeProxy {
+		orderGeminiPicker(lendable)
+	}
 	if lendable != nil && !lendable.anyAvailable() {
 		return nil, lendable.nothingToLend(lenderName)
 	}
@@ -223,6 +233,12 @@ func (a *app) prepareLeaseList(ctx context.Context, src lendableSource, lenderNa
 			return nil, errors.New("updated lender with USD budget enforcement required")
 		}
 		req.USDVersion = protocol.USDVersion
+		if req.Agent == "agy" {
+			if err := prepareGeminiProvider(req); err != nil {
+				return nil, err
+			}
+			fmt.Fprintln(a.err, "Antigravity · Gemini Developer API billing (paid by the lender)")
+		}
 		if req.Mode == protocol.ModeProxy && req.Agent == "opencode" {
 			for i := range lendable {
 				if lendable[i].Name == req.Agent {

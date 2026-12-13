@@ -17,6 +17,7 @@ const Badge = "◈ BORROWED"
 // ProxyStatus is what the borrower knows about a proxy lease, built only
 // from the lender's lease messages.
 type ProxyStatus struct {
+	Routed   bool             `json:"routed,omitempty"`
 	Balance  protocol.Balance `json:"balance,omitzero"`
 	Provider string           `json:"provider,omitempty"`
 	Mode     string           `json:"mode,omitempty"`
@@ -181,6 +182,9 @@ func clock(t, now time.Time) string {
 // the bottom bar: "◈ BORROWED from <lender> · 5h 42% · cap 10% · resets 14:30".
 func FormatStatusLine(st ProxyStatus, now time.Time) string {
 	if st.Balance.Version != 0 {
+		if label := st.geminiState(); label != "" {
+			return label
+		}
 		return Badge + " · " + USDStatus(st.Provider, st.Balance)
 	}
 	parts := []string{Badge}
@@ -214,6 +218,9 @@ func FormatStatusLine(st ProxyStatus, now time.Time) string {
 // FormatTitle renders the window title: "◈ BORROWED · <agent> · 5h 42%".
 func FormatTitle(st ProxyStatus, child string) string {
 	if st.Balance.Version != 0 {
+		if label := st.geminiState(); label != "" {
+			return label
+		}
 		return Badge + " · " + USDStatus(st.Provider, st.Balance)
 	}
 	parts := []string{Badge}
@@ -230,4 +237,17 @@ func FormatTitle(st ProxyStatus, child string) string {
 		parts = append(parts, c)
 	}
 	return strings.Join(parts, " · ")
+}
+
+func (st ProxyStatus) geminiState() string {
+	if st.Agent != "agy" || st.Balance.Exhausted() {
+		return ""
+	}
+	if st.Ended {
+		return Badge + " · Gemini · DISCONNECTED"
+	}
+	if !st.Routed {
+		return Badge + " · Gemini · CONNECTING"
+	}
+	return ""
 }

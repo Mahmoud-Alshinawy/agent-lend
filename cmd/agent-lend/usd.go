@@ -12,7 +12,7 @@ import (
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
 
-const missingUSD = "OpenCode requires --usd (minimum $0.01), e.g. agent-lend borrow opencode --provider deepseek --usd 5"
+const missingUSD = "OpenCode or native Antigravity requires --usd (minimum $0.01), e.g. agent-lend borrow agy --usd 2"
 
 func parseLeaseUSD(agent, mode, raw string, explicit map[string]bool) (float64, apiproxy.USD, error) {
 	if protocol.UsesUSD(agent, mode) {

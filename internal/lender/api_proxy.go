@@ -100,12 +100,12 @@ func newAPIProxy(d *Daemon, rt http.RoundTripper) *apiProxy {
 	}
 }
 
-func (p *apiProxy) lease(id string) *proxyLease {
+func (p *apiProxy) lease(id string, limit int) *proxyLease {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	pl := p.leases[id]
 	if pl == nil {
-		pl = &proxyLease{sem: make(chan struct{}, apiproxy.MaxInFlight), active: map[*proxyCall]struct{}{}}
+		pl = &proxyLease{sem: make(chan struct{}, limit), active: map[*proxyCall]struct{}{}}
 		p.leases[id] = pl
 	}
 	return pl
@@ -136,6 +136,8 @@ func (p *apiProxy) upstreamFor(rec LeaseRecord) (apiproxy.Upstream, error) {
 		return apiproxy.ClaudeUpstream(), nil
 	case "codex":
 		return apiproxy.CodexUpstream(), nil
+	case "agy":
+		return apiproxy.GeminiUpstream(), nil
 	case "opencode":
 		return apiproxy.OpenCodeUpstream(rec.Provider, nil)
 	}
@@ -213,6 +215,9 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID, local
 		refuse(refusal{status: 403, kind: apiproxy.RefusalForbidden, message: "not authorized for this lease"})
 		return
 	}
+	if rec.Agent == "agy" {
+		wire = apiproxy.WireGemini
+	}
 	if rec.Balance.Exhausted() {
 		refuse(refusal{status: 402, kind: apiproxy.RefusalEnded, message: exhaustedMessage(rec.Balance)})
 		return
@@ -223,7 +228,13 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID, local
 	}
 	// Admit before reading the body, so one lease can't fill the lender's
 	// memory with bodies.
-	pl := p.lease(leaseID)
+	limit := apiproxy.MaxInFlight
+	// Avoid a background title request competing with generation for a
+	// small lease's one affordable full-context hold.
+	if rec.Agent == "agy" {
+		limit = 1
+	}
+	pl := p.lease(leaseID, limit)
 	p.mu.Lock()
 	if pl.admitted >= apiproxy.MaxQueued {
 		p.mu.Unlock()
@@ -271,7 +282,11 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID, local
 	if rt.Model {
 		// One strict parse: the model checked is the model forwarded, and
 		// only the re-encoded body goes upstream.
-		model, body, err = apiproxy.PrepareBody(up.Wire, body, p.creds.identity(), true)
+		if up.Wire == apiproxy.WireGemini {
+			model = apiproxy.GeminiModel(rt.Path) // strict body validation in GeminiBiller
+		} else {
+			model, body, err = apiproxy.PrepareBody(up.Wire, body, p.creds.identity(), true)
+		}
 		if err != nil {
 			refuse(refusal{status: http.StatusBadRequest, kind: apiproxy.RefusalModel, message: "agent-lend: " + err.Error()})
 			return
@@ -306,7 +321,7 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID, local
 	case pl.sem <- struct{}{}:
 		timer.Stop()
 	case <-timer.C:
-		refuse(refusal{status: http.StatusTooManyRequests, kind: apiproxy.RefusalBusy, message: fmt.Sprintf("agent-lend: %d requests are already in flight on this lease; try again", apiproxy.MaxInFlight)})
+		refuse(refusal{status: http.StatusTooManyRequests, kind: apiproxy.RefusalBusy, message: fmt.Sprintf("agent-lend: in-flight request limit reached (%d); try again", limit)})
 		return
 	case <-ctx.Done():
 		return

@@ -413,6 +413,12 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 			})
 			return
 		}
+	} else if agent == "agy" && proxyMode {
+		if err := pc.daemon.geminiLease(req); err != nil {
+			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{RequestID: req.RequestID, Agent: agent, Reason: err.Error()})
+			return
+		}
+		leaseModel = req.RequestedModel
 	} else {
 		var err error
 		ad, err = validateAdapterLeaseRequest(context.Background(), pc.daemon.adapters, policy, req)
@@ -931,7 +937,7 @@ func leaseMode(proxy bool) string {
 // proxyLeaseProblem refuses proxy-mode requests the proxy can't honour.
 func proxyLeaseProblem(agent string, req protocol.LeaseRequest) string {
 	switch agent {
-	case "claude", "codex", "opencode":
+	case "claude", "codex", "opencode", "agy":
 	default:
 		return agent + " can't be lent in proxy mode; use `agent-lend use " + agent + " --chat`"
 	}

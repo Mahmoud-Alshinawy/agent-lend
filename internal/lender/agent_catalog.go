@@ -207,13 +207,16 @@ func nonEmpty(s, fallback string) string {
 }
 
 // detectAgents runs every agent's detection in parallel.
-func detectAgents(ctx context.Context, reg *adapters.Registry, claude func() adapters.DetectResult) []AgentDetection {
+func detectAgents(ctx context.Context, reg *adapters.Registry, claude func() adapters.DetectResult, skipAgy bool) []AgentDetection {
 	ads := reg.All()
 	out := make([]AgentDetection, 1+len(ads))
 	out[0] = AgentDetection{Name: "claude", Limits: claudeLimits, Result: claude()}
 	var wg sync.WaitGroup
 	for i, ad := range ads {
 		out[i+1] = AgentDetection{Name: ad.Name(), Experimental: ad.Experimental(), Limits: ad.Limits()}
+		if skipAgy && ad.Name() == "agy" {
+			continue
+		}
 		wg.Add(1)
 		go func(i int, ad adapters.Adapter) {
 			defer wg.Done()
@@ -326,7 +329,8 @@ func (d *Daemon) LendableAgents(ctx context.Context, refresh bool) ([]AgentAvail
 	if err != nil {
 		return nil, err
 	}
-	return BuildAgentAvailability(dets, d.policyConfig()), nil
+	cfg := d.policyConfig()
+	return withGemini(BuildAgentAvailability(dets, cfg), d.paths, cfg), nil
 }
 
 // DetectLendableAgents runs detection once without a daemon, for doctor when
@@ -338,7 +342,8 @@ func DetectLendableAgents(ctx context.Context, cfg config.LenderConfig) []AgentA
 	l := &Launcher{cfg: cfg, runner: ExecRunner{}}
 	ctx, cancel := context.WithTimeout(ctx, agentDetectTimeout)
 	defer cancel()
-	return BuildAgentAvailability(detectAgents(ctx, buildAdapterRegistry(cfg), l.DetectClaude), cfg)
+	paths, _ := config.ResolvePaths()
+	return withGemini(BuildAgentAvailability(detectAgents(ctx, buildAdapterRegistry(cfg), l.DetectClaude, !cfg.AllowExperimentalAgents && geminiAvailable(paths, cfg)), cfg), paths, cfg)
 }
 
 // policyConfig returns the daemon's config with the lending policy
@@ -392,7 +397,7 @@ func (pc *peerConn) handleAgentsList(env protocol.Envelope) {
 
 // setLendModes advertises the modes an available agent can be lent in.
 // Proxy mode covers claude, codex and OpenCode providers with a known
-// endpoint; agy has no supported endpoint override and stays chat-only.
+// endpoint. withGemini adds native agy separately from subscription detection.
 func setLendModes(a *protocol.LendableAgent, cfg config.LenderConfig) {
 	if !a.Available {
 		return

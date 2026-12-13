@@ -45,6 +45,9 @@ func manualUSD(agent string, req protocol.LeaseRequest) bool {
 }
 
 func financialPopup(peer, agent string, req protocol.LeaseRequest, dur, timeout time.Duration) platform.ApprovalRequest {
+	if agent == "agy" {
+		agent = "Antigravity (Gemini Developer API billing)"
+	}
 	if agent == "opencode" {
 		agent = "OpenCode"
 	}

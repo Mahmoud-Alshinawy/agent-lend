@@ -158,6 +158,9 @@ func (u Upstream) Match(r *http.Request) (Route, error) {
 		return Route{}, ErrPath
 	}
 	p := r.URL.Path
+	if u.Wire == WireGemini && r.URL.RawQuery != "alt=sse" {
+		return Route{}, ErrPath
+	}
 	raw := r.URL.EscapedPath()
 	if r.RequestURI != "" {
 		raw, _, _ = strings.Cut(r.RequestURI, "?")
@@ -299,6 +302,8 @@ func HeaderNames(h http.Header) []string {
 func ErrorBody(w Wire, status int, message string) []byte {
 	var b []byte
 	switch w {
+	case WireGemini:
+		return geminiError(status, message)
 	case WireAnthropic:
 		b, _ = json.Marshal(map[string]any{"type": "error", "error": map[string]any{"type": anthropicErrorType(status), "message": message}})
 	default:

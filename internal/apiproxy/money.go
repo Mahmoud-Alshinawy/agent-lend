@@ -90,6 +90,8 @@ type USDScanner interface {
 
 func ProviderLabel(p string) string {
 	switch strings.ToLower(p) {
+	case "gemini":
+		return "Gemini"
 	case "deepseek":
 		return "DeepSeek"
 	case "openrouter":
