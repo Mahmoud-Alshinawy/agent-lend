@@ -366,7 +366,14 @@ func (d *Daemon) LendableAgents(ctx context.Context, refresh bool) ([]AgentAvail
 		return nil, err
 	}
 	cfg := d.policyConfig()
-	return withGemini(BuildAgentAvailability(dets, cfg), d.paths, cfg), nil
+	list := withGemini(BuildAgentAvailability(dets, cfg), d.paths, cfg)
+	// Window availability changes independently of cached binary detection.
+	for i := range list {
+		if list[i].Name == "codex" && list[i].Available {
+			list[i].CodexFiveHour = d.quota.FreshReading("codex").FiveHour != nil
+		}
+	}
+	return list, nil
 }
 
 // DetectLendableAgents runs detection once without a daemon, for doctor when

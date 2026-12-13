@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agent-lend/agent-lend/internal/adapters"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/platform"
 	"github.com/agent-lend/agent-lend/internal/protocol"
@@ -72,6 +73,7 @@ func (s *syncBuffer) String() string {
 }
 
 type harnessOpts struct {
+	adapters *adapters.Registry
 	cfg      func(*config.LenderConfig)
 	fc       *fakeClaude
 	clock    *testClock
@@ -141,6 +143,7 @@ func newChatHarness(t *testing.T, o harnessOpts) *chatHarness {
 		o.cfg(&cfg)
 	}
 	d, err := NewDaemon(DaemonOptions{
+		Adapters: o.adapters,
 		Config:   cfg,
 		Paths:    h.paths,
 		Platform: h.plat,

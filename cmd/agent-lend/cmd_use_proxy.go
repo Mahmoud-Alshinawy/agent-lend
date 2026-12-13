@@ -405,6 +405,9 @@ func (a *app) printProxyBanner(lease client.BorrowedLease, st client.ProxyStatus
 	} else {
 		fmt.Fprintf(a.err, "  Your own %s login is not used. The lender sees prompts and replies, not your files.\n", agent)
 	}
+	if agent == "claude" || agent == "codex" {
+		fmt.Fprintln(a.err, "  Lease percentages are estimates. Concurrent use of the lender's account can count toward your cap.")
+	}
 	switch {
 	case spec.NativeStatus && !bar:
 		fmt.Fprintf(a.err, "  Quota shows in %s's status line.\n", agent)

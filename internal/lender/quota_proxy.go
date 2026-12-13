@@ -7,6 +7,8 @@ import (
 	"github.com/agent-lend/agent-lend/internal/apiproxy"
 )
 
+const codexWeeklyOnlyHint = "Codex reported weekly usage but no current 5-hour quota. Request a new lease with --weekly and no --5h."
+
 // proxyUsage is what one proxied response told us.
 type proxyUsage struct {
 	generation bool
@@ -47,20 +49,29 @@ func (e *QuotaEngine) ingestProxy(leaseID string, u proxyUsage) ([]QuotaTransiti
 	u.windows.FiveHour = valid(u.windows.FiveHour, rec.FiveHourResetsAt)
 	u.windows.SevenDay = valid(u.windows.SevenDay, rec.LastResetsAt)
 	if u.generation {
-		// Codex plans with only a weekly window can still be lent without a 5h cap.
-		weeklyOnly := rec.Agent == "codex" && u.windows.SevenDay != nil && rec.FiveHourCapPct == 0 && rec.FiveHourResetsAt.IsZero()
-		if u.windows.FiveHour == nil && !weeklyOnly && rec.MissingFiveHour < 2 {
+		if u.windows.FiveHour == nil && rec.MissingFiveHour < 2 {
 			rec.MissingFiveHour++
 		}
 		if rec.WeeklyCapPct > 0 && u.windows.SevenDay == nil && rec.MissingWeekly < 2 {
 			rec.MissingWeekly++
 		}
 	}
+	// A weekly reading can also recover a weekly-only Codex lease after a
+	// partial response. Never clear an explicit cap or ignore a known live
+	// 5h reserve window, even if its provider omitted the reset timestamp.
+	weeklyOnly := rec.Agent == "codex" && u.windows.SevenDay != nil
+	if ws := e.agentWindows["codex"]; weeklyOnly && ws != nil {
+		if ws.lastFiveHourResetsAt.IsZero() {
+			weeklyOnly = ws.fiveHourObservedAt.IsZero() || now.Sub(ws.fiveHourObservedAt) > freshReadingAge
+		} else {
+			weeklyOnly = !ws.lastFiveHourResetsAt.After(now)
+		}
+	}
 	for _, l := range e.leases {
 		if l.IsTerminal() || leaseAgent(l) != leaseAgent(rec) {
 			continue
 		}
-		if u.windows.FiveHour != nil {
+		if u.windows.FiveHour != nil || (weeklyOnly && l.FiveHourCapPct == 0 && !l.FiveHourResetsAt.After(now)) {
 			l.MissingFiveHour = 0
 		}
 		if u.windows.SevenDay != nil {
@@ -119,6 +130,9 @@ func (e *QuotaEngine) proxyQuotaProblem(r LeaseRecord) string {
 	var window string
 	switch {
 	case r.MissingFiveHour >= 2 || r.MissingFiveHour > 0 && current.FiveHour == nil:
+		if r.Agent == "codex" && r.FiveHourCapPct > 0 && current.FiveHour == nil && current.SevenDay != nil {
+			return codexWeeklyOnlyHint
+		}
 		window = "5-hour"
 	case r.MissingWeekly >= 2 || r.MissingWeekly > 0 && current.SevenDay == nil:
 		window = "weekly"

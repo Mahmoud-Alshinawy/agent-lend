@@ -101,7 +101,7 @@ func (a *app) pickRawSome(t client.Terminal, header string, options []string, di
 		move(1)
 	}
 
-	hint := "↑/↓ move, Enter select, q cancel"
+	hint := "↑/↓ or 1-9 move, Enter select, q cancel"
 	title := strings.TrimSuffix(sanitizeMenuText(header), ":")
 	if title == "" {
 		title = "Select"
@@ -149,124 +149,46 @@ func (a *app) pickRawSome(t client.Terminal, header string, options []string, di
 		}
 	}
 
-	readDone := make(chan struct{})
-	defer close(readDone)
-	keys := make(chan []byte, 4)
-	go func() {
-		buf := make([]byte, 16)
-		for {
-			n, rerr := t.Read(buf)
-			if n > 0 {
-				cp := append([]byte(nil), buf[:n]...)
-				select {
-				case keys <- cp:
-				case <-readDone:
-					return
-				case <-ctx.Done():
-					return
-				}
-			}
-			if rerr != nil {
-				close(keys)
-				return
-			}
-		}
-	}()
-
+	read, err := newMenuReader(t)
+	if err != nil {
+		return -1, err
+	}
 	render()
 	for {
-		select {
-		case <-ctx.Done():
+		key, err := read(ctx)
+		if err != nil {
 			clearMenu("")
-			return -1, ctx.Err()
-		case data, ok := <-keys:
-			if !ok {
+			if errors.Is(err, io.EOF) || (errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil) {
+				return -1, errPickCancelled
+			}
+			return -1, err
+		}
+		switch key {
+		case "\r", "\n":
+			if destructive && cursor == len(clean) {
 				clearMenu("")
 				return -1, errPickCancelled
 			}
-			for len(data) > 0 {
-				var key string
-				key, data = consumeKey(data)
-				switch key {
-				case "\r", "\n":
-					if destructive && cursor == len(clean) {
-						clearMenu("")
-						return -1, errPickCancelled
-					}
-					clearMenu(clean[cursor])
-					return cursor, nil
-				case "\x03", "\x04", "q", "Q", "esc":
-					clearMenu("")
-					return -1, errPickCancelled
-				case "up", "k", "K":
-					move(-1)
+			clearMenu(clean[cursor])
+			return cursor, nil
+		case "\x03", "\x04", "q", "Q", "esc":
+			clearMenu("")
+			return -1, errPickCancelled
+		case "up", "k", "K":
+			move(-1)
+			render()
+		case "down", "j", "J":
+			move(1)
+			render()
+		default:
+			if len(key) == 1 && key[0] >= '1' && key[0] <= '9' {
+				idx := int(key[0] - '1')
+				if idx < len(clean) && !isDisabled(disabled, idx) {
+					cursor = idx
 					render()
-				case "down", "j", "J":
-					move(1)
-					render()
-				default:
-					if len(key) == 1 && key[0] >= '1' && key[0] <= '9' {
-						idx := int(key[0] - '1')
-						if idx < len(clean) && !isDisabled(disabled, idx) {
-							if destructive {
-								cursor = idx
-								render()
-							} else {
-								clearMenu(clean[idx])
-								return idx, nil
-							}
-						}
-					}
 				}
 			}
 		}
-	}
-}
-
-// consumeKey parses one keystroke or escape sequence from raw terminal input.
-func consumeKey(data []byte) (string, []byte) {
-	if len(data) == 0 {
-		return "", nil
-	}
-	if data[0] != 0x1b {
-		return string(data[:1]), data[1:]
-	}
-	if len(data) == 1 {
-		return "esc", nil
-	}
-	switch data[1] {
-	case '[':
-		end := 2
-		for end < len(data) && (data[end] < 0x40 || data[end] > 0x7e) {
-			end++
-		}
-		if end >= len(data) {
-			return "", nil
-		}
-		final := data[end]
-		rest := data[end+1:]
-		if end == 2 {
-			switch final {
-			case 'A':
-				return "up", rest
-			case 'B':
-				return "down", rest
-			}
-		}
-		return "", rest
-	case 'O':
-		if len(data) < 3 {
-			return "", nil
-		}
-		switch data[2] {
-		case 'A':
-			return "up", data[3:]
-		case 'B':
-			return "down", data[3:]
-		}
-		return "", data[3:]
-	default:
-		return "", data[2:]
 	}
 }
 
@@ -391,7 +313,10 @@ func formatLentOption(l service.LeaseSummary, tag bool) string {
 	if state != "" {
 		details = append(details, state)
 	}
-	if l.FiveHourCapPct > 0 || l.UsedFiveHourPct > 0 || l.Proxy {
+	if l.Proxy && (l.UsedFiveHourPct > 0 || l.UsedWeeklyPct > 0) {
+		details = append(details, "estimated usage")
+	}
+	if l.FiveHourCapPct > 0 || l.UsedFiveHourPct > 0 || l.FiveHourKnown || (l.Proxy && agent == "claude") {
 		details = append(details, client.LeaseWindowText("5h", l.UsedFiveHourPct, l.FiveHourCapPct, !l.Proxy || l.FiveHourKnown || l.UsedFiveHourPct > 0))
 	}
 	if l.WeeklyCapPct > 0 || l.UsedWeeklyPct > 0 || l.WeeklyKnown {
@@ -524,10 +449,18 @@ func (a *app) pickLeaseRequestFrom(req *protocol.LeaseRequest, agentSpecified bo
 		req.MaxHours = h
 	}
 
-	return a.pickPercentCaps(req)
+	ag, _ := lendable.find(agent)
+	if agent == "codex" && req.Mode == protocol.ModeProxy && !ag.CodexFiveHour {
+		fmt.Fprintln(a.err, "No confirmed Codex 5-hour reading. Choose a weekly cap for this lease.")
+		return a.pickWeeklyCap(req, true)
+	}
+	if err := a.pickFiveHourCap(req); err != nil {
+		return err
+	}
+	return a.pickWeeklyCap(req, false)
 }
 
-func (a *app) pickPercentCaps(req *protocol.LeaseRequest) error {
+func (a *app) pickFiveHourCap(req *protocol.LeaseRequest) error {
 	fivePresets := []float64{10, 20, 30, 0}
 	fIdx, err := a.pick("Usage cap (% of 5h window):", "Pick 5-hour cap", []string{
 		"10%",
@@ -549,14 +482,16 @@ func (a *app) pickPercentCaps(req *protocol.LeaseRequest) error {
 		req.FiveHourPct = pct
 	}
 
+	return nil
+}
+
+func (a *app) pickWeeklyCap(req *protocol.LeaseRequest, required bool) error {
 	weekPresets := []float64{0, 5, 10, 20}
-	wIdx, err := a.pick("Weekly quota cap:", "Pick weekly cap", []string{
-		"No weekly cap",
-		"5%",
-		"10%",
-		"20%",
-		"Custom %...",
-	}, 0)
+	options := []string{"No weekly cap", "5%", "10%", "20%", "Custom %..."}
+	if required {
+		weekPresets, options = weekPresets[1:], options[1:]
+	}
+	wIdx, err := a.pick("Weekly quota cap:", "Pick weekly cap", options, 0)
 	if err != nil {
 		return err
 	}

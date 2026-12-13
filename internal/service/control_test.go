@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/agent-lend/agent-lend/internal/config"
 )
@@ -122,5 +123,24 @@ func TestControl_SingleInstance(t *testing.T) {
 	}
 	if _, err := Call(context.Background(), paths, ControlRequest{Op: OpStatus}); err != nil {
 		t.Errorf("first server broken by second attempt: %v", err)
+	}
+}
+
+func TestControlAgentDeadline(t *testing.T) {
+	t.Parallel()
+	paths := testPaths(t)
+	srv, err := startControlServer(paths, func(ctx context.Context, req ControlRequest) ControlResponse {
+		deadline, ok := ctx.Deadline()
+		if !ok || time.Until(deadline) <= 20*time.Second {
+			return ControlResponse{Error: "deadline too short for agent detection"}
+		}
+		return ControlResponse{}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	if _, err := Call(t.Context(), paths, ControlRequest{Op: OpAgents}); err != nil {
+		t.Fatal(err)
 	}
 }

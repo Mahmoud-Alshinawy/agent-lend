@@ -386,3 +386,15 @@ func TestNativeUsePicksBeforeDial(t *testing.T) {
 		})
 	}
 }
+
+func TestLentWeeklyOnlyStatus(t *testing.T) {
+	l := service.LeaseSummary{Agent: "codex", Proxy: true, WeeklyCapPct: 10, WeeklyKnown: true, UsedWeeklyPct: 1.4}
+	got := formatLentOption(l, false)
+	if !strings.Contains(got, "estimated usage, wk 1.4%/10%") || strings.Contains(got, "5h") {
+		t.Fatal(got)
+	}
+	l.FiveHourCapPct = 20
+	if got := formatLentOption(l, false); !strings.Contains(got, "5h pending/20%") {
+		t.Fatal(got)
+	}
+}

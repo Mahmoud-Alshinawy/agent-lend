@@ -222,7 +222,10 @@ func FormatStatusLine(st ProxyStatus, now time.Time) string {
 	}
 	five := st.HaveFiveHour && (st.ResetsAt.IsZero() || st.ResetsAt.After(now))
 	weekly := st.HaveWeekly && (st.WeeklyResetsAt.IsZero() || st.WeeklyResetsAt.After(now))
-	if five || st.CapPct > 0 || st.UsedPct > 0 || (!weekly && (st.Agent == "codex" || st.Agent == "claude")) {
+	if st.UsedPct > 0 || st.UsedWeeklyPct > 0 {
+		parts = append(parts, "est.")
+	}
+	if five || st.CapPct > 0 || st.UsedPct > 0 || (!weekly && (st.Agent == "claude" || st.Agent == "codex" && st.WeeklyCapPct == 0)) {
 		parts = append(parts, LeaseWindowText("5h", st.UsedPct, st.CapPct, five))
 	}
 	if weekly || st.WeeklyCapPct > 0 || st.UsedWeeklyPct > 0 {

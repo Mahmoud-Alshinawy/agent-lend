@@ -204,17 +204,18 @@ func (e *QuotaEngine) expireLeaseLocked(l *LeaseRecord, now time.Time, reason st
 
 func (e *QuotaEngine) applyAgentSevenDayLocked(agent string, ws *agentWindowState, util float64, resetsAt, now time.Time) []QuotaTransition {
 	var transitions []QuotaTransition
-	if !ws.hasSevenDayBaseline {
+	if !ws.hasSevenDayBaseline || (ws.lastSevenDayResetsAt.IsZero() && !resetsAt.IsZero()) {
+		if !ws.hasSevenDayBaseline {
+			ws.lastSevenDayPct = util
+		}
 		ws.hasSevenDayBaseline = true
 		ws.lastSevenDayResetsAt = resetsAt
-		ws.lastSevenDayPct = util
 		for _, l := range e.leases {
 			if !l.IsTerminal() && l.Balance.Version == 0 && leaseAgent(l) == agent && l.LastResetsAt.IsZero() {
 				l.LastResetsAt = resetsAt
-				l.LastPct = util
+				l.LastPct = ws.lastSevenDayPct
 			}
 		}
-		return nil
 	}
 
 	if !resetsAt.IsZero() && !ws.lastSevenDayResetsAt.IsZero() && resetsAt.After(ws.lastSevenDayResetsAt) {
@@ -264,10 +265,13 @@ func (e *QuotaEngine) applyAgentSevenDayLocked(agent string, ws *agentWindowStat
 
 func (e *QuotaEngine) applyAgentFiveHourLocked(agent string, ws *agentWindowState, util float64, resetsAt, now time.Time) []QuotaTransition {
 	var transitions []QuotaTransition
-	if !ws.hasFiveHourBaseline {
-		ws.hasFiveHourBaseline = true
+	// A delayed deadline completes the existing baseline without resetting it.
+	if !ws.hasFiveHourBaseline || (ws.lastFiveHourResetsAt.IsZero() && !resetsAt.IsZero()) {
+		if !ws.hasFiveHourBaseline {
+			ws.hasFiveHourBaseline = true
+			ws.lastFiveHourPct = util
+		}
 		ws.lastFiveHourResetsAt = resetsAt
-		ws.lastFiveHourPct = util
 		for _, l := range e.leases {
 			if !l.IsTerminal() && l.Balance.Version == 0 && leaseAgent(l) == agent {
 				l.FiveHourResetsAt = resetsAt
@@ -292,6 +296,7 @@ func (e *QuotaEngine) applyAgentFiveHourLocked(agent string, ws *agentWindowStat
 		}
 	}
 
+	util = fiveHourReading(ws.lastFiveHourPct, util, ws.lastFiveHourResetsAt, now)
 	deltaFH := util - ws.lastFiveHourPct
 	ws.lastFiveHourPct = util
 	if deltaFH > 0 {

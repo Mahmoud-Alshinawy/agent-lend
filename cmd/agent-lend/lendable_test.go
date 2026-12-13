@@ -418,3 +418,29 @@ func TestModeSpecificPickerRestrictions(t *testing.T) {
 		}
 	}
 }
+
+func TestCodexProxyWindowPicker(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		confirmed    bool
+		input        string
+		five, weekly float64
+	}{
+		{"unconfirmed defaults to capped weekly", false, "\n\n", 0, 5},
+		{"weekly custom", false, "2\n4\n7.5\n", 0, 7.5},
+		{"confirmed allows both", true, "2\n2\n3\n", 20, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var output bytes.Buffer
+			a := newApp(streams{in: strings.NewReader(tc.input), out: &output, err: &output})
+			req := protocol.LeaseRequest{Agent: "codex", Mode: protocol.ModeProxy}
+			list := lendableAgents{{Name: "codex", Available: true, CodexFiveHour: tc.confirmed}}
+			if err := a.pickLeaseRequestFrom(&req, true, list); err != nil {
+				t.Fatal(err)
+			}
+			if req.FiveHourPct != tc.five || req.WeeklyPct != tc.weekly || strings.Contains(output.String(), "No 5-hour cap") != tc.confirmed || strings.Contains(output.String(), "No weekly cap") != tc.confirmed {
+				t.Fatalf("wrong caps %+v, menu %s", req, output.String())
+			}
+		})
+	}
+}

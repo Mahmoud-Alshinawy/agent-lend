@@ -38,6 +38,9 @@ type LendableAgent struct {
 	Available  bool      `json:"available"`
 	Reason     string    `json:"reason,omitempty"`
 	QuotaKind  QuotaKind `json:"quota_kind,omitempty"`
+	// CodexFiveHour means the lender recently observed a Codex 5h window.
+	// A false value includes older lenders and accounts without readings.
+	CodexFiveHour bool `json:"codex_five_hour,omitempty"`
 	// Experimental marks agents that need allow_experimental_agents.
 	Experimental bool `json:"experimental,omitempty"`
 	// Providers lists, for OpenCode, the integrations the lender both allows

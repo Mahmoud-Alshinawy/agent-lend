@@ -147,7 +147,7 @@ func cmdStatus(ctx context.Context, a *app, args []string) error {
 	st := report.Lender
 	account := func(pct float64, known bool) string {
 		if !known {
-			return "pending"
+			return "awaiting fresh usage"
 		}
 		return fmt.Sprintf("%.0f%% used", pct)
 	}
@@ -336,6 +336,6 @@ func (a *app) printAgentChecks(ctx context.Context, paths config.Paths) {
 		}
 	}
 	if source == "local" && len(list) > 0 {
-		fmt.Fprintln(a.out, "       (agent checks ran here because the lender daemon is not running)")
+		fmt.Fprintln(a.out, "       (agent checks ran locally because the daemon did not return its agent list)")
 	}
 }

@@ -193,6 +193,14 @@ func (s *controlServer) acceptLoop() {
 	}
 }
 
+// Agent discovery can spend up to 20 seconds probing installed CLIs.
+func controlTimeout(op string) time.Duration {
+	if op == OpAgents {
+		return 30 * time.Second
+	}
+	return controlIOTimeout
+}
+
 func (s *controlServer) serve(conn net.Conn) {
 	defer func() { _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(controlIOTimeout))
@@ -204,7 +212,9 @@ func (s *controlServer) serve(conn net.Conn) {
 		_ = json.NewEncoder(conn).Encode(ControlResponse{Error: "unauthorized"})
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), controlIOTimeout)
+	timeout := controlTimeout(req.Op)
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	_ = json.NewEncoder(conn).Encode(s.handle(ctx, req))
 }
@@ -233,7 +243,7 @@ func Call(ctx context.Context, paths config.Paths, req ControlRequest) (ControlR
 		}
 		return ControlResponse{}, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, controlIOTimeout)
+	ctx, cancel := context.WithTimeout(ctx, controlTimeout(req.Op))
 	defer cancel()
 	conn, err := dialControl(ctx, info.Addr)
 	if err != nil {

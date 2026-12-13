@@ -618,3 +618,14 @@ func TestProxyStatusLeaseWindows(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestWeeklyOnlyCodexBar(t *testing.T) {
+	st := ProxyStatus{Agent: "codex", WeeklyCapPct: 10}
+	if got := FormatStatusLine(st, time.Now()); strings.Contains(got, "5h") || !strings.Contains(got, "wk pending/10%") {
+		t.Fatal(got)
+	}
+	st.HaveWeekly, st.UsedWeeklyPct = true, 1.4
+	if got := FormatStatusLine(st, time.Now()); strings.Contains(got, "5h") || !strings.Contains(got, "est. · wk 1.4%/10%") {
+		t.Fatal(got)
+	}
+}

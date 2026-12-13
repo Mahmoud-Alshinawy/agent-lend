@@ -469,6 +469,13 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{RequestID: req.RequestID, Agent: agent, Reason: reason, ResetsAt: reset})
 			return
 		}
+		// Older borrowers and explicit --5h can bypass the picker. Refuse
+		// rather than silently changing the requested cap. On a cold start
+		// neither window is known until the first upstream response.
+		if proxyMode && req.FiveHourPct > 0 && reading.FiveHour == nil && reading.SevenDay != nil {
+			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{RequestID: req.RequestID, Agent: agent, Reason: codexWeeklyOnlyHint})
+			return
+		}
 	}
 	// Never show Claude's account reset time on another agent's approval.
 	snap.SevenDayResetsAt = time.Time{}
@@ -927,6 +934,9 @@ func buildApprovalPopup(peerName, agent string, experimental bool, req protocol.
 	}
 	if reading.SevenDay != nil {
 		fmt.Fprintf(&b, "Current Weekly Usage: %.1f%%\n", reading.SevenDay.UsedPct)
+	}
+	if agent == "claude" || agent == "codex" {
+		b.WriteString("Lease percentages are estimates. Your own simultaneous usage may count toward the borrower's cap.\n")
 	}
 	if req.Mode == protocol.ModeProxy && (reading.FiveHour == nil || reading.SevenDay == nil) {
 		b.WriteString("Missing quota readings depend on provider responses. The first reading sets the baseline.\n")

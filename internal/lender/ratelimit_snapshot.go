@@ -71,6 +71,31 @@ func (e *QuotaEngine) loadRateSnapshot() {
 	}
 }
 
+// restoreLeaseWindows reconciles the account snapshot with persisted leases
+// at startup. Old deadlines are retained to recognize a rollover.
+func (e *QuotaEngine) restoreLeaseWindows(rec *LeaseRecord) {
+	if !isClaudeLease(rec) {
+		return
+	}
+	// Older or ended leases can have a lower reading for the same
+	// weekly window. Never replay that gap against the next borrower.
+	if !rec.LastResetsAt.IsZero() && (rec.LastResetsAt.After(e.lastSevenDayResetsAt) ||
+		(rec.LastResetsAt.Equal(e.lastSevenDayResetsAt) && rec.LastPct > e.lastSevenDayPct)) {
+		e.sevenDayObservedAt = time.Time{}
+		e.lastSevenDayResetsAt = rec.LastResetsAt
+		e.lastSevenDayPct = rec.LastPct
+		e.hasSevenDayBaseline = true
+	}
+	// The lease stores the 5h deadline but no account percentage.
+	// Only loadRateSnapshot can restore a valid 5h baseline.
+	if rec.FiveHourResetsAt.After(e.lastFiveHourResetsAt) {
+		e.lastFiveHourResetsAt = rec.FiveHourResetsAt
+		e.fiveHourObservedAt = time.Time{}
+		e.hasFiveHourBaseline = false
+		e.lastFiveHourPct = 0
+	}
+}
+
 // Reading returns the latest usage whose window has not reset, observed no
 // earlier than maxAge ago (maxAge <= 0 accepts any age).
 func (e *QuotaEngine) Reading(maxAge time.Duration) UsageReading {

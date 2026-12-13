@@ -27,5 +27,5 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Check background probes, scheduler handling, pairing and terminal cleanup
-        run: go test -count=1 -v -run '^(TestBackgroundCommand.*|TestWindowsRestart.*|TestWindowsInstall.*|TestPreferRoute|TestDialErrorsStayDistinct|TestCleanupPreservesShellCursor|TestNativeUsePicksBeforeDial)$' ./internal/platform ./internal/service ./internal/protocol ./internal/client ./cmd/agent-lend
+      - name: Check console input, discovery, background probes, pairing and terminal cleanup
+        run: go test -count=1 -v -run '^(TestWindowsPicker.*|TestCodexProxyWindowPicker|TestControlAgentDeadline|TestPicker.*|TestBackgroundCommand.*|TestWindowsRestart.*|TestWindowsInstall.*|TestPreferRoute|TestDialErrorsStayDistinct|TestCleanupPreservesShellCursor|TestNativeUsePicksBeforeDial)$' ./internal/platform ./internal/service ./internal/protocol ./internal/client ./cmd/agent-lend

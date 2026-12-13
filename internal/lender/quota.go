@@ -257,18 +257,7 @@ func NewQuotaEngine(store *LeaseStore, reservePct int, opts ...QuotaOption) (*Qu
 				return nil, err
 			}
 			e.leases[rec.ID] = &rec
-			if !isClaudeLease(&rec) {
-				continue
-			}
-			if rec.LastResetsAt.After(e.lastSevenDayResetsAt) {
-				e.lastSevenDayResetsAt = rec.LastResetsAt
-				e.lastSevenDayPct = rec.LastPct
-				e.hasSevenDayBaseline = true
-			}
-			if rec.FiveHourResetsAt.After(e.lastFiveHourResetsAt) {
-				e.lastFiveHourResetsAt = rec.FiveHourResetsAt
-				e.hasFiveHourBaseline = true
-			}
+			e.restoreLeaseWindows(&rec)
 		}
 	}
 	return e, nil
@@ -483,15 +472,19 @@ func (e *QuotaEngine) CheckTimers() []QuotaTransition {
 			dirty = true
 			continue
 		}
-		if rec.State == protocol.LeasePaused &&
-			(rec.PauseCause == PauseLenderReserve || rec.PauseCause == PauseFiveHourBurst) &&
-			!rec.FiveHourResetsAt.IsZero() && !now.Before(rec.FiveHourResetsAt) {
-			rec.State = protocol.LeaseActive
-			rec.PauseCause = PauseNone
+		if !rec.FiveHourResetsAt.IsZero() && !now.Before(rec.FiveHourResetsAt) {
+			// Active leases also need a fresh burst allowance after a reset,
+			// even if a restart lost the previous account reading.
+			rec.FiveHourResetsAt = time.Time{}
 			rec.UsedFiveHourPct = 0
 			rec.PendingFiveHourCost = 0
+			delete(e.pending5hAct, rec.ID)
 			rec.UpdatedAt = now
-			transitions = append(transitions, e.makeTransitionLocked(rec, "5-hour window reset; lease resumed"))
+			if rec.State == protocol.LeasePaused && (rec.PauseCause == PauseLenderReserve || rec.PauseCause == PauseFiveHourBurst) {
+				rec.State = protocol.LeaseActive
+				rec.PauseCause = PauseNone
+				transitions = append(transitions, e.makeTransitionLocked(rec, "5-hour window reset; lease resumed"))
+			}
 			dirty = true
 		}
 	}
@@ -653,17 +646,18 @@ func (e *QuotaEngine) applySevenDayLocked(sd *RateLimitWindow, now time.Time) []
 	resetsAt := sd.ResetsAt.Time
 
 	// Detect first observation vs epoch rollover.
-	if !e.hasSevenDayBaseline {
+	if !e.hasSevenDayBaseline || (e.lastSevenDayResetsAt.IsZero() && !resetsAt.IsZero()) {
+		if !e.hasSevenDayBaseline {
+			e.lastSevenDayPct = sd.Utilization
+		}
 		e.hasSevenDayBaseline = true
 		e.lastSevenDayResetsAt = resetsAt
-		e.lastSevenDayPct = sd.Utilization
 		for _, l := range e.leases {
 			if !l.IsTerminal() && isClaudeLease(l) && l.LastResetsAt.IsZero() {
 				l.LastResetsAt = resetsAt
-				l.LastPct = sd.Utilization
+				l.LastPct = e.lastSevenDayPct
 			}
 		}
-		return nil
 	}
 
 	if !resetsAt.IsZero() && !e.lastSevenDayResetsAt.IsZero() && resetsAt.After(e.lastSevenDayResetsAt) {
@@ -675,7 +669,7 @@ func (e *QuotaEngine) applySevenDayLocked(sd *RateLimitWindow, now time.Time) []
 			if l.StopAtWeeklyReset && l.CreatedAt.Before(e.lastSevenDayResetsAt) {
 				l.State = protocol.LeaseExpired
 				l.PauseCause = PauseNone
-				l.LastResetsAt = resetsAt
+				// Keep the expired lease’s usage paired with its original deadline.
 				l.UpdatedAt = now
 				ended := now
 				l.EndedAt = &ended
@@ -736,14 +730,28 @@ func (e *QuotaEngine) attributeWeeklyDeltaLocked(deltaPct, currentPct float64, r
 	}
 }
 
+// Concurrent requests may complete in reverse order. Within a known
+// window a lower reading must neither clear the reserve nor cause the same
+// increase to be charged again. If no deadline is known, a lower reading
+// may be the only indication the account has reset.
+func fiveHourReading(previous, current float64, reset, now time.Time) float64 {
+	if reset.After(now) {
+		return max(previous, current)
+	}
+	return current
+}
+
 func (e *QuotaEngine) applyFiveHourLocked(fh *RateLimitWindow, now time.Time) []QuotaTransition {
 	var transitions []QuotaTransition
 	resetsAt := fh.ResetsAt.Time
 
-	if !e.hasFiveHourBaseline {
-		e.hasFiveHourBaseline = true
+	// A delayed deadline completes the existing baseline without resetting it.
+	if !e.hasFiveHourBaseline || (e.lastFiveHourResetsAt.IsZero() && !resetsAt.IsZero()) {
+		if !e.hasFiveHourBaseline {
+			e.hasFiveHourBaseline = true
+			e.lastFiveHourPct = fh.Utilization
+		}
 		e.lastFiveHourResetsAt = resetsAt
-		e.lastFiveHourPct = fh.Utilization
 		for _, l := range e.leases {
 			if !l.IsTerminal() && isClaudeLease(l) {
 				l.FiveHourResetsAt = resetsAt
@@ -769,12 +777,12 @@ func (e *QuotaEngine) applyFiveHourLocked(fh *RateLimitWindow, now time.Time) []
 		}
 	}
 
-	deltaFH := fh.Utilization - e.lastFiveHourPct
+	used := fiveHourReading(e.lastFiveHourPct, fh.Utilization, e.lastFiveHourResetsAt, now)
+	deltaFH := used - e.lastFiveHourPct
+	e.lastFiveHourPct = used
 	if deltaFH > 0 {
-		e.lastFiveHourPct = fh.Utilization
 		e.attributeFiveHourDeltaLocked(deltaFH, resetsAt, now)
 	} else {
-		e.lastFiveHourPct = fh.Utilization
 		for _, l := range e.leases {
 			if !l.IsTerminal() && isClaudeLease(l) && !resetsAt.IsZero() {
 				l.FiveHourResetsAt = resetsAt

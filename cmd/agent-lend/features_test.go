@@ -26,16 +26,20 @@ func (f *fakeRawTerm) Read(p []byte) (int, error) {
 		return 0, io.EOF
 	}
 	c := f.chunks[0]
-	f.chunks = f.chunks[1:]
 	n := copy(p, c)
+	if n == len(c) {
+		f.chunks = f.chunks[1:]
+	} else {
+		f.chunks[0] = c[n:]
+	}
 	return n, nil
 }
-func (f *fakeRawTerm) Write(p []byte) (int, error)         { return f.out.Write(p) }
-func (f *fakeRawTerm) IsTerminal() bool                    { return true }
-func (f *fakeRawTerm) Size() (uint16, uint16)              { return 100, 30 }
-func (f *fakeRawTerm) MakeRaw() (func() error, error)      { return func() error { return nil }, nil }
+func (f *fakeRawTerm) Write(p []byte) (int, error)             { return f.out.Write(p) }
+func (f *fakeRawTerm) IsTerminal() bool                        { return true }
+func (f *fakeRawTerm) Size() (uint16, uint16)                  { return 100, 30 }
+func (f *fakeRawTerm) MakeRaw() (func() error, error)          { return func() error { return nil }, nil }
 func (f *fakeRawTerm) Resizes(context.Context) <-chan struct{} { return nil }
-func (f *fakeRawTerm) Env(string) string                   { return "" }
+func (f *fakeRawTerm) Env(string) string                       { return "" }
 
 func TestPickRaw_ArrowKeysAndEscape(t *testing.T) {
 	t.Parallel()
@@ -69,11 +73,11 @@ func TestPickRaw_ArrowKeysAndEscape(t *testing.T) {
 		}
 	})
 
-	t.Run("digit shortcut selects directly", func(t *testing.T) {
+	t.Run("digit shortcut selects on Enter", func(t *testing.T) {
 		t.Parallel()
 		var out, errBuf bytes.Buffer
 		a := newApp(streams{in: strings.NewReader(""), out: &out, err: &errBuf})
-		term := &fakeRawTerm{chunks: [][]byte{[]byte("2")}}
+		term := &fakeRawTerm{chunks: [][]byte{[]byte("2\r")}}
 		idx, err := a.pickRaw(term, "Sessions:", []string{"one", "two"}, 0)
 		if err != nil || idx != 1 {
 			t.Fatalf("pickRaw = (%d, %v), want (1, nil)", idx, err)
