@@ -237,11 +237,7 @@ func (a *app) prepareProxyRequest(ctx context.Context, src lendableSource, peer 
 		req.Provider = provider
 	}
 	if wireAgent == openCodeGo {
-		model := strings.TrimPrefix(strings.TrimSpace(req.RequestedModel), openCodeGo+"/")
-		if model != "" && model != apiproxy.OpenCodeGoModel {
-			return "", req, usagef("OpenCode Go borrowing uses %s", apiproxy.OpenCodeGoModel)
-		}
-		req.RequestedModel = apiproxy.OpenCodeGoModel
+		req.RequestedModel = strings.TrimPrefix(strings.TrimSpace(req.RequestedModel), openCodeGo+"/")
 	}
 	list, err = a.prepareLeaseFromList(peer, &req, true, r.interactive, list)
 	if err != nil {

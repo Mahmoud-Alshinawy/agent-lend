@@ -55,9 +55,13 @@ type apiProxy struct {
 	// each admission.
 	admitHook func(leaseID string, admitted int)
 
-	mu            sync.Mutex
-	leases        map[string]*proxyLease
-	lastCodexRead time.Time
+	mu                 sync.Mutex
+	leases             map[string]*proxyLease
+	lastCodexRead      time.Time
+	liveProbes         bool
+	claudeUsageURL     string
+	usageProbeLast     map[string]time.Time
+	usageProbeInflight map[string]chan struct{}
 }
 
 type proxyLease struct {
@@ -77,6 +81,7 @@ type proxyCall struct {
 }
 
 func newAPIProxy(d *Daemon, rt http.RoundTripper) *apiProxy {
+	live := rt == nil
 	if rt == nil {
 		rt = &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
@@ -90,6 +95,10 @@ func newAPIProxy(d *Daemon, rt http.RoundTripper) *apiProxy {
 	cfg := d.cfg
 	creds := newCredStore(d.launcher.credentialsDir, cfg.ClaudeBinary, cfg.CodexBinary, cfg.OpenCodeBinary, d.spkiPin, d.logf)
 	creds.run = runRefreshCmd(creds.env)
+	claudeUsageURL := ""
+	if live {
+		claudeUsageURL = defaultClaudeUsageURL
+	}
 	return &apiProxy{
 		d:     d,
 		creds: creds,
@@ -98,11 +107,13 @@ func newAPIProxy(d *Daemon, rt http.RoundTripper) *apiProxy {
 			// Never follow redirects: the host is fixed.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		slotWait:  proxySlotWait,
-		idleLimit: proxyIdleTimeout,
-		leases:    map[string]*proxyLease{},
-		handlers:  make(chan struct{}, proxyMaxHandlers),
-		goSlot:    make(chan struct{}, 1),
+		slotWait:       proxySlotWait,
+		idleLimit:      proxyIdleTimeout,
+		leases:         map[string]*proxyLease{},
+		handlers:       make(chan struct{}, proxyMaxHandlers),
+		goSlot:         make(chan struct{}, 1),
+		liveProbes:     live,
+		claudeUsageURL: claudeUsageURL,
 	}
 }
 
@@ -154,7 +165,7 @@ func (p *apiProxy) upstreamFor(rec LeaseRecord) (apiproxy.Upstream, error) {
 		}
 		return apiproxy.OpenCodeUpstream(rec.Provider, nil)
 	case openCodeGo:
-		if rec.Provider != apiproxy.OpenCodeGoProvider || rec.Mode != protocol.ModeProxy || rec.Model != apiproxy.OpenCodeGoModel || rec.Balance != (protocol.Balance{}) || rec.MaxUSD != 0 || rec.MaxTokens != 0 || rec.MaxTurns != 0 {
+		if rec.Provider != apiproxy.OpenCodeGoProvider || rec.Mode != protocol.ModeProxy || rec.Balance != (protocol.Balance{}) || rec.MaxUSD != 0 || rec.MaxTokens != 0 || rec.MaxTurns != 0 {
 			return apiproxy.Upstream{}, errors.New("invalid OpenCode Go subscription lease")
 		}
 		if !p.d.policyConfig().OpenCodeGoEnabled {
@@ -324,11 +335,11 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID, local
 			return
 		}
 		if rec.Agent == openCodeGo {
-			if model != apiproxy.OpenCodeGoModel {
-				refuse(refusal{status: http.StatusForbidden, kind: apiproxy.RefusalModel, message: "OpenCode Go only allows " + apiproxy.OpenCodeGoModel})
+			if rec.Model != "" && model != rec.Model {
+				refuse(refusal{status: http.StatusForbidden, kind: apiproxy.RefusalModel, message: "this OpenCode Go lease only allows " + rec.Model})
 				return
 			}
-			body, err = prepareOpenCodeGoStream(body)
+			body, err = prepareOpenCodeGoStream(rt.Path, body)
 			if err != nil {
 				refuse(refusal{status: http.StatusBadRequest, kind: apiproxy.RefusalModel, message: err.Error()})
 				return
@@ -379,7 +390,7 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID, local
 	}
 
 	if rec.Agent == openCodeGo {
-		p.serveOpenCodeGo(ctx, stream, rec, up, rt, req, body, refuse, logLine)
+		p.serveOpenCodeGo(ctx, stream, rec, up, rt, req, body, model, refuse, logLine)
 		return
 	}
 	if rec.Balance.Version != 0 || protocol.UsesUSD(rec.Agent, rec.Mode) {

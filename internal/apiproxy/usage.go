@@ -396,10 +396,12 @@ func (s *UsageScanner) event(data []byte) {
 
 	switch {
 	case msgUsage != nil: // anthropic message_start
+		s.recordOpenCodeBillingSource(msgUsage)
 		s.apply(msgUsage, false, false)
 	case respUsage != nil: // responses completed
 		// A preliminary count cannot fill in a missing final counter.
 		if ev.Type == "response.completed" || ev.Type == "response.incomplete" {
+			s.recordOpenCodeBillingSource(respUsage)
 			// Responses reports both counters in the same final event.
 			// Separate fragments cannot confirm a generation.
 			s.apply(respUsage, true, respUsage.InputTokens != nil && respUsage.OutputTokens != nil)
@@ -423,7 +425,10 @@ func (s *UsageScanner) recordOpenCodeBillingSource(u *usageFields) {
 		s.OpenCodeBillingSource = source
 		return
 	}
-	if u.PromptTokens != nil && u.CompletionTokens != nil && (s.OpenCodeBillingSource == "" || s.OpenCodeBillingSource == "go" || s.OpenCodeBillingSource == "go-plus") {
+	hasCounts := (u.PromptTokens != nil && u.CompletionTokens != nil) ||
+		(u.InputTokens != nil && u.OutputTokens != nil) ||
+		u.OutputTokens != nil
+	if hasCounts && (s.OpenCodeBillingSource == "" || s.OpenCodeBillingSource == "go" || s.OpenCodeBillingSource == "go-plus") {
 		s.OpenCodeBillingSource = source
 	}
 }

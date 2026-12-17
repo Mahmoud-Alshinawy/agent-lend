@@ -403,7 +403,7 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{RequestID: req.RequestID, Agent: agent, Reason: err.Error(), ResetsAt: reset})
 			return
 		}
-		leaseModel = apiproxy.OpenCodeGoModel
+		leaseModel = strings.TrimPrefix(strings.TrimSpace(req.RequestedModel), apiproxy.OpenCodeGoProvider+"/")
 	} else if agent == "claude" {
 		if req.MaxTokens > 0 {
 			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
@@ -545,7 +545,29 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 	denyReason := ""
 
 	if !approved {
+		if (agent == "claude" || agent == "codex") && (reading.FiveHour == nil || reading.SevenDay == nil) {
+			pctx, pcancel := context.WithTimeout(context.Background(), usageProbeTimeout)
+			reading = pc.daemon.refreshAccountUsage(pctx, agent)
+			pcancel()
+		}
 		popupReq := buildApprovalPopup(pc.peer.Name, agent, ad != nil && ad.Experimental(), req, snap, reading, dur, pc.daemon.cfg.ApprovalTimeout.Duration)
+		maxUSD := req.MaxUSD
+		if req.Budget > 0 {
+			maxUSD = req.Budget.Float64()
+		}
+		popupReq.Details = &platform.ApprovalDetails{
+			PeerID:          pc.peer.ID,
+			PeerName:        pc.peer.Name,
+			Agent:           agent,
+			Provider:        req.Provider,
+			Mode:            req.Mode,
+			Model:           leaseModel,
+			WeeklyPct:       req.WeeklyPct,
+			FiveHourPct:     req.FiveHourPct,
+			MaxUSD:          maxUSD,
+			MaxTokens:       req.MaxTokens,
+			DurationSeconds: int64(dur / time.Second),
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), pc.daemon.cfg.ApprovalTimeout.Duration)
 		watchDone := make(chan struct{})
 		go func() {
@@ -663,8 +685,8 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 	}
 
 	allowedModels := pc.daemon.cfg.AllowedModels
-	if agent == openCodeGo {
-		allowedModels = []string{apiproxy.OpenCodeGoModel}
+	if agent == openCodeGo && leaseModel != "" {
+		allowedModels = []string{leaseModel}
 	}
 	_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
 		RequestID:              req.RequestID,
@@ -971,7 +993,11 @@ func buildApprovalPopup(peerName, agent string, experimental bool, req protocol.
 	}
 	approveLabel := "Approve Lease"
 	if agent == openCodeGo {
-		fmt.Fprintf(&b, "OpenCode Go subscription model: %s\n", apiproxy.OpenCodeGoModel)
+		if m := strings.TrimPrefix(strings.TrimSpace(req.RequestedModel), apiproxy.OpenCodeGoProvider+"/"); m != "" {
+			fmt.Fprintf(&b, "OpenCode Go subscription model: %s\n", m)
+		} else {
+			b.WriteString("OpenCode Go subscription (all Go models)\n")
+		}
 		b.WriteString("Paid fallback risk: OpenCode can charge your Console balance when Use balance is on. Agent-lend cannot verify that setting. Approve only after confirming Use balance is OFF and your paid budget is zero.\n")
 		approveLabel = "Confirm and approve Go"
 	}
@@ -1006,27 +1032,11 @@ func buildApprovalPopup(peerName, agent string, experimental bool, req protocol.
 	}
 	if reading.SevenDay != nil {
 		fmt.Fprintf(&b, "Current Weekly Usage: %.1f%%\n", reading.SevenDay.UsedPct)
-	}
-	if agent == "claude" || agent == "codex" || agent == openCodeGo {
-		b.WriteString("Lease percentages are estimates of the full account quota. Your simultaneous usage can count toward this cap.\n")
-		if req.Mode == protocol.ModeProxy && (req.MaxTokens > 0 || req.FiveHourPct > 0 || req.WeeklyPct > 0) {
-			b.WriteString("An incomplete usage report blocks further generation until you approve a new lease.\n")
-		}
-	}
-	if agent == openCodeGo {
-		b.WriteString("Agent-lend checks the 5-hour, weekly, and monthly limits before each request. An in-flight request can use more than the remaining allowance or lease cap.\n")
-	} else if req.Mode == protocol.ModeProxy && (reading.FiveHour == nil || reading.SevenDay == nil) {
-		b.WriteString("Missing quota readings depend on provider responses. The first reading sets the baseline.\n")
-	}
-	if !snap.SevenDayResetsAt.IsZero() {
-		fmt.Fprintf(&b, "Weekly Reset In: %s\n", formatCountdown(time.Until(snap.SevenDayResetsAt)))
 	} else {
-		b.WriteString("Weekly Reset In: unknown\n")
+		b.WriteString("Current Weekly Usage: unknown\n")
 	}
 	if req.AllowRollover {
 		b.WriteString("Rollover: ALLOWED across weekly reset\n")
-	} else {
-		b.WriteString("Rollover: stops at weekly reset\n")
 	}
 	if req.Private {
 		b.WriteString("Privacy Mode: ON (conversation kept only in the lease workspace)\n")

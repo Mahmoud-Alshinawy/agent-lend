@@ -8,10 +8,12 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/lender"
+	"github.com/agent-lend/agent-lend/internal/platform"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
 
@@ -37,7 +39,11 @@ type Daemon struct {
 	cfg     config.LenderConfig
 	paths   config.Paths
 	control *controlServer
-	detect  func(context.Context) protocol.DetectedEndpoints
+	broker  *approvalBroker
+	// shutdown closes when a control client asks the process to exit.
+	shutdown     chan struct{}
+	shutdownOnce sync.Once
+	detect       func(context.Context) protocol.DetectedEndpoints
 }
 
 // StartDaemon starts the lender daemon and its control channel. Stop must
@@ -67,6 +73,12 @@ func StartDaemon(ctx context.Context, opts DaemonOptions) (*Daemon, error) {
 	lopts := opts.Lender
 	lopts.Config = cfg
 	lopts.Paths = paths
+	native := lopts.Platform
+	if native == nil {
+		native = platform.New()
+	}
+	broker := newApprovalBroker(native)
+	lopts.Platform = brokerPlatform{Platform: native, broker: broker}
 	if opts.Config == nil {
 		// Started from lender.json: follow later `config set` policy changes.
 		lopts.ConfigPath = paths.LenderConfigPath()
@@ -79,12 +91,12 @@ func StartDaemon(ctx context.Context, opts DaemonOptions) (*Daemon, error) {
 	if detect == nil {
 		detect = protocol.DetectEndpoints
 	}
-	d := &Daemon{foreground: opts.Foreground, Daemon: ld, cfg: cfg, paths: paths, detect: detect}
+	d := &Daemon{foreground: opts.Foreground, Daemon: ld, cfg: cfg, paths: paths, detect: detect, broker: broker, shutdown: make(chan struct{})}
 
 	if err := ld.Start(ctx); err != nil {
 		return nil, err
 	}
-	ctl, err := startControlServer(paths, d.handleControl)
+	ctl, err := startControlServer(paths, d.handleControl, d.streamControl)
 	if err != nil {
 		_ = ld.Stop()
 		return nil, err
@@ -95,6 +107,7 @@ func StartDaemon(ctx context.Context, opts DaemonOptions) (*Daemon, error) {
 
 // Stop shuts down the control channel, then the daemon.
 func (d *Daemon) Stop() error {
+	d.broker.Close()
 	_ = d.control.Close()
 	return d.Daemon.Stop()
 }
@@ -105,12 +118,39 @@ func RunDaemon(ctx context.Context, opts DaemonOptions) error {
 	if err != nil {
 		return err
 	}
-	<-ctx.Done()
+	select {
+	case <-ctx.Done():
+	case <-d.ShutdownRequested():
+	}
 	return d.Stop()
+}
+
+// ShutdownRequested closes when a local control client sent OpShutdown.
+// Callers that own the process should then Stop the daemon and exit 0.
+func (d *Daemon) ShutdownRequested() <-chan struct{} { return d.shutdown }
+
+// streamControl serves the long-lived control ops.
+func (d *Daemon) streamControl(req ControlRequest, conn net.Conn) bool {
+	if req.Op != OpWatchApprovals {
+		return false
+	}
+	d.broker.serveWatch(conn)
+	return true
 }
 
 func (d *Daemon) handleControl(ctx context.Context, req ControlRequest) ControlResponse {
 	switch req.Op {
+	case OpShutdown:
+		d.shutdownOnce.Do(func() { close(d.shutdown) })
+		return ControlResponse{}
+	case OpDecideApproval:
+		if req.ApprovalID == "" {
+			return ControlResponse{Error: "approval_id is required"}
+		}
+		if err := d.broker.Decide(req.ApprovalID, req.Approved); err != nil {
+			return ControlResponse{Error: err.Error()}
+		}
+		return ControlResponse{}
 	case OpPair:
 		info, err := d.pairInfo(ctx)
 		if err != nil {

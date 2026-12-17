@@ -24,12 +24,21 @@ func TestApprovalExplainsProxyLimits(t *testing.T) {
 		{Mode: protocol.ModeProxy},
 		{MaxTokens: 500},
 	} {
-		body := buildApprovalPopup("peer", "codex", false, req, QuotaSnapshot{}, UsageReading{}, time.Hour, time.Minute).Body
-		capped := req.Mode == protocol.ModeProxy && (req.MaxTokens > 0 || req.WeeklyPct > 0 || req.FiveHourPct > 0)
-		if strings.Contains(body, "approve a new lease") != capped ||
+		body := buildApprovalPopup("peer", "codex", false, req, QuotaSnapshot{ReservePct: 20}, UsageReading{}, time.Hour, time.Minute).Body
+		if !strings.Contains(body, "Current 5h Usage: unknown (Lender Reserve: 20%)") ||
+			!strings.Contains(body, "Current Weekly Usage: unknown") ||
+			strings.Contains(body, "Lease percentages are estimates") ||
 			strings.Contains(body, "Input is estimated") != (req.Mode == protocol.ModeProxy && req.MaxTokens > 0) {
 			t.Fatalf("unexpected approval for %+v: %s", req, body)
 		}
+	}
+	withUsage := buildApprovalPopup("peer", "claude", false, protocol.LeaseRequest{Mode: protocol.ModeProxy, FiveHourPct: 50, WeeklyPct: 10}, QuotaSnapshot{ReservePct: 25}, UsageReading{
+		FiveHour: &windowSnapshot{UsedPct: 14.5},
+		SevenDay: &windowSnapshot{UsedPct: 22.0},
+	}, time.Hour, time.Minute).Body
+	if !strings.Contains(withUsage, "Current 5h Usage: 14.5% (Lender Reserve: 25%)") ||
+		!strings.Contains(withUsage, "Current Weekly Usage: 22.0%") {
+		t.Fatalf("expected live usage lines in popup: %s", withUsage)
 	}
 }
 

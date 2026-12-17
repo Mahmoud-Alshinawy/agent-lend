@@ -117,12 +117,18 @@ func TestOpenCodeGoUpstream(t *testing.T) {
 		t.Fatalf("OpenCode Go upstream = %+v", up)
 	}
 	for _, line := range []string{
-		"POST /chat/completions?x=1", "GET /chat/completions", "POST /responses",
-		"GET /models", "GET /usage", "POST /embeddings", "POST /v1/messages",
+		"POST /chat/completions?x=1", "GET /chat/completions",
+		"GET /usage", "POST /embeddings", "POST /v1/messages",
 	} {
 		r := readReq(t, line+" HTTP/1.1\r\nHost: x\r\n\r\n")
 		if _, err := up.Match(r); err == nil {
 			t.Errorf("OpenCode Go accepted %s", line)
+		}
+	}
+	for _, line := range []string{"POST /chat/completions", "POST /responses", "GET /models"} {
+		r := readReq(t, line+" HTTP/1.1\r\nHost: x\r\n\r\n")
+		if _, err := up.Match(r); err != nil {
+			t.Errorf("OpenCode Go rejected %s: %v", line, err)
 		}
 	}
 	r := readReq(t, "POST /chat/completions HTTP/1.1\r\nHost: x\r\n\r\n")

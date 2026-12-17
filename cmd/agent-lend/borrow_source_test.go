@@ -54,7 +54,7 @@ func TestBorrowSourcePicker(t *testing.T) {
 			req: protocol.LeaseRequest{Agent: "opencode"},
 		})
 		if err != nil || agent != "opencode" || req.Agent != openCodeGo || req.Provider != openCodeGo ||
-			req.RequestedModel != apiproxy.OpenCodeGoModel || req.WeeklyPct != 10 || req.FiveHourPct != 20 ||
+			req.RequestedModel != "" || req.WeeklyPct != 10 || req.FiveHourPct != 20 ||
 			req.USDVersion != 0 || req.Budget != 0 || strings.Contains(out.String(), "Select borrowing budget") {
 			t.Fatalf("agent %q request %+v, err %v\n%s", agent, req, err, out)
 		}

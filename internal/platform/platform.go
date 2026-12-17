@@ -37,6 +37,25 @@ type ApprovalRequest struct {
 	AllowAlwaysLabel string        // optional 3rd button (e.g. "Always Allow Prefix")
 	DenyLabel        string        // defaults to "Deny"
 	Timeout          time.Duration // defaults to 60s
+	// Details carries the structured facts behind Body for approvers that
+	// render their own UI (the in-app approval channel). Native dialogs
+	// ignore it.
+	Details *ApprovalDetails
+}
+
+// ApprovalDetails describes a lease request in machine-readable form.
+type ApprovalDetails struct {
+	PeerID          string
+	PeerName        string
+	Agent           string
+	Provider        string
+	Mode            string
+	Model           string
+	WeeklyPct       float64
+	FiveHourPct     float64
+	MaxUSD          float64
+	MaxTokens       int64
+	DurationSeconds int64
 }
 
 func (r ApprovalRequest) withDefaults() ApprovalRequest {

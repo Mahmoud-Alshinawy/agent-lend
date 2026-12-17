@@ -125,7 +125,6 @@ func TestProviderLaunchRejectsAlternateRouting(t *testing.T) {
 		{"codex", "openai", "gpt-4.1-mini", []string{"-mgpt-6-sol"}},
 		{"codex", "anthropic", "gpt-4.1-mini", nil},
 		{apiproxy.OpenCodeGoProvider, apiproxy.OpenCodeGoProvider, apiproxy.OpenCodeGoModel, []string{"run", "--server=https://borrower.invalid"}},
-		{apiproxy.OpenCodeGoProvider, apiproxy.OpenCodeGoProvider, "other-model", nil},
 		{"opencode", apiproxy.OpenCodeConsoleProvider, apiproxy.OpenCodeConsoleModel, []string{"run", "-m", "another-model"}},
 	} {
 		if _, err := BuildLaunch(LaunchParams{Agent: tt.agent, Provider: tt.provider, LeaseModel: tt.model,

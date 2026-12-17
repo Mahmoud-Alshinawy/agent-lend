@@ -203,11 +203,25 @@ func cmdPeersRemove(ctx context.Context, a *app, args []string) error {
 		target = active[idx]
 	}
 
+	if err := removePeer(ctx, paths, target, *reason); err != nil {
+		return err
+	}
+	if target.Role == config.RoleBorrower {
+		fmt.Fprintf(a.out, "Removed borrower %s (access revoked).\n", sanitizeMenuText(target.Name))
+	} else {
+		fmt.Fprintf(a.out, "Unpaired lender %s.\n", sanitizeMenuText(target.Name))
+	}
+	return nil
+}
+
+// removePeer revokes a borrower (through the daemon when it runs, so its
+// leases end now) or unpairs a lender and forgets its leases.
+func removePeer(ctx context.Context, paths config.Paths, target config.Peer, reason string) error {
 	if target.Role == config.RoleBorrower {
 		_, callErr := service.Call(ctx, paths, service.ControlRequest{
 			Op:     service.OpRevokePeer,
 			PeerID: target.ID,
-			Reason: *reason,
+			Reason: reason,
 		})
 		if callErr != nil {
 			if !errors.Is(callErr, service.ErrDaemonNotRunning) {
@@ -230,7 +244,6 @@ func cmdPeersRemove(ctx context.Context, a *app, args []string) error {
 				return err
 			}
 		}
-		fmt.Fprintf(a.out, "Removed borrower %s (access revoked).\n", sanitizeMenuText(target.Name))
 		return nil
 	}
 
@@ -254,7 +267,6 @@ func cmdPeersRemove(ctx context.Context, a *app, args []string) error {
 			}
 		}
 	}
-	fmt.Fprintf(a.out, "Unpaired lender %s.\n", sanitizeMenuText(target.Name))
 	return nil
 }
 

@@ -370,6 +370,22 @@ func (c *credStore) refresh(ctx context.Context, agent string) bool {
 	if _, err := c.run(rctx, cmd); err != nil && c.logf != nil {
 		c.logf("proxy: %s login refresh failed: %v", agent, err)
 	}
+	// `claude auth status --json` checks auth without renewing an already-expired
+	// OAuth token in newer Claude Code builds. Fall back to a minimal headless
+	// Haiku turn so Claude Code runs its own OAuth refresh flow automatically.
+	if agent == "claude" {
+		if o, err := c.claudeOAuth(); err == nil && o.ExpiresAt > 0 && !time.UnixMilli(o.ExpiresAt).After(c.now()) {
+			fctx, fcancel := context.WithTimeout(context.Background(), refreshTimeout)
+			defer fcancel()
+			fallback := refreshCmd{
+				name: c.claudeBin,
+				args: []string{"-p", "--model", "haiku", "--no-session-persistence", "--tools", "", "."},
+			}
+			if _, err := c.run(fctx, fallback); err != nil && c.logf != nil {
+				c.logf("proxy: claude fallback login refresh failed: %v", err)
+			}
+		}
+	}
 	return true
 }
 

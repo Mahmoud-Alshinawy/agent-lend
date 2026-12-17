@@ -147,6 +147,11 @@ func (p *APIProxy) authorized(r *http.Request) bool {
 		return len(keys) == 1 && subtle.ConstantTimeCompare([]byte(keys[0]), []byte(p.secret)) == 1
 	}
 	cand := r.Header.Get("X-Api-Key")
+	if cand == "" && p.opts.Agent == apiproxy.OpenCodeGoProvider {
+		if keys := r.Header.Values("X-Goog-Api-Key"); len(keys) == 1 {
+			cand = keys[0]
+		}
+	}
 	if v := r.Header.Get("Authorization"); cand == "" && v != "" {
 		if f := strings.Fields(v); len(f) == 2 && strings.EqualFold(f[0], "Bearer") {
 			cand = f[1]

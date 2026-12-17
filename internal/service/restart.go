@@ -26,6 +26,22 @@ func (in *Installer) Restart(ctx context.Context) error {
 	return fmt.Errorf("service restart is not supported on %s", in.GOOS)
 }
 
+// Start starts the installed task or unit now.
+func (in *Installer) Start(ctx context.Context) error {
+	if !in.Installed(ctx) {
+		return errors.New("auto-start is not installed; run agent-lend service install")
+	}
+	switch in.GOOS {
+	case "linux":
+		return in.run(ctx, "systemctl", "--user", "start", SystemdUnitName)
+	case "darwin":
+		return in.run(ctx, "launchctl", "kickstart", in.domain()+"/"+LaunchdLabel)
+	case "windows":
+		return in.startTask(ctx)
+	}
+	return fmt.Errorf("service start is not supported on %s", in.GOOS)
+}
+
 // Wait for the old instance to release its control channel before starting
 // another one. The scheduler can silently ignore a run during shutdown.
 func (in *Installer) stopTask(ctx context.Context) error {

@@ -96,6 +96,15 @@ type LenderConfig struct {
 	// borrower receives when a session ends for good. It costs one small
 	// Haiku call, charged to the lease.
 	SummaryOnCutoff bool `json:"summary_on_cutoff"`
+	// ShareUsageSummary lets paired borrowers see this lender's current
+	// subscription window usage in agents.list. nil means on (the default).
+	ShareUsageSummary *bool `json:"share_usage_summary,omitempty"`
+}
+
+// SharesUsageSummary reports whether agents.list includes live usage
+// summaries. It is on unless the lender explicitly turned it off.
+func (c LenderConfig) SharesUsageSummary() bool {
+	return c.ShareUsageSummary == nil || *c.ShareUsageSummary
 }
 
 // SupportedOpenCodeProviders are candidates for discovery. Every lease still

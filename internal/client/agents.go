@@ -72,22 +72,36 @@ func SanitizeLendableAgents(in []protocol.LendableAgent) []protocol.LendableAgen
 		a.Models = sanitizeLendableModels(a.Models)
 		a.Modes = cleanList(a.Modes)
 		a.ProxyProviders = cleanList(a.ProxyProviders)
+		a.Usage = sanitizeUsageSummary(a.Usage)
 		out = append(out, a)
 	}
 	return out
+}
+
+// sanitizeUsageSummary clamps a lender-supplied usage summary to sane values.
+func sanitizeUsageSummary(in *protocol.AgentUsageSummary) *protocol.AgentUsageSummary {
+	if in == nil {
+		return nil
+	}
+	u := *in
+	u.FiveHourPct, u.WeeklyPct = clampPct(u.FiveHourPct), clampPct(u.WeeklyPct)
+	u.ReservePct = min(max(u.ReservePct, 0), 100)
+	return &u
+}
+
+func clampPct(p *float64) *float64 {
+	if p == nil || math.IsNaN(*p) {
+		return nil
+	}
+	v := min(max(*p, 0), 100)
+	return &v
 }
 
 // sanitizeLendableModels keeps at most protocol.MaxLendableAgents models with
 // a usable id, cleans their strings and clamps percentages to 0..100.
 func sanitizeLendableModels(in []protocol.LendableModel) []protocol.LendableModel {
 	var out []protocol.LendableModel
-	pct := func(p *float64) *float64 {
-		if p == nil || math.IsNaN(*p) {
-			return nil
-		}
-		v := min(max(*p, 0), 100)
-		return &v
-	}
+	pct := clampPct
 	for _, m := range in {
 		if len(out) == protocol.MaxLendableAgents {
 			break

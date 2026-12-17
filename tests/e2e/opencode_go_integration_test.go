@@ -59,7 +59,7 @@ func (u *openCodeGoUpstream) RoundTrip(r *http.Request) (*http.Response, error) 
 				IncludeUsage bool `json:"include_usage"`
 			} `json:"stream_options"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Model != "kimi-k3" || !request.Stream || !request.StreamOptions.IncludeUsage {
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Model == "" || !request.Stream || !request.StreamOptions.IncludeUsage {
 			u.t.Errorf("OpenCode Go generation request = %+v, decode error = %v", request, err)
 		}
 		response.Header.Set("Content-Type", "text/event-stream")
@@ -138,7 +138,7 @@ esac
 			peer := w.join(t)
 			borrower := cli{bin: bin, root: borrowerRoot}
 			stdout, stderr, code := borrower.run(t, "", "use", "--source", "subscription", "--peer-id", peer.ID,
-				"--project", t.TempDir(), "--no-bar", tc.flag, tc.cap, "opencode", "--", "run", "--format", "json", "--title", "OpenCode Go test", "Say hello")
+				"--project", t.TempDir(), "--no-bar", tc.flag, tc.cap, "opencode", "--", "run", "--model", "opencode-go/glm-5.4", "--format", "json", "--title", "OpenCode Go test", "Say hello")
 			if code != 0 || !strings.Contains(stdout, "Go test answer") || strings.Contains(stdout+stderr, goLenderKey) {
 				t.Fatalf("native OpenCode Go exit %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
 			}
@@ -147,7 +147,7 @@ esac
 				t.Fatalf("borrowed leases = %+v, error = %v", leases, err)
 			}
 			lease := leases[0]
-			if lease.Agent != "opencode" || lease.Model != "kimi-k3" || lease.Provider != "opencode-go" || lease.Balance != (protocol.Balance{}) {
+			if lease.Agent != "opencode" || lease.Model != "" || lease.Provider != "opencode-go" || lease.Balance != (protocol.Balance{}) {
 				t.Fatalf("unexpected OpenCode Go launch lease: %+v", lease)
 			}
 

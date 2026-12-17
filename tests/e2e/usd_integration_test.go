@@ -104,7 +104,7 @@ esac
 	}
 	defer px.Close()
 	home := t.TempDir()
-	spec, err := client.BuildLaunch(client.LaunchParams{Agent: "opencode", Provider: "deepseek", Model: a.Model, ProxyURL: px.URL(), Secret: px.Secret(), AgentArgs: []string{"run", "--format", "json", "say hello"}, BaseEnv: []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1", "OPENCODE_DISABLE_AUTOUPDATE=1", "OPENCODE_DISABLE_PROJECT_CONFIG=1"}})
+	spec, err := client.BuildLaunch(client.LaunchParams{Agent: "opencode", Provider: "deepseek", Model: a.Model, ProxyURL: px.URL(), Secret: px.Secret(), AgentArgs: []string{"run", "--format", "json", "--title", "OpenCode USD test", "say hello"}, BaseEnv: []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1", "OPENCODE_DISABLE_AUTOUPDATE=1", "OPENCODE_DISABLE_PROJECT_CONFIG=1"}})
 	if err != nil {
 		t.Fatal(err)
 	}

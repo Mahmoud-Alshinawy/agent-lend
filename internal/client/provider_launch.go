@@ -88,20 +88,26 @@ func buildProviderLaunch(spec LaunchSpec, p LaunchParams) (LaunchSpec, error) {
 		if err != nil {
 			return LaunchSpec{}, err
 		}
-		full := p.Provider + "/" + model
-		config, err := json.Marshal(map[string]any{
+		providerCfg := map[string]any{
+			"npm":     "@ai-sdk/openai-compatible",
+			"options": map[string]any{"baseURL": base, "apiKey": p.Secret},
+		}
+		cfg := map[string]any{
 			"enabled_providers":  []string{p.Provider},
 			"disabled_providers": []string{},
-			"model":              full,
-			"small_model":        full,
 			"share":              "disabled",
-			"provider": map[string]any{p.Provider: map[string]any{
-				"npm":       "@ai-sdk/openai-compatible",
-				"options":   map[string]any{"baseURL": base, "apiKey": p.Secret},
-				"whitelist": []string{model},
-				"models":    map[string]any{model: map[string]string{"id": model, "name": model, "npm": "@ai-sdk/openai-compatible"}},
-			}},
-		})
+			"provider":           map[string]any{p.Provider: providerCfg},
+		}
+		if model != "" {
+			full := p.Provider + "/" + model
+			cfg["model"] = full
+			cfg["small_model"] = full
+			providerCfg["whitelist"] = []string{model}
+			providerCfg["models"] = map[string]any{
+				model: map[string]string{"id": model, "name": model, "npm": "@ai-sdk/openai-compatible"},
+			}
+		}
+		config, err := json.Marshal(cfg)
 		if err != nil {
 			return LaunchSpec{}, err
 		}
@@ -135,7 +141,6 @@ func isolatedOpenCodeEnv(stateDir, provider string) ([]string, error) {
 		"OPENCODE_AUTH_CONTENT={}",
 		"OPENCODE_DISABLE_PROJECT_CONFIG=true",
 		"OPENCODE_DISABLE_AUTOUPDATE=true",
-		"OPENCODE_DISABLE_MODELS_FETCH=true",
 		"OPENCODE_PURE=true",
 	}, nil
 }
@@ -171,11 +176,8 @@ func providerLaunchArgs(p LaunchParams) (string, []string, error) {
 		return strings.TrimPrefix(strings.TrimSpace(model), p.Provider+"/")
 	}
 	approved := normalizeModel(p.LeaseModel)
-	if pinnedOpenCodeProvider(p) {
-		pinned := apiproxy.OpenCodeGoModel
-		if p.Provider == apiproxy.OpenCodeConsoleProvider {
-			pinned = apiproxy.OpenCodeConsoleModel
-		}
+	if p.Agent == "opencode" && p.Provider == apiproxy.OpenCodeConsoleProvider {
+		pinned := apiproxy.OpenCodeConsoleModel
 		if approved != "" && approved != pinned {
 			return "", nil, errors.New("the lease model does not match the pinned OpenCode provider model")
 		}
@@ -213,6 +215,12 @@ func providerLaunchArgs(p LaunchParams) (string, []string, error) {
 		args = append(args, arg)
 	}
 	if approved == "" {
+		if p.Agent == apiproxy.OpenCodeGoProvider {
+			if model != "" && (strings.HasPrefix(model, "-") || strings.ContainsAny(model, "/ \\\t\r\n\x00")) {
+				return "", nil, errors.New("invalid lender-approved provider model")
+			}
+			return model, args, nil
+		}
 		return "", nil, errors.New("provider borrowing requires a lender-approved model")
 	}
 	if model != "" && model != approved {

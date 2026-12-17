@@ -106,33 +106,39 @@ func cmdJoin(ctx context.Context, a *app, args []string) error {
 	if *alias == "" {
 		*alias = payload.Name
 	}
-	code := payload.Code
-
-	paths, err := a.resolvePaths()
+	peer, err := a.joinLender(ctx, client.Endpoints{LAN: *lan, Tailscale: *ts, SPKIPin: *pin}, payload.Code, *alias, *as)
 	if err != nil {
 		return err
+	}
+	fmt.Fprintf(a.out, "Paired with %s. Start a session with `agent-lend use`.\n", peer.Name)
+	return nil
+}
+
+// joinLender redeems a pairing code, saves the lender and initializes
+// borrower.json so new borrowers never have to run `init`.
+func (a *app) joinLender(ctx context.Context, ep client.Endpoints, code, alias, as string) (config.Peer, error) {
+	paths, err := a.resolvePaths()
+	if err != nil {
+		return config.Peer{}, err
 	}
 	bcfg, err := loadBorrower(paths)
 	if err != nil {
-		return err
+		return config.Peer{}, err
 	}
-
-	myName := firstNonEmpty(*as, bcfg.DisplayName)
+	myName := firstNonEmpty(as, bcfg.DisplayName)
 	if myName == "" {
 		myName, _ = os.Hostname()
 	}
-
-	peer, err := client.Join(ctx, client.Endpoints{LAN: *lan, Tailscale: *ts, SPKIPin: *pin}, code, myName, *alias, a.dialOptions(bcfg))
+	peer, err := client.Join(ctx, ep, code, myName, alias, a.dialOptions(bcfg))
 	if err != nil {
 		if reason, ok := strings.CutPrefix(err.Error(), "pairing rejected: "); ok {
-			return fmt.Errorf("the lender refused this invite (%s); each invite works once, so ask the lender for a new one", reason)
+			return config.Peer{}, fmt.Errorf("the lender refused this invite (%s); each invite works once, so ask the lender for a new one", reason)
 		}
-		return err
+		return config.Peer{}, err
 	}
 	if err := client.SaveLender(paths.PeersPath(), peer); err != nil {
-		return err
+		return config.Peer{}, err
 	}
-	// Auto-initialize borrower.json so new borrowers never have to run `init`.
 	changed := false
 	if bcfg.DisplayName == "" && myName != "" {
 		bcfg.DisplayName = myName
@@ -147,11 +153,10 @@ func cmdJoin(ctx context.Context, a *app, args []string) error {
 	}
 	if changed {
 		if err := config.SaveBorrowerConfig(paths.BorrowerConfigPath(), bcfg); err != nil {
-			return err
+			return config.Peer{}, err
 		}
 	}
-	fmt.Fprintf(a.out, "Paired with %s. Start a session with `agent-lend use`.\n", peer.Name)
-	return nil
+	return peer, nil
 }
 
 func (a *app) dialOptions(b config.BorrowerConfig) client.DialOptions {
@@ -499,6 +504,15 @@ func untilText(t *time.Time) string {
 }
 
 func releaseBorrowedLease(ctx context.Context, a *app, paths config.Paths, bcfg config.BorrowerConfig, book *client.LeaseBook, lease client.BorrowedLease, summary bool) error {
+	if err := releaseLeaseQuietly(ctx, a, paths, bcfg, book, lease, "released by borrower", summary); err != nil {
+		return err
+	}
+	fmt.Fprintf(a.out, "Released lease %s.\n", sanitizeMenuText(lease.LeaseID))
+	return nil
+}
+
+// releaseLeaseQuietly ends a borrowed lease on its lender and forgets it here.
+func releaseLeaseQuietly(ctx context.Context, a *app, paths config.Paths, bcfg config.BorrowerConfig, book *client.LeaseBook, lease client.BorrowedLease, reason string, summary bool) error {
 	peer, err := client.FindLender(paths.PeersPath(), lease.PeerID, "")
 	if err != nil {
 		return err
@@ -508,14 +522,13 @@ func releaseBorrowedLease(ctx context.Context, a *app, paths config.Paths, bcfg 
 		return err
 	}
 	defer func() { _ = conn.Close() }()
-	if err := conn.ReleaseLease(ctx, lease.LeaseID, "released by borrower", summary); err != nil {
+	if err := conn.ReleaseLease(ctx, lease.LeaseID, reason, summary); err != nil {
 		return err
 	}
 	if err := book.Remove(lease.LeaseID); err != nil {
 		return err
 	}
 	_ = client.NewHistoryBook(paths.DataDir).MarkLeaseEnded(lease.LeaseID, time.Now())
-	fmt.Fprintf(a.out, "Released lease %s.\n", sanitizeMenuText(lease.LeaseID))
 	return nil
 }
 

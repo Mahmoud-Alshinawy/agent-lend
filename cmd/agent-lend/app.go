@@ -48,6 +48,9 @@ type app struct {
 	installer func() (*service.Installer, error)
 	// daemon adjusts daemon options before start (tests inject mocks).
 	daemon func(*service.DaemonOptions)
+	// spawnDaemon starts a background daemon for `api service start`
+	// (default: a detached `agent-lend daemon` process).
+	spawnDaemon func(config.Paths) error
 
 	stdin *bufio.Reader
 	ctx   context.Context
@@ -101,6 +104,8 @@ func commands() []command {
 		{name: "_mcp-bridge", hidden: true, run: cmdMCPBridge},
 		{name: "_agy-hook", hidden: true, run: cmdAgyHook},
 		{name: "_statusline", hidden: true, run: cmdStatusLine},
+		// Machine-readable JSON/NDJSON bridge for apps that drive agent-lend.
+		{name: "api", hidden: true, summary: "Machine-readable JSON interface", run: cmdAPI},
 	}
 }
 

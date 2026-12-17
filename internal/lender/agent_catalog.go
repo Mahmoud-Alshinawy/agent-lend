@@ -409,13 +409,71 @@ func (d *Daemon) LendableAgents(ctx context.Context, refresh bool) ([]AgentAvail
 	}
 	list := withGemini(BuildAgentAvailability(dets, cfg), d.paths, cfg)
 	list = append(list, openCodeGoAvailability(dets, cfg))
+	if cfg.SharesUsageSummary() {
+		d.refreshCatalogUsage(ctx, list)
+	}
 	// Window availability changes independently of cached binary detection.
 	for i := range list {
 		if list[i].Name == "codex" && list[i].Available {
 			list[i].CodexFiveHour = d.quota.FreshReading("codex").FiveHour != nil
 		}
 	}
+	applyUsageSharing(list, cfg, d.quota)
 	return list, nil
+}
+
+// usageSummaryAgents are the subscription agents whose window usage a lender
+// may share in agents.list.
+var usageSummaryAgents = []string{"claude", "codex", protocol.AgentOpenCodeGo}
+
+// applyUsageSharing adds (or, when the lender opted out, strips) the live
+// usage summary each available subscription agent reports to borrowers.
+func applyUsageSharing(list []AgentAvailability, cfg config.LenderConfig, quota *QuotaEngine) {
+	share := cfg.SharesUsageSummary() && quota != nil
+	for i := range list {
+		a := &list[i]
+		a.Usage = nil
+		if !share {
+			for j := range a.Models {
+				a.Models[j].FiveHourPct, a.Models[j].WeeklyPct = nil, nil
+			}
+			continue
+		}
+		if !a.Available || !slices.Contains(usageSummaryAgents, a.Name) {
+			continue
+		}
+		a.Usage = usageSummary(quota.FreshReading(a.Name), quota.ReservePct())
+	}
+}
+
+func usageSummary(r UsageReading, reservePct int) *protocol.AgentUsageSummary {
+	u := &protocol.AgentUsageSummary{ReservePct: reservePct}
+	var observed time.Time
+	if w := r.FiveHour; w != nil {
+		pct := w.UsedPct
+		u.FiveHourPct = &pct
+		if !w.ResetsAt.IsZero() {
+			t := w.ResetsAt.UTC()
+			u.FiveHourResetsAt = &t
+		}
+		observed = w.ObservedAt
+	}
+	if w := r.SevenDay; w != nil {
+		pct := w.UsedPct
+		u.WeeklyPct = &pct
+		if !w.ResetsAt.IsZero() {
+			t := w.ResetsAt.UTC()
+			u.WeeklyResetsAt = &t
+		}
+		if w.ObservedAt.After(observed) {
+			observed = w.ObservedAt
+		}
+	}
+	if !observed.IsZero() {
+		t := observed.UTC()
+		u.ObservedAt = &t
+	}
+	return u
 }
 
 // DetectLendableAgents runs detection once without a daemon, for doctor when
@@ -456,6 +514,7 @@ func (d *Daemon) policyConfig() config.LenderConfig {
 	cfg.AllowedOpenCodeProviders = fresh.AllowedOpenCodeProviders
 	cfg.OpenCodeProviderEndpoints = fresh.OpenCodeProviderEndpoints
 	cfg.OpenCodeGoEnabled = fresh.OpenCodeGoEnabled
+	cfg.ShareUsageSummary = fresh.ShareUsageSummary
 	return cfg
 }
 

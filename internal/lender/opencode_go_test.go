@@ -70,8 +70,9 @@ func newGoHarness(t *testing.T, enabled bool, handle func(*http.Request, []byte)
 func (h *proxyHarness) approveGo(req protocol.LeaseRequest) protocol.LeaseApproval {
 	h.t.Helper()
 	approval := h.conn.requestLease(req)
+	wantModel := strings.TrimPrefix(strings.TrimSpace(req.RequestedModel), apiproxy.OpenCodeGoProvider+"/")
 	if !approval.Approved || approval.Agent != openCodeGo || approval.USDVersion != 0 || approval.Budget != 0 ||
-		approval.Model != apiproxy.OpenCodeGoModel || !slices.Equal(approval.AllowedModels, []string{apiproxy.OpenCodeGoModel}) {
+		approval.Model != wantModel {
 		h.t.Fatalf("invalid Go approval: %+v", approval)
 	}
 	check, found := h.d.quota.GetLease(approval.LeaseID)
@@ -225,8 +226,9 @@ func TestOpenCodeGoCapsAndRoute(t *testing.T) {
 			}
 			h.approveGo(req)
 			for _, tc := range []struct{ path, body string }{
-				{"/responses", goGeneration}, {"/usage", goGeneration}, {"/chat/completions?unused=1", goGeneration},
-				{"/chat/completions", `{"model":"not-go"}`}, {"/chat/completions", `{"model":"` + apiproxy.OpenCodeGoModel + `","models":["fallback"]}`},
+				{"/usage", goGeneration}, {"/chat/completions?unused=1", goGeneration},
+				{"/chat/completions", `{"model":"` + apiproxy.OpenCodeGoModel + `","models":["fallback"]}`},
+				{"/chat/completions", `{"model":"glm-5.4","billing_source":"balance"}`},
 			} {
 				if resp, _ := h.do(http.MethodPost, tc.path, nil, tc.body); resp.StatusCode < 400 || h.up.n() != 1 {
 					t.Fatalf("forbidden request reached upstream: %s %s (%d)", tc.path, tc.body, resp.StatusCode)
@@ -277,5 +279,82 @@ func TestOpenCodeGoBillingAudit(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestOpenCodeGoMultiProtocolModels(t *testing.T) {
+	now := time.Now().UTC()
+	var seenURLs []string
+	h, _ := newGoHarness(t, true, func(r *http.Request, body []byte) *http.Response {
+		if r.Method == http.MethodGet {
+			return respond(200, nil, strings.NewReader(goMeters(now, 10, 20, 30)))
+		}
+		seenURLs = append(seenURLs, r.URL.String())
+		switch r.URL.Path {
+		case "/inference/go/openai/v1/chat/completions":
+			if r.Header.Get("Authorization") != "Bearer "+lenderToken {
+				t.Errorf("chat/completions missing bearer token")
+			}
+			if !strings.Contains(string(body), `"stream_options":{"include_usage":true}`) {
+				t.Errorf("chat/completions missing stream_options: %s", body)
+			}
+			return respond(200, nil, strings.NewReader(goCompletion("go")))
+		case "/inference/go/openai/v1/responses":
+			if r.Header.Get("Authorization") != "Bearer "+lenderToken {
+				t.Errorf("responses missing bearer token")
+			}
+			if strings.Contains(string(body), "stream_options") {
+				t.Errorf("responses must not inject stream_options: %s", body)
+			}
+			return respond(200, nil, strings.NewReader(`{"id":"resp_1","usage":{"input_tokens":5,"output_tokens":3}}`))
+		case "/inference/go/anthropic/v1/messages":
+			if r.Header.Get("X-Api-Key") != lenderToken || r.Header.Get("Authorization") != "" {
+				t.Errorf("messages wrong auth headers: x-api-key=%q auth=%q", r.Header.Get("X-Api-Key"), r.Header.Get("Authorization"))
+			}
+			if r.Header.Get("Anthropic-Version") != "2023-06-01" || r.Header.Get("Anthropic-Beta") != "interleaved-thinking-2025-05-14" {
+				t.Errorf("messages missing anthropic headers: version=%q beta=%q", r.Header.Get("Anthropic-Version"), r.Header.Get("Anthropic-Beta"))
+			}
+			if strings.Contains(string(body), "stream_options") {
+				t.Errorf("messages must not inject stream_options: %s", body)
+			}
+			return respond(200, nil, strings.NewReader(`{"id":"msg_1","usage":{"input_tokens":5,"output_tokens":3}}`))
+		case "/inference/go/google/v1beta/interactions":
+			if r.Header.Get("X-Goog-Api-Key") != lenderToken || r.Header.Get("Authorization") != "" {
+				t.Errorf("interactions wrong auth headers: x-goog-api-key=%q auth=%q", r.Header.Get("X-Goog-Api-Key"), r.Header.Get("Authorization"))
+			}
+			if strings.Contains(string(body), "stream_options") {
+				t.Errorf("interactions must not inject stream_options: %s", body)
+			}
+			return respond(200, nil, strings.NewReader(`{"id":"int_1"}`))
+		default:
+			t.Errorf("unexpected upstream URL %s", r.URL.String())
+			return respond(404, nil, strings.NewReader(`{}`))
+		}
+	})
+	h.approveGo(goRequest())
+
+	cases := []struct {
+		path string
+		hdr  map[string]string
+		body string
+	}{
+		{"/chat/completions", nil, `{"model":"glm-5.4","stream":true,"messages":[{"role":"user","content":"hi"}]}`},
+		{"/responses", nil, `{"model":"gpt-6-luna","stream":true,"input":"hi"}`},
+		{"/messages", map[string]string{"Anthropic-Version": "2023-06-01", "Anthropic-Beta": "interleaved-thinking-2025-05-14"}, `{"model":"claude-haiku-5-5","stream":true,"messages":[{"role":"user","content":"hi"}]}`},
+		{"/interactions", nil, `{"model":"gemini-4-argon","stream":true,"input":"hi"}`},
+	}
+	for _, tc := range cases {
+		if resp, msg := h.do(http.MethodPost, tc.path, tc.hdr, tc.body); resp.StatusCode != 200 {
+			t.Fatalf("%s failed: %d %s", tc.path, resp.StatusCode, msg)
+		}
+	}
+	wantURLs := []string{
+		"https://opencode.ai/inference/go/openai/v1/chat/completions",
+		"https://opencode.ai/inference/go/openai/v1/responses",
+		"https://opencode.ai/inference/go/anthropic/v1/messages",
+		"https://opencode.ai/inference/go/google/v1beta/interactions",
+	}
+	if strings.Join(seenURLs, ",") != strings.Join(wantURLs, ",") {
+		t.Fatalf("unexpected upstream URLs: got %v, want %v", seenURLs, wantURLs)
 	}
 }

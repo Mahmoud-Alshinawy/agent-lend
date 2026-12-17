@@ -52,7 +52,6 @@ func openCodeGoAvailability(dets []AgentDetection, cfg config.LenderConfig) Agen
 		a.ProxyVersion = protocol.ProxyProtocolVersion
 		a.Providers = []string{apiproxy.OpenCodeGoProvider}
 		a.ProxyProviders = a.Providers
-		a.Models = []protocol.LendableModel{{ID: apiproxy.OpenCodeGoModel}}
 	}
 	return a
 }
@@ -61,8 +60,6 @@ func openCodeGoProblem(cfg config.LenderConfig, det adapters.DetectResult) strin
 	switch {
 	case !cfg.OpenCodeGoEnabled:
 		return reasonOpenCodeGoOff
-	case !modelAllowed(cfg.AllowedModels, apiproxy.OpenCodeGoModel):
-		return "lender disallows the OpenCode Go model " + apiproxy.OpenCodeGoModel
 	case det.Binary == "":
 		return "OpenCode is not installed on the lender"
 	case det.CheckFailed:
@@ -87,8 +84,8 @@ func (d *Daemon) validateOpenCodeGoLease(ctx context.Context, cfg config.LenderC
 	case !validPct(req.WeeklyPct) || !validPct(req.FiveHourPct):
 		return errors.New("OpenCode Go caps must be percentages from 0 to 100")
 	}
-	if model := strings.TrimSpace(req.RequestedModel); model != "" && model != apiproxy.OpenCodeGoModel && model != apiproxy.OpenCodeGoProvider+"/"+apiproxy.OpenCodeGoModel {
-		return errors.New("OpenCode Go only allows " + apiproxy.OpenCodeGoModel)
+	if model := strings.TrimPrefix(strings.TrimSpace(req.RequestedModel), apiproxy.OpenCodeGoProvider+"/"); model != "" && !modelAllowed(cfg.AllowedModels, model) {
+		return errors.New("lender disallows OpenCode Go model " + model)
 	}
 	ad, err := d.adapters.Resolve(openCodeGoIntegration, false)
 	if err != nil {
@@ -321,7 +318,7 @@ func (u openCodeGoUsage) blocked(reserve int, now time.Time) (refusal, bool) {
 }
 
 // Require usage in streaming responses so capped leases can account for them.
-func prepareOpenCodeGoStream(body []byte) ([]byte, error) {
+func prepareOpenCodeGoStream(path string, body []byte) ([]byte, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(body, &fields); err != nil {
 		return nil, err
@@ -341,14 +338,14 @@ func prepareOpenCodeGoStream(body []byte) ([]byte, error) {
 		if err := json.Unmarshal(stream, &enabled); err != nil {
 			return nil, errors.New(`request body's "stream" is not a boolean`)
 		}
-		if enabled {
+		if enabled && path == "/chat/completions" {
 			fields["stream_options"] = json.RawMessage(`{"include_usage":true}`)
 		}
 	}
 	return json.Marshal(fields)
 }
 
-func (p *apiProxy) serveOpenCodeGo(ctx context.Context, stream net.Conn, rec LeaseRecord, up apiproxy.Upstream, rt apiproxy.Route, req *http.Request, body []byte, refuse func(refusal), logLine func(string, string, int, int64, string)) {
+func (p *apiProxy) serveOpenCodeGo(ctx context.Context, stream net.Conn, rec LeaseRecord, up apiproxy.Upstream, rt apiproxy.Route, req *http.Request, body []byte, model string, refuse func(refusal), logLine func(string, string, int, int64, string)) {
 	timer := time.NewTimer(p.slotWait)
 	defer timer.Stop()
 	select {
@@ -416,41 +413,65 @@ func (p *apiProxy) serveOpenCodeGo(ctx context.Context, stream net.Conn, rec Lea
 		refuse(refusal{status: http.StatusForbidden, kind: apiproxy.RefusalForbidden, message: "agent-lend: the OpenCode Go request is no longer authorized"})
 		return
 	}
-	out, err := http.NewRequestWithContext(ctx, http.MethodPost, up.Target(rt, "").String(), bytes.NewReader(body))
+	var bodyReader io.Reader = http.NoBody
+	if len(body) > 0 {
+		bodyReader = bytes.NewReader(body)
+	}
+	out, err := http.NewRequestWithContext(ctx, req.Method, up.Target(rt, req.URL.RawQuery).String(), bodyReader)
 	if err != nil {
 		refuse(refusal{status: http.StatusBadGateway, kind: apiproxy.RefusalUpstream, message: "agent-lend: could not prepare the OpenCode Go request"})
 		return
 	}
 	headers := apiproxy.RequestHeaders(req.Header)
 	up.RewriteHeaders(headers, p.creds.identity())
-	out.Header.Set("Content-Type", "application/json")
+	if len(body) > 0 {
+		out.Header.Set("Content-Type", "application/json")
+	}
 	out.Header.Set("User-Agent", "agent-lend")
-	out.Header.Set("Authorization", creds.headers["Authorization"])
+	rawKey := strings.TrimPrefix(creds.headers["Authorization"], "Bearer ")
+	switch rt.Path {
+	case "/messages":
+		out.Header.Set("X-Api-Key", rawKey)
+		out.Header.Set("Anthropic-Version", nonEmpty(headers.Get("Anthropic-Version"), "2023-06-01"))
+		if beta := headers.Get("Anthropic-Beta"); beta != "" {
+			out.Header.Set("Anthropic-Beta", beta)
+		}
+	case "/interactions":
+		out.Header.Set("X-Goog-Api-Key", rawKey)
+	default:
+		out.Header.Set("Authorization", creds.headers["Authorization"])
+	}
 	out.Header.Set("X-OpenCode-Session", nonEmpty(headers.Get("X-OpenCode-Session"), rec.ID))
 	// The same lender credential covers both meter reads and generation.
 	resp, err := p.client.Do(out)
 	var usage proxyUsage
 	var auditFailure string
 	if err != nil {
-		usage = subscriptionResponseUsage(nil, true)
+		if rt.Model {
+			usage = subscriptionResponseUsage(nil, true)
+		}
 		refuse(refusal{status: http.StatusBadGateway, kind: apiproxy.RefusalUpstream, message: "agent-lend: the lender could not reach OpenCode Go"})
 	} else {
 		n, scan := p.relay(ctx, stream, resp, creds.secrets)
 		_ = resp.Body.Close()
-		logLine(req.Method, rt.Path, resp.StatusCode, n, apiproxy.OpenCodeGoModel)
-		usage = subscriptionResponseUsage(scan, resp.StatusCode < 300 || resp.StatusCode >= 500)
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			source := ""
-			if scan != nil {
-				source = scan.OpenCodeBillingSource
-			}
-			switch source {
-			case "go", "go-plus":
-			case "":
-				auditFailure = "OpenCode Go did not confirm subscription billing. Further generation is blocked for this lease."
-			default:
-				auditFailure = "OpenCode Go reported non-subscription billing. " + reasonOpenCodeGoBillingBlocked
-				p.goBillingBlocked.Store(true)
+		logLine(req.Method, rt.Path, resp.StatusCode, n, model)
+		if rt.Model {
+			usage = subscriptionResponseUsage(scan, resp.StatusCode < 300 || resp.StatusCode >= 500)
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				source := ""
+				if scan != nil {
+					source = scan.OpenCodeBillingSource
+				}
+				switch source {
+				case "go", "go-plus":
+				case "":
+					if rt.Path == "/chat/completions" {
+						auditFailure = "OpenCode Go did not confirm subscription billing. Further generation is blocked for this lease."
+					}
+				default:
+					auditFailure = "OpenCode Go reported non-subscription billing. " + reasonOpenCodeGoBillingBlocked
+					p.goBillingBlocked.Store(true)
+				}
 			}
 		}
 	}

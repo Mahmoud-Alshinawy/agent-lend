@@ -37,6 +37,10 @@ type LaunchParams struct {
 	StateDir string
 	// StatusLine is the Claude status-line decision (Claude only).
 	StatusLine StatusLineDecision
+	// Driver builds the configuration for an external driver (such as an
+	// IDE that runs `codex app-server` itself): the agent CLI need not be
+	// installed here, and no status line or status-channel env is added.
+	Driver bool
 }
 
 // LaunchSpec is the command to run.
@@ -144,7 +148,13 @@ func FindAgentCLI(agent string) (string, error) {
 func BuildLaunch(p LaunchParams) (LaunchSpec, error) {
 	path, err := FindAgentCLI(p.Agent)
 	if err != nil {
-		return LaunchSpec{}, err
+		if !p.Driver {
+			return LaunchSpec{}, err
+		}
+		path = ""
+	}
+	if p.Driver {
+		p.StatusLine = StatusLineDecision{}
 	}
 	p.Provider = strings.ToLower(strings.TrimSpace(p.Provider))
 	wire, err := LaunchWire(p.Agent, p.Provider)
@@ -161,6 +171,9 @@ func BuildLaunch(p LaunchParams) (LaunchSpec, error) {
 	}
 	var add []string
 	addStatus := func() {
+		if p.Driver {
+			return
+		}
 		add = append(add, EnvStatusAddr+"="+p.StatusAddr, EnvStatusKey+"="+p.StatusKey)
 	}
 	model := strings.TrimSpace(p.Model)
@@ -212,10 +225,17 @@ func BuildLaunch(p LaunchParams) (LaunchSpec, error) {
 			"-c", "model_providers.agentlend.base_url="+tomlString(p.ProxyURL),
 			"-c", `model_providers.agentlend.wire_api="responses"`,
 			"-c", "model_providers.agentlend.env_key="+tomlString(EnvProxyToken),
+			// The proxy holds the lender's login and speaks HTTP/SSE only, so
+			// Codex (including `codex app-server`) needs no local ChatGPT
+			// login and must not try the websocket transport.
+			"-c", "model_providers.agentlend.requires_openai_auth=false",
+			"-c", "model_providers.agentlend.supports_websockets=false",
+		)
+		if !p.Driver {
 			// Codex reads the lender's windows from the passed-through
 			// x-codex-* headers and shows them natively.
-			"-c", `tui.status_line=["model-with-reasoning","five-hour-limit","weekly-limit","context-remaining"]`,
-		)
+			spec.Args = append(spec.Args, "-c", `tui.status_line=["model-with-reasoning","five-hour-limit","weekly-limit","context-remaining"]`)
+		}
 		if model != "" && !hasFlag(p.AgentArgs, "-m") && !hasFlag(p.AgentArgs, "--model") {
 			spec.Args = append(spec.Args, "-c", "model="+tomlString(model))
 		}

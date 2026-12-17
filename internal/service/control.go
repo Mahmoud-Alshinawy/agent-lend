@@ -42,6 +42,15 @@ const (
 	OpStatus     = "status"
 	// OpAgents re-detects the lendable agents and returns them (doctor).
 	OpAgents = "agents"
+	// OpWatchApprovals holds the connection open and streams NDJSON
+	// PendingApprovalEvent lines; while connected, lease approvals are
+	// answered in-app instead of by a native dialog.
+	OpWatchApprovals = "watch_approvals"
+	// OpDecideApproval answers a pending in-app approval.
+	OpDecideApproval = "decide_approval"
+	// OpShutdown asks the daemon process to exit cleanly (exit status 0, so
+	// service managers do not restart it).
+	OpShutdown = "shutdown"
 )
 
 // ControlRequest is one CLI request to the daemon.
@@ -51,6 +60,9 @@ type ControlRequest struct {
 	LeaseID string `json:"lease_id,omitempty"`
 	PeerID  string `json:"peer_id,omitempty"`
 	Reason  string `json:"reason,omitempty"`
+	// ApprovalID and Approved are OpDecideApproval's arguments.
+	ApprovalID string `json:"approval_id,omitempty"`
+	Approved   bool   `json:"approved,omitempty"`
 }
 
 // ControlResponse is the daemon's reply.
@@ -124,17 +136,22 @@ func controlInfoPath(p config.Paths) string { return filepath.Join(p.DataDir, co
 // controlHandler answers one request.
 type controlHandler func(ctx context.Context, req ControlRequest) ControlResponse
 
+// controlStreamer serves a long-lived authenticated connection for ops it
+// claims (it returns false for every other op).
+type controlStreamer func(req ControlRequest, conn net.Conn) bool
+
 type controlServer struct {
 	ln      net.Listener
 	cleanup func()
 	secret  string
 	handle  controlHandler
+	stream  controlStreamer
 	info    string
 	wg      sync.WaitGroup
 	once    sync.Once
 }
 
-func startControlServer(paths config.Paths, handle controlHandler) (*controlServer, error) {
+func startControlServer(paths config.Paths, handle controlHandler, stream ...controlStreamer) (*controlServer, error) {
 	if daemonAnswers(paths) {
 		return nil, errors.New("another agent-lend daemon is already running")
 	}
@@ -154,6 +171,9 @@ func startControlServer(paths config.Paths, handle controlHandler) (*controlServ
 		secret:  hex.EncodeToString(raw[:]),
 		handle:  handle,
 		info:    controlInfoPath(paths),
+	}
+	if len(stream) > 0 {
+		s.stream = stream[0]
 	}
 	data, err := json.Marshal(controlInfo{Addr: addr, Secret: s.secret, PID: os.Getpid()})
 	if err != nil {
@@ -212,6 +232,9 @@ func (s *controlServer) serve(conn net.Conn) {
 	}
 	if len(req.Secret) != len(s.secret) || subtle.ConstantTimeCompare([]byte(req.Secret), []byte(s.secret)) != 1 {
 		_ = json.NewEncoder(conn).Encode(ControlResponse{Error: "unauthorized"})
+		return
+	}
+	if s.stream != nil && s.stream(req, conn) {
 		return
 	}
 	timeout := controlTimeout(req.Op)

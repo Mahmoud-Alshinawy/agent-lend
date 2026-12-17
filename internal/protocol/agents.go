@@ -1,5 +1,7 @@
 package protocol
 
+import "time"
+
 // AgentOpenCodeGo is the wire agent for OpenCode Go subscription leases.
 const AgentOpenCodeGo = "opencode-go"
 
@@ -62,6 +64,21 @@ type LendableAgent struct {
 	// models whose quota group still has room, most headroom first. The first
 	// entry is the default. Absent when the lender can't tell.
 	Models []LendableModel `json:"models,omitempty"`
+	// Usage is the lender account's live subscription window usage for this
+	// agent. Absent when the lender turned share_usage_summary off, the agent
+	// is unavailable, or the lender predates usage sharing.
+	Usage *AgentUsageSummary `json:"usage,omitempty"`
+}
+
+// AgentUsageSummary is a lender's latest known subscription usage for one
+// agent. A nil percentage means that window has no fresh reading.
+type AgentUsageSummary struct {
+	FiveHourPct      *float64   `json:"five_hour_pct,omitempty"`
+	FiveHourResetsAt *time.Time `json:"five_hour_resets_at,omitempty"`
+	WeeklyPct        *float64   `json:"weekly_pct,omitempty"`
+	WeeklyResetsAt   *time.Time `json:"weekly_resets_at,omitempty"`
+	ReservePct       int        `json:"reserve_pct,omitempty"`
+	ObservedAt       *time.Time `json:"observed_at,omitempty"`
 }
 
 // LendableModel is one model an agent can be lent with, and the current

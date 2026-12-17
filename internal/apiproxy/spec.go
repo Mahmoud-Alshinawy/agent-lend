@@ -46,6 +46,9 @@ type Route struct {
 	Model bool
 	// Query lists the query keys passed through; any other key is refused.
 	Query []string
+	// Base optionally overrides Upstream.Base for fixed multi-dialect upstreams
+	// such as OpenCode Go (openai, anthropic, google).
+	Base *url.URL
 }
 
 // Upstream is a fixed destination: the borrower never chooses the host.
@@ -69,9 +72,11 @@ const (
 	opencodeConsoleBaseURL  = "https://opencode.ai/inference/openai/v1"
 	// OpenCodeGoProvider identifies the Go subscription endpoint.
 	OpenCodeGoProvider = "opencode-go"
-	// OpenCodeGoModel is the Go plan's pinned Chat Completions model.
-	OpenCodeGoModel   = "kimi-k3"
-	opencodeGoBaseURL = "https://opencode.ai/inference/go/openai/v1"
+	// OpenCodeGoModel is the Go plan's default Chat Completions model name.
+	OpenCodeGoModel            = "kimi-k3"
+	opencodeGoBaseURL          = "https://opencode.ai/inference/go/openai/v1"
+	opencodeGoAnthropicBaseURL = "https://opencode.ai/inference/go/anthropic/v1"
+	opencodeGoGoogleBaseURL    = "https://opencode.ai/inference/go/google/v1beta"
 )
 
 // DefaultOpenCodeEndpoints are built in so a lender only lists provider names.
@@ -93,6 +98,14 @@ var anthropicRoutes = []Route{
 var openAIRoutes = []Route{
 	{Method: http.MethodPost, Path: "/responses", Model: true},
 	{Method: http.MethodPost, Path: "/chat/completions", Model: true},
+	{Method: http.MethodGet, Path: "/models"},
+}
+
+var openCodeGoRoutes = []Route{
+	{Method: http.MethodPost, Path: "/responses", Model: true},
+	{Method: http.MethodPost, Path: "/chat/completions", Model: true},
+	{Method: http.MethodPost, Path: "/messages", Model: true, Query: []string{"beta"}, Base: mustURL(opencodeGoAnthropicBaseURL)},
+	{Method: http.MethodPost, Path: "/interactions", Model: true, Base: mustURL(opencodeGoGoogleBaseURL)},
 	{Method: http.MethodGet, Path: "/models"},
 }
 
@@ -136,7 +149,7 @@ func OpenCodeUpstream(provider string, extra map[string]Endpoint) (Upstream, err
 			Provider: OpenCodeGoProvider,
 			Wire:     WireOpenAI,
 			Base:     mustURL(opencodeGoBaseURL),
-			Routes:   []Route{{Method: http.MethodPost, Path: "/chat/completions", Model: true}},
+			Routes:   openCodeGoRoutes,
 		}, nil
 	}
 	ep, ok := extra[provider]
@@ -228,8 +241,12 @@ func (u Upstream) Match(r *http.Request) (Route, error) {
 // Target builds the upstream URL for an allowed route. The host and base
 // path always come from u; only the route path and allowed query are added.
 func (u Upstream) Target(rt Route, rawQuery string) *url.URL {
-	t := *u.Base
-	t.Path = strings.TrimRight(u.Base.Path, "/") + rt.Path
+	base := u.Base
+	if rt.Base != nil {
+		base = rt.Base
+	}
+	t := *base
+	t.Path = strings.TrimRight(base.Path, "/") + rt.Path
 	t.RawPath = ""
 	t.RawQuery = ""
 	if rawQuery != "" {

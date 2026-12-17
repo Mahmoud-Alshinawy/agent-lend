@@ -202,34 +202,42 @@ func cmdConfig(_ context.Context, a *app, args []string) error {
 		if len(pos) != 3 {
 			return usagef("config set takes a key and a value")
 		}
-		if section == "lender" {
-			cfg, err := loadLender(paths)
-			if err != nil {
-				return err
-			}
-			if err := setField(&cfg, field, pos[2]); err != nil {
-				return usageError{err.Error()}
-			}
-			if field == "reserve_pct" {
-				if err := lender.ValidateReservePct(cfg.ReservePct); err != nil {
-					return usageError{err.Error()}
-				}
-			}
-			if field == "opencode_go_enabled" && cfg.OpenCodeGoEnabled {
-				fmt.Fprintln(a.err, "Confirm Use balance is off and the paid budget is $0 in the OpenCode workspace before enabling Go lending. Agent-lend cannot verify these settings.")
-			}
-			return config.SaveLenderConfig(paths.LenderConfigPath(), cfg)
-		}
-		cfg, err := loadBorrower(paths)
+		return a.setConfigKey(paths, section, field, pos[2])
+	}
+	return usagef("config needs get or set, not %q", pos[0])
+}
+
+// setConfigKey validates and saves one lender.* or borrower.* setting.
+func (a *app) setConfigKey(paths config.Paths, section, field, raw string) error {
+	if section == "lender" {
+		cfg, err := loadLender(paths)
 		if err != nil {
 			return err
 		}
-		if err := setField(&cfg, field, pos[2]); err != nil {
+		if err := setField(&cfg, field, raw); err != nil {
 			return usageError{err.Error()}
 		}
-		return config.SaveBorrowerConfig(paths.BorrowerConfigPath(), cfg)
+		if field == "reserve_pct" {
+			if err := lender.ValidateReservePct(cfg.ReservePct); err != nil {
+				return usageError{err.Error()}
+			}
+		}
+		if field == "opencode_go_enabled" && cfg.OpenCodeGoEnabled {
+			fmt.Fprintln(a.err, "Confirm Use balance is off and the paid budget is $0 in the OpenCode workspace before enabling Go lending. Agent-lend cannot verify these settings.")
+		}
+		return config.SaveLenderConfig(paths.LenderConfigPath(), cfg)
 	}
-	return usagef("config needs get or set, not %q", pos[0])
+	if section != "borrower" {
+		return usagef("unknown key %q (run `agent-lend config -h` for the list)", section+"."+field)
+	}
+	cfg, err := loadBorrower(paths)
+	if err != nil {
+		return err
+	}
+	if err := setField(&cfg, field, raw); err != nil {
+		return usageError{err.Error()}
+	}
+	return config.SaveBorrowerConfig(paths.BorrowerConfigPath(), cfg)
 }
 
 var durationType = reflect.TypeOf(config.Duration{})
@@ -276,6 +284,9 @@ func getField(ptr any, key string) (string, error) {
 		return f.Interface().(config.Duration).String(), nil
 	case f.Kind() == reflect.Slice:
 		return strings.Join(f.Interface().([]string), ","), nil
+	case isBoolPtr(f):
+		// Optional booleans (share_usage_summary) default to on when unset.
+		return strconv.FormatBool(f.IsNil() || f.Elem().Bool()), nil
 	}
 	return fmt.Sprint(f.Interface()), nil
 }
@@ -306,6 +317,12 @@ func setField(ptr any, key, raw string) error {
 			return fmt.Errorf("%s needs true or false", key)
 		}
 		f.SetBool(b)
+	case isBoolPtr(f):
+		b, err := strconv.ParseBool(raw)
+		if err != nil {
+			return fmt.Errorf("%s needs true or false", key)
+		}
+		f.Set(reflect.ValueOf(&b))
 	case f.Kind() == reflect.Slice:
 		var items listFlag
 		_ = items.Set(raw)
@@ -314,4 +331,8 @@ func setField(ptr any, key, raw string) error {
 		return fmt.Errorf("%s cannot be set from the command line", key)
 	}
 	return nil
+}
+
+func isBoolPtr(f reflect.Value) bool {
+	return f.Kind() == reflect.Pointer && f.Type().Elem().Kind() == reflect.Bool
 }

@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
 
@@ -109,85 +109,92 @@ func (a *app) useProxy(ctx context.Context, env sessionEnv, r proxyRun) error {
 			}
 			env.peer = peer
 		}
-		conn, err = client.Connect(ctx, peer, a.dialOptions(env.bcfg))
+		conn, lease, st, err = a.acquireProxyLease(ctx, env, peer, r, a.waitingForApproval)
 		if err != nil {
 			return err
 		}
-		agent, req, err := a.prepareProxyRequest(ctx, conn, peer.Name, r)
-		if err != nil {
-			_ = conn.Close()
-			return err
-		}
-		if !r.agentSpecified {
-			if agent == "opencode" {
-				if err := client.ValidateOpenCodeArgs(r.agentArgs); err != nil {
-					_ = conn.Close()
-					return err
-				}
-			}
-			if _, err := client.FindAgentCLI(agent); err != nil {
-				_ = conn.Close()
-				return a.notInstalled(agent)
-			}
-		}
-		if agent == "agy" {
-			if err := a.prepareAgyProxy(ctx, &req, r.agentArgs); err != nil {
-				_ = conn.Close()
-				return err
-			}
-		}
-		a.waitingForApproval(req, peer.Name)
-		approval, err := conn.RequestLease(ctx, req)
-		if err != nil {
-			_ = conn.Close()
-			return err
-		}
-		if approval.Mode != protocol.ModeProxy {
-			// An old lender granted a chat lease: give it back.
-			_ = conn.ReleaseLease(ctx, approval.LeaseID, "proxy mode unsupported", false)
-			_ = conn.Close()
-			return errLenderTooOld(peer.Name)
-		}
-		nativePaidProvider := req.Agent == "opencode" && agent != req.Agent
-		if canonicalAgent(approval.Agent) != req.Agent || approval.USDVersion != req.USDVersion ||
-			approval.Budget != req.Budget || req.Agent == openCodeGo && approval.Model != apiproxy.OpenCodeGoModel ||
-			nativePaidProvider && strings.TrimSpace(approval.Model) == "" {
-			_ = conn.ReleaseLease(ctx, approval.LeaseID, "unexpected billing source", false)
-			_ = conn.Close()
-			return errProxyBilling
-		}
-		lease = client.BorrowedLease{
-			LeaseID:   approval.LeaseID,
-			PeerID:    peer.ID,
-			PeerName:  peer.Name,
-			Agent:     agent,
-			GrantedAt: time.Now().UTC(),
-			ExpiresAt: approval.ExpiresAt,
-			Mode:      protocol.ModeProxy,
-			Provider:  req.Provider,
-			Model:     approval.Model,
-			Balance:   protocol.Balance{Version: approval.USDVersion, Limit: approval.Budget},
-			// Models pin the CLI to what the lender allows.
-			AllowedModels: approval.AllowedModels,
-		}
-		st, err = conn.LeaseStatus(ctx, lease.LeaseID)
-		if err == nil {
-			err = validateProxyBilling(lease, st)
-		}
-		if err != nil {
-			_ = conn.ReleaseLease(ctx, lease.LeaseID, "could not verify billing source", false)
-			_ = conn.Close()
-			return err
-		}
-		if err := env.book.Add(lease); err != nil {
-			_ = conn.ReleaseLease(ctx, lease.LeaseID, "could not save lease", false)
-			_ = conn.Close()
-			return err
-		}
-		fmt.Fprintf(a.err, "Lease %s approved%s.\n", sanitizeMenuText(approval.LeaseID), untilText(approval.ExpiresAt))
+		fmt.Fprintf(a.err, "Lease %s approved%s.\n", sanitizeMenuText(lease.LeaseID), untilText(lease.ExpiresAt))
 	}
 	defer func() { _ = conn.Close() }()
 	return a.runProxy(ctx, conn, env, lease, st, r)
+}
+
+// acquireProxyLease connects to peer and requests a new proxy-mode lease,
+// verifying the granted billing source and saving it in the lease book.
+// waiting runs once the request is about to be sent for approval.
+func (a *app) acquireProxyLease(ctx context.Context, env sessionEnv, peer config.Peer, r proxyRun, waiting func(protocol.LeaseRequest, string)) (*client.Conn, client.BorrowedLease, protocol.LeaseStatus, error) {
+	var none client.BorrowedLease
+	conn, err := client.Connect(ctx, peer, a.dialOptions(env.bcfg))
+	if err != nil {
+		return nil, none, protocol.LeaseStatus{}, err
+	}
+	fail := func(err error) error {
+		_ = conn.Close()
+		return err
+	}
+	agent, req, err := a.prepareProxyRequest(ctx, conn, peer.Name, r)
+	if err != nil {
+		return nil, none, protocol.LeaseStatus{}, fail(err)
+	}
+	if !r.agentSpecified {
+		if agent == "opencode" {
+			if err := client.ValidateOpenCodeArgs(r.agentArgs); err != nil {
+				return nil, none, protocol.LeaseStatus{}, fail(err)
+			}
+		}
+		if _, err := client.FindAgentCLI(agent); err != nil {
+			return nil, none, protocol.LeaseStatus{}, fail(a.notInstalled(agent))
+		}
+	}
+	if agent == "agy" {
+		if err := a.prepareAgyProxy(ctx, &req, r.agentArgs); err != nil {
+			return nil, none, protocol.LeaseStatus{}, fail(err)
+		}
+	}
+	waiting(req, peer.Name)
+	approval, err := conn.RequestLease(ctx, req)
+	if err != nil {
+		return nil, none, protocol.LeaseStatus{}, fail(err)
+	}
+	if approval.Mode != protocol.ModeProxy {
+		// An old lender granted a chat lease: give it back.
+		_ = conn.ReleaseLease(ctx, approval.LeaseID, "proxy mode unsupported", false)
+		return nil, none, protocol.LeaseStatus{}, fail(errLenderTooOld(peer.Name))
+	}
+	nativePaidProvider := req.Agent == "opencode" && agent != req.Agent
+	if canonicalAgent(approval.Agent) != req.Agent || approval.USDVersion != req.USDVersion ||
+		approval.Budget != req.Budget || req.Agent == openCodeGo && req.RequestedModel != "" && approval.Model != req.RequestedModel ||
+		nativePaidProvider && strings.TrimSpace(approval.Model) == "" {
+		_ = conn.ReleaseLease(ctx, approval.LeaseID, "unexpected billing source", false)
+		return nil, none, protocol.LeaseStatus{}, fail(errProxyBilling)
+	}
+	lease := client.BorrowedLease{
+		LeaseID:   approval.LeaseID,
+		PeerID:    peer.ID,
+		PeerName:  peer.Name,
+		Agent:     agent,
+		GrantedAt: time.Now().UTC(),
+		ExpiresAt: approval.ExpiresAt,
+		Mode:      protocol.ModeProxy,
+		Provider:  req.Provider,
+		Model:     approval.Model,
+		Balance:   protocol.Balance{Version: approval.USDVersion, Limit: approval.Budget},
+		// Models pin the CLI to what the lender allows.
+		AllowedModels: approval.AllowedModels,
+	}
+	st, err := conn.LeaseStatus(ctx, lease.LeaseID)
+	if err == nil {
+		err = validateProxyBilling(lease, st)
+	}
+	if err != nil {
+		_ = conn.ReleaseLease(ctx, lease.LeaseID, "could not verify billing source", false)
+		return nil, none, protocol.LeaseStatus{}, fail(err)
+	}
+	if err := env.book.Add(lease); err != nil {
+		_ = conn.ReleaseLease(ctx, lease.LeaseID, "could not save lease", false)
+		return nil, none, protocol.LeaseStatus{}, fail(err)
+	}
+	return conn, lease, st, nil
 }
 
 func (a *app) notInstalled(agent string) error {

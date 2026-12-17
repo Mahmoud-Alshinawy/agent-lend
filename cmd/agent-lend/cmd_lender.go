@@ -281,7 +281,10 @@ func cmdDaemon(ctx context.Context, a *app, args []string) error {
 		return err
 	}
 	logger.Printf("lending on %s (SPKI %s)", d.Addr(), d.SPKIPin())
-	<-ctx.Done()
+	select {
+	case <-ctx.Done():
+	case <-d.ShutdownRequested():
+	}
 	logger.Printf("shutting down")
 	return d.Stop()
 }
