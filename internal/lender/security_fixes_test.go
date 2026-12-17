@@ -1,6 +1,7 @@
 package lender
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/hashicorp/yamux"
 )
 
 func TestCorruptPeersFailsClosed(t *testing.T) {
@@ -62,7 +64,18 @@ func TestLiveSessionCutOnFileRevocation(t *testing.T) {
 	}
 
 	if err := h.conn.ctrl.WriteMessage(protocol.MsgLeaseStatus, "st-2", protocol.LeaseStatus{LeaseID: h.leaseID}); err != nil {
-		t.Fatalf("WriteMessage(status 2) error = %v", err)
+		// On a fast server teardown, yamux may observe GOAWAY/shutdown before
+		// WriteMessage finishes waiting for its own send acknowledgement.
+		if !errors.Is(err, yamux.ErrSessionShutdown) {
+			t.Fatalf("WriteMessage(status 2) error = %v", err)
+		}
+		// Session was already torn down; drain any peer_revoked frame if queued.
+		for env := range h.conn.in {
+			if env.Type == protocol.MsgLeaseStatus {
+				t.Fatalf("post-revoke status unexpectedly succeeded: %+v", env)
+			}
+		}
+		return
 	}
 	env := h.conn.next(protocol.MsgLeaseStatus, protocol.MsgError)
 	if env.Type != protocol.MsgError {

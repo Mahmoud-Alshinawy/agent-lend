@@ -67,6 +67,10 @@ func startPlatformPTY(path string, args, env []string, dir string, cols, rows in
 	}
 	si := &windows.StartupInfoEx{ProcThreadAttributeList: attrs.List()}
 	si.Cb = uint32(unsafe.Sizeof(*si))
+	// Prevent CreateProcess from copying redirected/non-inherited parent stdio
+	// handles (e.g. under CI or SSH); zero std handles with STARTF_USESTDHANDLES
+	// lets ConPTY attach fresh CONIN$/CONOUT$ handles to the child.
+	si.Flags = windows.STARTF_USESTDHANDLES
 
 	cmdLine, err := windows.UTF16PtrFromString(windows.ComposeCommandLine(append([]string{path}, args...)))
 	if err != nil {

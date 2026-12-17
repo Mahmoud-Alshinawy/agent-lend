@@ -425,17 +425,15 @@ func (c *ControlCodec) WriteEnvelope(env Envelope) error {
 		return fmt.Errorf("%w: %d bytes (max %d)", ErrFrameTooLarge, len(data), MaxControlFrameBytes)
 	}
 
-	var lenBuf [4]byte
-	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(data)))
+	frame := make([]byte, 4+len(data))
+	binary.BigEndian.PutUint32(frame[:4], uint32(len(data)))
+	copy(frame[4:], data)
 
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 
-	if _, err := c.rw.Write(lenBuf[:]); err != nil {
-		return fmt.Errorf("write control frame length: %w", err)
-	}
-	if _, err := c.rw.Write(data); err != nil {
-		return fmt.Errorf("write control frame payload: %w", err)
+	if _, err := c.rw.Write(frame); err != nil {
+		return fmt.Errorf("write control frame: %w", err)
 	}
 	return nil
 }
