@@ -1,23 +1,34 @@
 # agent-lend
 
-Run a coding CLI on one device and route provider requests through a paired machine. Set time and usage limits, review requests on the lender, and end a lease from either device.
+Hit your limit halfway through a project? Borrow some of a friend’s unused quota before it resets, or lend them some of yours.
 
-## Install
+The **borrower** requests a temporary session called a **lease**. The **lender** approves the budget and duration while keeping their login or API key private.
+
+**Native subscription borrowing currently supports only Claude Code, Codex and OpenCode Go.** Antigravity uses a Gemini API key in native mode. Its experimental `--chat` mode runs on the lender.
+
+## Install on both devices
+
+Use Node.js 18+ and npm on Linux, macOS or Windows (x64 or ARM64).
 
 ```sh
 npm install -g agent-lend
 agent-lend version
 ```
 
-Requires Node.js 18 or newer. npm selects a prebuilt binary for Linux, macOS or Windows on x64 or ARM64. Use a global installation for the background service so its executable stays at a stable path.
+Use the same local network or connect both devices to the same [Tailscale](https://tailscale.com/download) network.
 
-## Pair your devices
+## On the lender
 
-1. On the lender, run `agent-lend init`, start the lender and run `agent-lend invite`.
-2. On the borrower, run the single-use join command from the lender. Keep the invite private.
-3. Run `agent-lend use` in your project and choose an available agent and budget.
-4. Check the request on the lender. Use `agent-lend watch` to monitor usage and `agent-lend stop` to end the lease.
+1. Run `agent-lend init`. Choose lending and automatic startup. For manual startup, run `agent-lend lend` in a separate terminal.
+2. [Set up your provider](https://github.com/Mahmoud-Alshinawy/agent-lend#agents-and-budgets). Run `agent-lend doctor` to check availability.
+3. Run `agent-lend invite` and send the single-use command privately to the borrower.
 
-The lender can see forwarded requests, including code and conversation history. Keeping credentials on the lender does not grant permission to share an account. Check your provider's terms before use.
+## On the borrower
 
-[Setup guide and screenshots](https://github.com/Mahmoud-Alshinawy/agent-lend#quick-start) · [Provider terms](https://github.com/Mahmoud-Alshinawy/agent-lend#provider-terms) · [Troubleshooting](https://github.com/Mahmoud-Alshinawy/agent-lend#troubleshooting)
+1. Install the coding CLI and run the full `agent-lend join …` command from the invite.
+2. In your project folder, run `agent-lend use` and choose an agent and budget.
+3. Once the lender approves, work in your CLI. Run `agent-lend stop` to end the lease.
+
+In native mode, your files and terminal stay local. The lender’s dashboard shows usage statistics. Requests pass through the lender and can include code and chat history, so pair only with a device you trust.
+
+[Setup and screenshots](https://github.com/Mahmoud-Alshinawy/agent-lend#quick-start) · [Responsible use](https://github.com/Mahmoud-Alshinawy/agent-lend#responsible-use) · [Troubleshooting](https://github.com/Mahmoud-Alshinawy/agent-lend#troubleshooting)

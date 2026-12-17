@@ -6,53 +6,42 @@
 [![GitHub release](https://img.shields.io/github/v/release/Mahmoud-Alshinawy/agent-lend)](https://github.com/Mahmoud-Alshinawy/agent-lend/releases/latest)
 [![Release checks](https://github.com/Mahmoud-Alshinawy/agent-lend/actions/workflows/release.yml/badge.svg)](https://github.com/Mahmoud-Alshinawy/agent-lend/actions/workflows/release.yml)
 
-If your [provider allows sharing](#provider-terms), borrow a friend’s unused quota or lend them some of yours. Set a time limit, keep a reserve, and end access from either device.
+Hit your limit halfway through a project? Borrow some of a friend’s unused quota before it resets, or lend them some of yours. You keep working in your own terminal, and your friend keeps their login private.
 
-The **lender** holds the provider login or API key. The **borrower** requests a temporary session called a **lease**. In native mode, your editor, project files, shell, and agent CLI stay on the borrower. The lender can see the requests it forwards, including any code the agent sends.
+**Native subscription borrowing currently supports only Claude Code, Codex and OpenCode Go.** [See API key options](#agents-and-budgets).
+
+- **Lender** — the machine with the provider login or API key. You approve or decline requests here.
+- **Borrower** — the machine where you work. You request a temporary session called a **lease** and choose its budget and duration.
+
+Either side can end the lease.
+
+[Quick start](#quick-start) · [Agents and budgets](#agents-and-budgets) · [Manage sessions](#manage-sessions) · [Privacy](#what-each-device-can-see) · [FAQ](#faq) · [Troubleshooting](#troubleshooting)
 
 ![The laptop requests a one-hour lease. The desktop approves it, then the lease appears in the lender dashboard.](assets/lease-demo.gif)
 
-*The top terminal requests a lease. The bottom terminal monitors it.* [Replay the 15-second demo](assets/lease-demo.gif)
+*Borrower above, lender below.* [Replay the 15-second demo](assets/lease-demo.gif)
 
 <details>
 <summary>How the demo was recorded</summary>
 
-The GIF and screenshots show agent-lend 0.2.0 running on Linux. Two isolated profiles paired over loopback. The request, KDE approval dialog and dashboard are real. The recording uses dummy credentials and a stand-in coding CLI, so no model request was made. Device names, project history and quota readings are examples. The recording hides the lease ID.
+We recorded agent-lend 0.2.0 on Linux with two local profiles. The request, KDE approval dialog and dashboard are real. We hid the lease ID and used sample data, dummy credentials and a stand-in coding CLI. No model requests were sent.
 
 </details>
 
-[Quick start](#quick-start) · [Compatibility](#compatibility) · [Budgets](#agents-and-budgets) · [Sessions](#manage-sessions) · [Privacy](#what-each-device-can-see) · [Provider terms](#provider-terms) · [FAQ](#faq) · [Troubleshooting](#troubleshooting) · [Upgrade or uninstall](#upgrade-or-uninstall) · [Contribute](#contributing)
-
-> **Before pairing**, check that your provider permits your intended use. A lease controls what the other device can do. It does not grant anyone a license to use your account.
-
 ## Quick start
-
-### The 60-second version
-
-Already have Node.js 18+, a coding CLI and two machines on the same private network? Run `npm install -g agent-lend` on both, then pair them once.
-
-| Step | Lender · desktop | Borrower · laptop |
-| --- | --- | --- |
-| 1 | Run `agent-lend init`. Choose lending and automatic startup. | Open a terminal in your project. |
-| 2 | Run `agent-lend invite`. Send the output privately. | Run the complete `agent-lend join …` command you received. |
-| 3 | Review the request when it appears. | Run `agent-lend use`, pick an agent and request a budget. |
-| 4 | Approve the request and follow usage with `agent-lend watch`. | Work in your CLI. Run `agent-lend stop` when finished. |
-
-Next time, start at step 3. If you chose manual startup, run `agent-lend lend` on the desktop first.
-
-<details>
-<summary><strong>Step-by-step setup, alternative installers and approval screenshots</strong></summary>
 
 ### 1. Install on both devices
 
-With Node.js 18 or newer and npm, run the same commands on Linux, macOS or Windows.
+Connect both devices to the same local network (Wi-Fi or Ethernet). On different networks? Install [Tailscale](https://tailscale.com/download) on both devices and join the same Tailscale network before pairing.
+
+With Node.js 18+ and npm, run this on each device.
 
 ```sh
 npm install -g agent-lend
 agent-lend version
 ```
 
-The npm package selects a native binary for x64 or ARM64. Install the coding CLI you plan to run on the borrower, and set up the corresponding provider login or API key on the lender. Use a private network that connects the two devices, such as your LAN or Tailscale.
+Install the coding CLI you want to use on the borrower. [Check platform support](#compatibility).
 
 <details>
 <summary>Install without npm</summary>
@@ -65,48 +54,50 @@ To build from a checkout with Go 1.25 or newer, run `go install ./cmd/agent-lend
 
 </details>
 
-### 2. Pair once
+### 2. Set up the lender
 
-**On the lender**, run the setup wizard, choose the lending role and decide how much of your five-hour quota to keep in reserve.
+Run `agent-lend init`. Choose lending, set how much quota to keep for yourself and enable automatic startup. If you prefer to start the lender manually, run `agent-lend lend` in a separate terminal.
 
-```sh
-agent-lend init
-```
-
-Choose automatic startup or run `agent-lend lend` in a separate terminal. While the lender is running, check its setup and create an invite.
+[Set up your provider](#agents-and-budgets), then check that your agent is available and create an invite.
 
 ```sh
 agent-lend doctor
 agent-lend invite
 ```
 
-**On the borrower**, run the complete `agent-lend join …` command printed by the lender. Treat the single-use invite as a secret. Keep it out of screenshots, issue reports and shared logs.
+Send the single-use join command privately to the borrower. Keep the lender awake and connected.
 
-### 3. Request a lease
+### 3. Join and request access
 
-Open a terminal in the project you want to work on and run the picker.
+**On the borrower**, run the full `agent-lend join …` command from the invite. Open your project folder in a terminal and run the picker.
 
 ```sh
 agent-lend use
 ```
 
-Choose the lender, agent and available billing source. Greyed-out entries explain what the lender is missing. In this example, Claude and Codex are selectable.
+Choose an agent and a budget. **On the lender**, check the device name, limits and duration before approving. The coding CLI then opens on the borrower.
+
+**Next time**, skip pairing and run `agent-lend use`. To end access, run `agent-lend stop`. Closing the CLI can leave the lease open.
+
+<details>
+<summary>See the borrower’s picker and the lender’s approval dialog</summary>
+
+Greyed-out options explain what the lender needs to enable.
 
 ![The agent picker shows two available CLIs and explains why OpenCode and Antigravity are unavailable.](assets/agent-picker.png)
 
-**On the lender**, check the requesting device, duration, billing source and limits before approving. Deny unexpected requests. The dialog below shows a two-hour request with separate five-hour and weekly caps.
+Here the borrower requests two hours, 10% of the five-hour quota and 15% of the weekly quota.
 
 ![Linux approval dialog for laptop-win requesting 10% of the five-hour quota and 15% of the weekly quota.](assets/approval-popup.png)
-
-Once approved, the native CLI opens on the borrower. To end the lease early, run `agent-lend stop`. Closing the CLI can leave the lease available for reconnection.
 
 </details>
 
 ## When to use it
 
-- **Work from a second machine.** Keep an authorized API key on your desktop and run the CLI against a checkout on your laptop. The desktop must stay awake and reachable.
-- **Put a budget on a code review.** For an approved team project, request a small USD allowance for a review. The lender can monitor the session and end it early.
-- **Keep capacity for later.** Set a reserve before a long refactor so the borrowed session pauses while you still have room for your own work.
+- **Borrow a friend’s spare tokens before they expire.** If their weekly quota resets tonight, use what they won’t need to finish a pull request.
+- **Work from a second machine.** Keep the API key on your desktop and run the coding CLI on your laptop.
+- **Budget for a code review.** Approve a one-dollar lease and track it with `agent-lend watch`.
+- **Save quota for later.** Keep 25% in reserve for your own work.
 
 ## Compatibility
 
@@ -116,59 +107,83 @@ Once approved, the native CLI opens on the borrower. To end the lease early, run
 | Windows | x64, ARM64 | x64 npm install, Task Scheduler, approval dialogs and pairing |
 | macOS | Apple Silicon, Intel | Both builds packaged. Native installation, LaunchAgent startup and approvals still need testing. |
 
-Linux and Windows ARM64 packages have not been tested on hardware. Package availability alone does not confirm that a desktop integration works.
+We haven’t tested the Linux or Windows ARM64 builds on hardware yet.
 
-**Have a Mac?** [Try the native test checklist and post your results in issue #1](https://github.com/Mahmoud-Alshinawy/agent-lend/issues/1). Even an installation-only report helps. No paid requests are required.
+**Have a Mac?** [Post your test results in issue #1](https://github.com/Mahmoud-Alshinawy/agent-lend/issues/1). Even an installation check helps. No paid requests are required.
 
 ## Agents and budgets
 
-Choose **subscription** when you want to limit a share of an eligible account allowance. Choose **API key** for metered requests with a USD budget. The table describes what the software supports. Check [provider terms](#provider-terms) separately.
+Choose a subscription for percentage limits or an API key for a dollar budget.
 
-| CLI | Subscription | Metered API |
+| CLI | Native subscription | Metered API |
 | --- | --- | --- |
 | Claude Code · `claude` | Five-hour and weekly caps | Anthropic |
 | Codex · `codex` | Five-hour and weekly caps | OpenAI |
 | OpenCode · `opencode` | OpenCode Go, opt-in | OpenCode Console (formerly Zen), OpenRouter, DeepSeek, Anthropic or OpenAI |
-| Antigravity · `agy` | Experimental lender-hosted `--chat` | Gemini Developer API in native mode |
+| Antigravity · `agy` | Unavailable | Gemini Developer API |
 
 ### Subscription limits
 
-For example, request a one-hour OpenCode Go lease with a 5% five-hour cap and a 2% weekly cap.
+**On the lender**, install Claude Code or Codex and sign in. For OpenCode Go, complete the [Go setup](#opencode-go-setup) first.
+
+**On the borrower**, use the picker or specify the limits directly. This example requests one hour, 5% of the five-hour quota and 2% of the weekly quota.
 
 ```sh
 agent-lend use opencode --source subscription --5h 5 --weekly 2 --hours 1
 ```
 
-- **Caps** are percentage points of the full account window. If the first reading is 40% used, a 5% cap corresponds to roughly 45% used when this lease is the only activity. Concurrent usage and delayed provider updates can change the estimate.
-- **Reserve** protects the lender's remaining five-hour allowance. With a 25% reserve, lending can pause at 75% account usage even when the lease has budget left.
-- **Timing** matters. Limits apply between requests. A response already in progress can exceed a percentage or token limit. A missing reading means usage is unknown. The first fresh reading establishes a baseline.
+A **cap** limits how much a lease can use. A **reserve** sets aside part of the lender’s five-hour quota. Whichever limit comes first pauses borrowing.
 
 ![Example with a 5% lease cap and 25% reserve. At 40% used, the lease has five percentage points available. At 72%, it has only three.](assets/quota-limits.svg)
 
-In the second example, the lender has already used 72% of the window. The reserve starts at 75%, so only **three percentage points** remain for the lease. Both examples assume no other activity and enough weekly quota.
+With a 25% reserve, borrowing pauses at 75% account usage. Starting at 40% leaves room for the full 5% lease. Starting at 72% leaves just three percentage points.
 
-**OpenCode Go setup.** On the lender, first confirm that the correct Console workspace has **Use balance** disabled and a **$0 paid-spend budget**. Agent-lend cannot verify those settings. Go can otherwise charge the workspace after a limit is reached. See [Go allowances and overages](https://opencode.ai/docs/console/go/) and [Console budgets](https://opencode.ai/docs/console/budgets/).
+These figures are estimates. Other account activity and delayed readings can affect them. Agent-lend checks limits between requests, so a reply already in progress can take you over a cap.
+
+#### OpenCode Go setup
+
+On the lender, install OpenCode and run `opencode auth login`. Select **OpenCode** and enter a Console API key covered by your Go plan.
+
+**Before enabling Go**, turn off **Use balance** and set a **$0 paid-spend budget** in the workspace. Agent-lend can’t verify these settings. Otherwise, you could be charged after a limit is reached. See [Go overages](https://opencode.ai/docs/console/go/) and [Console budgets](https://opencode.ai/docs/console/budgets/).
 
 ```sh
 opencode auth list
 agent-lend config set lender.opencode_go_enabled true
-agent-lend service restart
-agent-lend doctor
 ```
 
-If you started the lender manually, relaunch it instead of restarting the service. Go uses the OpenCode Console credential, checks the five-hour, weekly and monthly windows, and currently uses `kimi-k3`. The monthly allowance still applies even when both shorter windows have room.
+Restart the service with `agent-lend service restart`, or relaunch `agent-lend lend` if you start it manually. Run `agent-lend doctor` to check availability.
+
+Go currently uses `kimi-k3`. Its monthly limit still applies even if you have five-hour and weekly quota left.
 
 ### Metered requests
 
-For an authorized OpenRouter setup, request a one-dollar budget.
+**On the lender**, install OpenCode and run `opencode auth login` to add an API key. Choose Anthropic for Claude Code or OpenAI for Codex. For [Antigravity](#antigravity), use the separate Gemini setup below.
+
+**On the borrower**, choose **API key** in the picker or set a budget directly. This example allows up to $1 through OpenRouter.
 
 ```sh
 agent-lend use opencode --source api-key --provider openrouter --usd 1.00
 ```
 
-The lender checks provider access and pricing, reserves funds before forwarding a request, and reconciles the reservation against reported usage. A request can be refused while money remains if its estimated maximum cost exceeds the available balance. Keep provider-side spending controls in place.
+The lender reserves money before forwarding a request. If you have $0.15 left and a request could cost $0.20, it won’t go through. Use `--usd` separately from `--5h`, `--weekly`, `--tokens`, `--turns` and `--allow-rollover`.
 
-Use `--usd` separately from `--5h`, `--weekly`, `--tokens`, `--turns` and `--allow-rollover`. For Antigravity, use `agent-lend config gemini` on the lender and `agent-lend use agy --usd 2.00` on the borrower. Antigravity selects its source by mode rather than the `--source` flag.
+<details>
+<summary>Check allowed providers or enable OpenCode Console (formerly Zen)</summary>
+
+Run `agent-lend config get lender.allowed_opencode_providers` to check which providers you allow. The defaults are `anthropic`, `deepseek`, `openai` and `openrouter`.
+
+Add `opencode` to the providers you want to keep. The following example **replaces the entire list** and allows only OpenRouter and Console. Go subscription access has a [separate setting](#opencode-go-setup).
+
+```sh
+agent-lend config set lender.allowed_opencode_providers openrouter,opencode
+```
+
+</details>
+
+### Antigravity
+
+- **Native mode** uses the Gemini Developer API. Enter the key privately with `agent-lend config gemini` on the lender. On the borrower, run `agent-lend use agy --usd 2.00` for a $2 budget.
+- **Experimental subscription mode** runs the agent on the lender. Enable `lender.allow_experimental_agents` there, then run `agent-lend use agy --chat` on the borrower.
 
 ## Manage sessions
 
@@ -186,121 +201,125 @@ Use `--usd` separately from `--5h`, `--weekly`, `--tokens`, `--turns` and `--all
 
 ### Continue a conversation
 
-Run `agent-lend history` on the borrower. Select a project and conversation with the arrow keys, then press **Enter**. An ended lease needs fresh authorization. A saved conversation also needs its original CLI history to remain available.
+Run `agent-lend history` on the borrower. Check the project and title, then press **Enter**. Continuing a conversation can send earlier messages through the lender.
 
 ![The history picker lists the lender, project, activity and title for four example sessions.](assets/history-resume.png)
 
-Use `agent-lend history --list` for plain text or `agent-lend history --agent codex` to filter. Reconnecting to a lease and resuming a conversation are separate actions. Review the project and title first because continuing can send earlier messages through the lender.
+A lease gives you access. Resuming a conversation also needs the original CLI history. If the lease has ended, agent-lend requests fresh approval.
+
+Use `agent-lend history --list` for plain text or `agent-lend history --agent codex` to filter by agent.
 
 ## What each device can see
 
 ![Native mode sends requests from the borrower to the lender over TLS 1.3. The lender checks limits, authenticates with the provider over HTTPS and relays the response.](assets/native-request.svg)
 
-In **native mode**, the agent talks to a local proxy on the borrower. Agent-lend carries requests over a paired TLS 1.3 connection. The lender authenticates upstream using its own credentials and returns the provider's response. The borrower does not need a copy of the lender's provider key.
+In **native mode**, your project files and terminal stay on your machine. The lender’s dashboard shows usage statistics, not your code or conversations.
 
-The lender handles the request contents. Prompts, file excerpts, tool output and conversation history can all pass through it. Pair only with a machine you trust to handle that data.
+Your CLI sends requests to the lender over an encrypted TLS 1.3 connection. The lender’s software can read the contents before forwarding them to the provider. Pair only with a lender you trust.
 
-| In native mode | Borrower | Lender | Model provider |
+<details>
+<summary>Compare what the borrower, lender and provider can see</summary>
+
+| Native mode | Borrower | Lender | Provider |
 | --- | --- | --- | --- |
-| Local project and shell | The CLI uses your local permissions. | No direct filesystem access through the proxy. | No direct filesystem access through the proxy. |
-| Prompts, code excerpts and tool results | Chooses what to send, including automatic CLI context. | Can read the forwarded contents. | Receives the contents sent for inference. |
-| Provider login or API key | Uses a local proxy credential. | Holds the upstream credential. | Authenticates the lender's account. |
-| Previous conversations | Stored by the CLI when supported. | Can see history included in a new request. | Can see history included in a new request. |
+| Project and shell | CLI uses local permissions | No direct access | No direct access |
+| Prompts, code and tool output | CLI can send context automatically | Proxy processes requests | Receives requests |
+| Login or API key | Uses a local proxy credential | Holds the provider credential | Authenticates the lender |
+| Previous chats | Stored locally if supported | Sees included messages | Sees included messages |
 
-In **chat mode** (`--chat`), the agent runs on the lender. Check which workspace and tools it can access before sending a prompt. This is a different execution environment from running a native CLI in your local project.
+</details>
 
-## Provider terms
+In **chat mode** (`--chat`), the agent runs on the lender and uses the workspace and tools available there.
 
-**Does keeping the key on one machine make every use permissible?** No. Providers can restrict who uses an account, how software handles authentication, and whether a third party may route requests. Those restrictions can apply even when the other device never receives a key.
+<a id="provider-terms"></a>
 
-- **OpenAI** prohibits making a personal account available to someone else. Business customers also have restrictions on reselling or leasing account access. See the [Terms of Use](https://openai.com/policies/terms-of-use/) and [Services Agreement](https://openai.com/policies/services-agreement/).
-- **Anthropic** restricts account sharing and third-party handling of Claude.ai credentials. Its developer rules prohibit routing consumer subscription requests on behalf of other users. Do not assume a subscription proxy is authorized, even between your own devices. Review the [Consumer Terms](https://www.anthropic.com/legal/consumer-terms) and [Claude Code authentication rules](https://code.claude.com/docs/en/legal-and-compliance).
-- **Google** permits supported use of the unmodified Antigravity runtime, including headless operation. It prohibits pooling individual entitlements across users, using those credentials outside the official runtime, and turning the harness into a raw inference proxy. See the [Antigravity terms](https://antigravity.google/terms/).
-- **OpenCode** distinguishes the subscriber, workspace keys and individual team members. Check [Go plan coverage](https://opencode.ai/docs/console/go/) before choosing a workspace or key.
+## Responsible use
 
-For a team, use the provider's authorized seats or an API arrangement that explicitly covers your users and application. A USD budget alone does not authorize redistribution. If the agreement does not cover your setup, use the provider's official client or obtain permission first.
+You choose who can borrow, for how long and with what limits. Your provider’s rules still apply. Some personal plans restrict access by other people even if you keep your login private. Check your plan before lending access.
+
+[OpenAI](https://openai.com/policies/terms-of-use/) · [Anthropic](https://www.anthropic.com/legal/consumer-terms) · [Google](https://antigravity.google/terms/) · [OpenCode](https://opencode.ai/docs/console/go/)
 
 ## FAQ
 
 <details>
-<summary>Can my account be suspended?</summary>
+<summary>Do I need to share my login details?</summary>
 
-Yes. Providers may restrict or suspend accounts for unauthorized sharing, proxying or resale. Keeping the credential on the lender does not remove that risk. Check the [rules for your provider](#provider-terms) before you pair.
-
-</details>
-
-<details>
-<summary>Can the lender read my code?</summary>
-
-The lender can read whatever the CLI sends, including code it adds to a prompt automatically. In native mode, pairing alone does not give the lender a file browser on your machine. Review [what each device can see](#what-each-device-can-see) before working with confidential code.
+No. Your credentials stay on your machine. Your friend requests access, and you decide how much to lend and for how long.
 
 </details>
 
 <details>
-<summary>Can the borrower get my API key?</summary>
+<summary>Does the lender have access to my computer?</summary>
 
-The native proxy authenticates upstream on the lender. The borrower receives a local proxy credential. A lease still allows real requests against the account. Never paste secrets into a conversation, and rotate a key through the provider if you suspect exposure.
+No. In native mode, pairing doesn’t let the lender browse your files or control your terminal. The dashboard shows usage statistics. Your CLI can still include code in [requests that pass through the lender](#what-each-device-can-see).
+
+</details>
+
+<details>
+<summary>Can my friend use more than I lend them?</summary>
+
+Agent-lend pauses new requests when it detects that a limit has been reached. Usage estimates can vary, and a request already in progress can exceed the remaining allowance. You can revoke access at any time.
 
 </details>
 
 <details>
 <summary>What happens if the lender goes offline?</summary>
 
-New requests cannot reach the provider through that lender. An interrupted response may be incomplete. When the lender returns, run `agent-lend status` and check the last result before retrying. Use `agent-lend history` to find the conversation. Reconnecting does not undo earlier charges or file changes.
+Requests stop until the lender reconnects. Check the last result before retrying because an interrupted request may already have incurred charges. Run `agent-lend status` to check the lease or `agent-lend history` to find the conversation.
 
 </details>
 
 <details>
 <summary>Can I keep working on the lender during a lease?</summary>
 
-Yes, subject to your plan. Both sessions can draw from the same account window. Your activity can affect the borrower's estimated usage and cause a pause sooner than expected.
+Yes. Both sessions can draw from the same quota, so your own activity may cause the borrowed session to pause sooner.
 
 </details>
 
 <details>
 <summary>What happens when a quota window resets?</summary>
 
-A five-hour pause can clear once a fresh reading confirms the reset and the lease is still valid. A weekly limit or an expired lease can still block requests. By default, the lease stops at the weekly reset. Request `--allow-rollover` up front if you need approval to continue across it.
+A fresh reading can clear a five-hour pause if the lease is still valid and weekly quota remains. By default, a lease stops at the weekly reset. Request `--allow-rollover` when creating the lease to continue across that reset.
 
 </details>
 
 <details>
 <summary>Could a session cost money?</summary>
 
-Yes. Metered requests use the lender's paid account. Some subscriptions also allow paid overages. Check the billing source in the approval dialog, disable unwanted overages with the provider and set a provider-side spending limit. For Go, follow the [workspace setup steps](#subscription-limits).
+Yes. API requests bill the lender, and some subscriptions allow paid overages. Check the billing source before approving. Set a spending limit with the provider and disable unwanted overages. See [OpenCode Go setup](#opencode-go-setup).
 
 </details>
 
 <details>
 <summary>Can I revoke access immediately?</summary>
 
-On the lender, select the lease in `agent-lend watch` and press **r**, or run `agent-lend stop <lease-id>`. Revocation cannot recall data or charges already sent upstream. To prevent future requests from a paired device, run `agent-lend peers remove <name>`.
+Yes. In `agent-lend watch`, select the lease and press **r**. This stops new requests. It can’t reverse charges or recall data already sent. To unpair a device, run `agent-lend peers remove <name>`.
 
 </details>
 
 ## Troubleshooting
 
-| Symptom | What to check |
+| Problem | Try this |
 | --- | --- |
-| The lender is unreachable | Run `agent-lend service status` and `agent-lend doctor` on the lender. Check the private network route and firewall for TCP port 7433, the default. |
-| An agent is greyed out | Run `agent-lend doctor` on the **lender**. Check the installed CLI, active login, allowed providers and billing source. A Go subscription and Console credits are separate options. |
-| Usage says “awaiting fresh usage” | No recent provider reading is available. This can happen before a first request or after an older reading expires. |
-| No approval appears | Check that the lender has an interactive desktop session and that its notification system is available. Check `agent-lend watch` before retrying. |
-| The service installer rejects an ephemeral path | Install globally with `npm install -g agent-lend` and run `agent-lend init` from that installation. |
+| Can’t reach the lender | Run `agent-lend doctor` on the lender. Check the service, network and firewall. The default port is TCP 7433. |
+| Agent greyed out | Check the lender’s login and [billing setup](#agents-and-budgets). Go and paid Console access are separate. |
+| “Awaiting fresh usage” | The last reading expired or the provider hasn’t sent one yet. The first fresh reading sets the baseline. |
+| No approval dialog | Check that the lender is signed in to a desktop session and notifications are available. |
+| Can’t install a service from a temporary path | Run `npm install -g agent-lend`, then `agent-lend init`. |
 
 ## Upgrade or uninstall
 
 <details>
 <summary>Upgrade an npm installation</summary>
 
-Check `agent-lend status` and finish active sessions first. If you use the background service, run `agent-lend service uninstall` before updating. This stops the daemon and removes its startup entry, which also frees the running executable on Windows. For a foreground lender, stop `agent-lend lend` with Ctrl+C.
+Finish active leases first. If the service starts automatically, run `agent-lend service uninstall` to stop it and remove its startup entry. This also frees the executable on Windows. For a foreground lender, press Ctrl+C.
 
 ```sh
 npm install -g agent-lend@latest
 agent-lend version
 ```
 
-Use the same npm prefix you used originally. If you removed an auto-start entry, run `agent-lend service install` followed by `agent-lend service status`. Borrower-only machines can skip the service commands.
+Use your original npm prefix. If you removed the service, run `agent-lend service install` and check `agent-lend service status`. Borrowers can skip the service commands.
 
 </details>
 
