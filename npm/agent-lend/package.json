@@ -41,11 +41,11 @@
     "arm64"
   ],
   "optionalDependencies": {
-    "agent-lend-linux-x64": "0.0.0-dev",
-    "agent-lend-linux-arm64": "0.0.0-dev",
-    "agent-lend-darwin-x64": "0.0.0-dev",
-    "agent-lend-darwin-arm64": "0.0.0-dev",
-    "agent-lend-win32-x64": "0.0.0-dev",
-    "agent-lend-win32-arm64": "0.0.0-dev"
+    "@mahmoud-alshinawy/agent-lend-linux-x64": "0.0.0-dev",
+    "@mahmoud-alshinawy/agent-lend-linux-arm64": "0.0.0-dev",
+    "@mahmoud-alshinawy/agent-lend-darwin-x64": "0.0.0-dev",
+    "@mahmoud-alshinawy/agent-lend-darwin-arm64": "0.0.0-dev",
+    "@mahmoud-alshinawy/agent-lend-win32-x64": "0.0.0-dev",
+    "@mahmoud-alshinawy/agent-lend-win32-arm64": "0.0.0-dev"
   }
 }

@@ -92,10 +92,14 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.ref_name }}
           NPM_SCOPE: ${{ vars.NPM_SCOPE }}
+          NPM_PLATFORM_SCOPE: ${{ vars.NPM_PLATFORM_SCOPE }}
         run: |
           ARGS=(--version "$RELEASE_TAG" --dist dist --out dist/npm)
           if [ -n "$NPM_SCOPE" ]; then
             ARGS+=(--scope "$NPM_SCOPE")
+          fi
+          if [ -n "$NPM_PLATFORM_SCOPE" ]; then
+            ARGS+=(--platform-scope "$NPM_PLATFORM_SCOPE")
           fi
           node npm/scripts/stage.mjs "${ARGS[@]}"
 

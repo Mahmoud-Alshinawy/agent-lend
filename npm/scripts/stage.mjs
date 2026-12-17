@@ -73,7 +73,7 @@ const TARGETS = [
 ];
 
 function parseArgs(argv) {
-  const opts = { version: "", dist: "dist", out: "dist/npm", scope: "" };
+  const opts = { version: "", dist: "dist", out: "dist/npm", scope: "", platformScope: "@mahmoud-alshinawy" };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const next = () => {
@@ -93,6 +93,9 @@ function parseArgs(argv) {
       case "--scope":
         opts.scope = next();
         break;
+      case "--platform-scope":
+        opts.platformScope = next();
+        break;
       default:
         throw new Error(`unknown argument: ${arg}`);
     }
@@ -101,13 +104,16 @@ function parseArgs(argv) {
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(opts.version)) {
     throw new Error(`invalid semver --version: "${opts.version}"`);
   }
-  if (opts.scope) {
-    const s = opts.scope.trim().replace(/\/$/, "");
+  const validateScope = (val, flag) => {
+    const s = val.trim().replace(/\/$/, "");
+    if (!s || s === "none") return "";
     if (!/^@[a-z0-9][a-z0-9._-]*$/.test(s)) {
-      throw new Error(`invalid --scope "${opts.scope}" (expected e.g. @myorg)`);
+      throw new Error(`invalid ${flag} "${val}" (expected e.g. @myorg or none)`);
     }
-    opts.scope = s;
-  }
+    return s;
+  };
+  opts.scope = validateScope(opts.scope, "--scope");
+  opts.platformScope = opts.scope || validateScope(opts.platformScope, "--platform-scope");
   return opts;
 }
 
@@ -189,7 +195,7 @@ function main() {
       extractArchive(archivePath, t.archiveExt, tmpDir);
 
       const dirName = `agent-lend-${t.suffix}`;
-      const name = pkgName(opts.scope, dirName);
+      const name = pkgName(opts.platformScope, dirName);
       const pkgDir = path.join(outDir, dirName);
       const binDir = path.join(pkgDir, "bin");
       fs.mkdirSync(binDir, { recursive: true });

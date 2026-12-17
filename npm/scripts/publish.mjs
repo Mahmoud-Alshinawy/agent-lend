@@ -86,6 +86,10 @@ function main() {
 
     console.log(`> (${entry.dir}) npm ${args.join(" ")}`);
     execFileSync("npm", args, { cwd: pkgDir, stdio: "inherit" });
+    if (!opts.dryRun && entry.kind === "platform") {
+      // Brief pause between new-package publishes to avoid registry burst limits.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
+    }
   }
 }
 
