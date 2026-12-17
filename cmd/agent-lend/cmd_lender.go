@@ -17,6 +17,7 @@ import (
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/mcp"
+	"github.com/agent-lend/agent-lend/internal/platform"
 	"github.com/agent-lend/agent-lend/internal/service"
 )
 
@@ -95,7 +96,7 @@ type statusReport struct {
 func cmdStatus(ctx context.Context, a *app, args []string) error {
 	fs := a.flags("status", "")
 	asJSON := fs.Bool("json", false, "print machine-readable JSON")
-	if _, err := parse(fs, args); err != nil {
+	if err := parseNoArgs(fs, args); err != nil {
 		return err
 	}
 	paths, err := a.resolvePaths()
@@ -134,10 +135,10 @@ func cmdStatus(ctx context.Context, a *app, args []string) error {
 	}
 	for _, l := range report.Borrowed {
 		if l.Balance.Version != 0 {
-			fmt.Fprintf(w, "  %s\t%s (last known)\n", l.LeaseID, formatBorrowedOption(l, false))
+			fmt.Fprintf(w, "  %s\t%s (last known)\n", sanitizeMenuText(l.LeaseID), formatBorrowedOption(l, false))
 			continue
 		}
-		fmt.Fprintf(w, "  %s\t%s\tfrom %s\t%s\n", l.LeaseID, l.EffectiveAgent(), l.PeerName, untilText(l.ExpiresAt))
+		fmt.Fprintf(w, "  %s\t%s\tfrom %s\t%s\n", sanitizeMenuText(l.LeaseID), sanitizeMenuText(l.EffectiveAgent()), sanitizeMenuText(l.PeerName), untilText(l.ExpiresAt))
 	}
 	fmt.Fprintln(w)
 	if report.Lender == nil {
@@ -217,7 +218,7 @@ func cmdService(ctx context.Context, a *app, args []string) error {
 }
 
 func cmdDoctor(ctx context.Context, a *app, args []string) error {
-	if _, err := parse(a.flags("doctor", ""), args); err != nil {
+	if err := parseNoArgs(a.flags("doctor", ""), args); err != nil {
 		return err
 	}
 	paths, err := a.paths()
@@ -262,7 +263,7 @@ func cmdAgyHook(ctx context.Context, a *app, _ []string) error {
 }
 
 func cmdDaemon(ctx context.Context, a *app, args []string) error {
-	if _, err := parse(a.flags("daemon", ""), args); err != nil {
+	if err := parseNoArgs(a.flags("daemon", ""), args); err != nil {
 		return err
 	}
 	paths, err := a.resolvePaths()
@@ -308,6 +309,11 @@ func (a *app) printAgentChecks(ctx context.Context, paths config.Paths) {
 		list = lender.DetectLendableAgents(ctx, cfg)
 	}
 	for _, ag := range list {
+		if ag.Binary != "" || ag.Reason == "not installed on the lender" {
+			if note := agentPathNote(ag.Name, ag.Binary, platform.AgentInstallations(ag.Name)); note != "" {
+				fmt.Fprintln(a.out, note)
+			}
+		}
 		label := "agent:" + ag.Name
 		if ag.Experimental {
 			label += " (exp)"
@@ -338,4 +344,32 @@ func (a *app) printAgentChecks(ctx context.Context, paths config.Paths) {
 	if source == "local" && len(list) > 0 {
 		fmt.Fprintln(a.out, "       (agent checks ran locally because the daemon did not return its agent list)")
 	}
+}
+
+// Compare the actual lender executable to the CLI's local PATH without
+// executing other installations. Keep these paths confined to local doctor.
+func agentPathNote(agent, selected string, installations []string) string {
+	if len(installations) == 0 {
+		return ""
+	}
+	var alternatives []string
+	lenderInfo, _ := os.Stat(selected)
+	for _, path := range installations {
+		info, _ := os.Stat(path)
+		if path == selected || (info != nil && lenderInfo != nil && os.SameFile(info, lenderInfo)) {
+			continue
+		}
+		alternatives = append(alternatives, client.CleanText(path, 512))
+	}
+	if len(alternatives) == 0 {
+		return ""
+	}
+	if selected == "" {
+		selected = "no executable found"
+	}
+	key := agent
+	if key == "agy" {
+		key = "antigravity"
+	}
+	return fmt.Sprintf("[warn] %-19s lender selected %s. Other PATH matches: %s\n       To pin a version, run agent-lend config set lender.%s_binary \"<absolute path>\" then agent-lend service restart", agent+" paths", client.CleanText(selected, 512), strings.Join(alternatives, ", "), key)
 }

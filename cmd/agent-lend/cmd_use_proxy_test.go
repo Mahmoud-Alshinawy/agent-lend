@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/agent-lend/agent-lend/internal/client"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
 
@@ -58,6 +59,13 @@ func TestUseProxyFlagErrors(t *testing.T) {
 		{[]string{"use", "codex", "--usd", "5"}, "--usd caps need --chat"},
 		{[]string{"use", "claude", "--chat", "--", "--resume"}, "only runs in proxy mode"},
 		{[]string{"use", "claude", "hello", "--", "--resume"}, "only runs in proxy mode"},
+		{[]string{"use", "unknown", "--continue"}, "--continue requires"},
+		{[]string{"use", "--provider", "deepseek", "--continue"}, "--continue requires"},
+		{[]string{"use", "claude", "--peer-id", "x", "--peer", "y", "--continue"}, "--peer-id requires"},
+		{[]string{"use", "--continue"}, "--continue requires"},
+		{[]string{"use", "claude", "hello", "--continue"}, "--continue requires"},
+		{[]string{"use", "codex", "--chat", "--continue"}, "--continue requires"},
+		{[]string{"borrow", "claude", "--continue", "--", "--resume"}, "--continue requires"},
 	}
 	for _, c := range cases {
 		h := newHarness(t)
@@ -65,5 +73,35 @@ func TestUseProxyFlagErrors(t *testing.T) {
 		if code == exitOK || !strings.Contains(h.stderr.String(), c.want) {
 			t.Errorf("%v: exit %d, stderr %q", c.args, code, h.stderr.String())
 		}
+	}
+}
+
+func TestConversationContinuation(t *testing.T) {
+	for _, tc := range []struct{ agent, latest, picker string }{
+		{"claude", "--continue", "--resume"},
+		{"codex", "resume --last", "resume"},
+		{"opencode", "--continue", ""},
+		{"agy", "--continue", ""},
+	} {
+		t.Run(tc.agent, func(t *testing.T) {
+			if got := strings.Join(continueArgs(tc.agent), " "); got != tc.latest {
+				t.Fatalf("native continuation = %q, want %q", got, tc.latest)
+			}
+			a, out := lineApp("")
+			lease := client.BorrowedLease{Agent: tc.agent, PeerName: "fedora-pc", PeerID: "paired-123"}
+			a.printConversationHint(lease)
+			base := "agent-lend use " + tc.agent + " --peer-id paired-123"
+			if !strings.Contains(out.String(), base+" --continue") || tc.picker != "" && !strings.Contains(out.String(), base+" -- "+tc.picker) {
+				t.Fatalf("bad continuation hint %q", out)
+			}
+			for _, peer := range []string{"--new", "test & whoami", "fake\x1b[2J", "$(echo x)", "two words"} {
+				out.Reset()
+				lease.PeerID = peer
+				a.printConversationHint(lease)
+				if strings.Contains(out.String(), "--peer") || strings.Contains(out.String(), peer) {
+					t.Fatalf("unsafe command %q", out)
+				}
+			}
+		})
 	}
 }

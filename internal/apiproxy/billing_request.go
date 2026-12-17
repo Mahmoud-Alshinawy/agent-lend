@@ -41,11 +41,8 @@ func boundedOutput(available USD, context int64, inputRate USD, maxOut int64, ou
 	if err != nil {
 		return USDBound{}, ErrPricing
 	}
-	if available < minimum {
-		// Round the minimum up and available funds down, never promising a
-		// request will fit on the basis of rounded display values.
-		cents := (minimum-1)/Cent + 1
-		return USDBound{}, fmt.Errorf("%w: need $%d.%02d in whole cents, %s available; request not sent", ErrInsufficient, cents/100, cents%100, available/Cent*Cent)
+	if err := requireBudget(available, minimum); err != nil {
+		return USDBound{}, err
 	}
 	n := min(maxOut, int64((available-input)/outputRate))
 	amount, err := input.AddTokens(n, outputRate)
@@ -53,6 +50,15 @@ func boundedOutput(available USD, context int64, inputRate USD, maxOut int64, ou
 		return USDBound{}, err
 	}
 	return USDBound{Body: append(prefix[:len(prefix):len(prefix)], fmt.Sprintf("%d%s", n, suffix)...), MaxCharge: amount}, nil
+}
+
+func requireBudget(available, minimum USD) error {
+	if available >= minimum {
+		return nil
+	}
+	// Round the minimum up and available funds down to whole cents.
+	cents := (minimum-1)/Cent + 1
+	return fmt.Errorf("%w: need $%d.%02d in whole cents, %s available; request not sent", ErrInsufficient, cents/100, cents%100, available/Cent*Cent)
 }
 
 // Limit admission to single-generation text, local function tools, and
@@ -107,7 +113,7 @@ func (b *ProviderBiller) Preflight(ctx context.Context, req USDRequest, _ CountT
 		if req.Path != "/v1/messages" {
 			return nil, errFeature
 		}
-	case "deepseek", "openrouter":
+	case "deepseek", "openrouter", OpenCodeConsoleProvider:
 		if req.Path != "/chat/completions" {
 			return nil, errFeature
 		}
@@ -130,6 +136,9 @@ func (b *ProviderBiller) Preflight(ctx context.Context, req USDRequest, _ CountT
 	maxOut := r.Output
 	found := false
 	for k, v := range raw {
+		if r.Provider == OpenCodeConsoleProvider && !openCodeConsoleChatField(k) {
+			return nil, errFeature
+		}
 		switch k {
 		case "model":
 			var m string
@@ -165,6 +174,12 @@ func (b *ProviderBiller) Preflight(ctx context.Context, req USDRequest, _ CountT
 			if d.Decode(&val) != nil || !safeContent(val) {
 				return nil, errFeature
 			}
+			if r.Provider == OpenCodeConsoleProvider && k == "messages" {
+				messages, ok := val.([]any)
+				if !ok || len(messages) == 0 {
+					return nil, errFeature
+				}
+			}
 			if k == "tools" {
 				tools, ok := val.([]any)
 				if !ok && val != nil {
@@ -197,6 +212,9 @@ func (b *ProviderBiller) Preflight(ctx context.Context, req USDRequest, _ CountT
 	}
 	if req.Path == "/chat/completions" && string(raw["stream"]) == "true" {
 		raw["stream_options"] = json.RawMessage(`{"include_usage":true}`)
+	}
+	if r.Provider == OpenCodeConsoleProvider {
+		return b.openCodeConsolePreflight(ctx, raw, r, found, maxOut, now, until)
 	}
 	if (r.Provider == "openai" || r.Provider == "openrouter") && (r.IDs[0] == "gpt-4.1-mini" || r.IDs[0] == "openai/gpt-4.1-mini") {
 		// OpenCode may send reasoning hints on auxiliary requests even for

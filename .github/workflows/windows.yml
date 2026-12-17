@@ -1,14 +1,21 @@
 name: Windows regression tests
 
 on:
+  workflow_call:
   push:
     branches: [main]
     paths:
+      - 'internal/adapters/**'
       - 'internal/platform/**'
+      - 'internal/lender/**'
+      - 'internal/apiproxy/**'
       - 'internal/service/**'
       - 'internal/client/**'
       - 'internal/protocol/**'
       - 'cmd/agent-lend/**'
+      - 'cmd/agent-lendd/**'
+      - 'go.mod'
+      - 'go.sum'
       - '.github/workflows/windows.yml'
 
 permissions:
@@ -28,4 +35,4 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Check console input, discovery, background probes, pairing and terminal cleanup
-        run: go test -count=1 -v -run '^(TestWindowsPicker.*|TestCodexProxyWindowPicker|TestControlAgentDeadline|TestPicker.*|TestBackgroundCommand.*|TestWindowsRestart.*|TestWindowsInstall.*|TestPreferRoute|TestDialErrorsStayDistinct|TestCleanupPreservesShellCursor|TestNativeUsePicksBeforeDial)$' ./internal/platform ./internal/service ./internal/protocol ./internal/client ./cmd/agent-lend
+        run: go test -count=1 -v -run '^(TestWindowsPicker.*|TestWindowsApproval.*|TestPackTaskDialog.*|TestCodexProxyWindowPicker|TestControlAgentDeadline|TestPicker.*|TestBackgroundCommand.*|TestWindowsRestart.*|TestWindowsInstall.*|TestPreferRoute|TestDialErrorsStayDistinct|TestBorrowedTerminalHandoff|TestNativeConsoleHandoff|TestAgentPath.*|TestAgentHelper.*|TestAgentExtensions|TestContinuationPeerReplacement|TestProxySummaryAvailability|TestOpenCodeProbeEnvironment|TestRecovery.*|TestQuotaDurableBorrowerSplit|TestQuotaImpossibleLegacyTotals|TestTokenLeaseRestart|TestTokenRequestBound|TestCleanupPreservesShellCursor|TestNativeUsePicksBeforeDial)$' ./internal/adapters ./internal/platform ./internal/service ./internal/protocol ./internal/client ./internal/lender ./cmd/agent-lend

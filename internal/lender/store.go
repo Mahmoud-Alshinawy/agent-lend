@@ -33,6 +33,8 @@ type LeaseRecord struct {
 	Agent    string                        `json:"agent,omitempty"`
 	Provider string                        `json:"provider,omitempty"`
 	Model    string                        `json:"model,omitempty"` // default model for sessions that name none
+	// Only a digest of the OpenCode Go key reviewed at approval, kept local.
+	GoKeyFingerprint string `json:"opencode_go_key_fingerprint,omitempty"`
 	// Mode is protocol.ModeProxy or empty (chat).
 	Mode              string              `json:"mode,omitempty"`
 	State             protocol.LeaseState `json:"state"`
@@ -48,20 +50,26 @@ type LeaseRecord struct {
 	MaxTokens      int64   `json:"max_tokens,omitempty"`
 
 	// Monotonic cumulative usage and epoch tracking.
-	UsedWeeklyPct    float64   `json:"used_weekly_pct"`
-	LastPct          float64   `json:"last_pct"`
-	LastResetsAt     time.Time `json:"last_resets_at,omitempty"`
-	UsedFiveHourPct  float64   `json:"used_five_hour_pct"`
-	FiveHourResetsAt time.Time `json:"five_hour_resets_at,omitempty"`
-	UsedUSD          float64   `json:"used_usd"`
-	UsedTurns        int64     `json:"used_turns,omitempty"`
-	UsedInputTokens  int64     `json:"used_input_tokens,omitempty"`
-	UsedOutputTokens int64     `json:"used_output_tokens,omitempty"`
+	UsedWeeklyPct    float64             `json:"used_weekly_pct"`
+	LastPct          float64             `json:"last_pct"`
+	LastResetsAt     time.Time           `json:"last_resets_at,omitempty"`
+	UsedFiveHourPct  float64             `json:"used_five_hour_pct"`
+	FiveHourResetsAt time.Time           `json:"five_hour_resets_at,omitempty"`
+	UsedUSD          float64             `json:"used_usd"`
+	UsedTurns        int64               `json:"used_turns,omitempty"`
+	UsedInputTokens  int64               `json:"used_input_tokens,omitempty"`
+	UsedOutputTokens int64               `json:"used_output_tokens,omitempty"`
+	TokenUsage       protocol.TokenUsage `json:"token_usage,omitzero"`
 
 	// Unattributed borrower cost accumulated across telemetry ticks until the next
 	// utilization delta arrives (prevents 1-tick lag from granting free quota).
-	PendingWeeklyCost   float64 `json:"pending_weekly_cost,omitempty"`
-	PendingFiveHourCost float64 `json:"pending_five_hour_cost,omitempty"`
+	LastActivityAt      time.Time    `json:"last_activity_at,omitzero"`
+	PendingUnit         activityUnit `json:"pending_unit,omitempty"`
+	PendingWeeklyCost   float64      `json:"pending_weekly_cost,omitempty"`
+	PendingFiveHourCost float64      `json:"pending_five_hour_cost,omitempty"`
+	// Generations without complete token counts must not replace measured activity.
+	PendingWeeklyRequests   int64 `json:"pending_weekly_requests,omitempty"`
+	PendingFiveHourRequests int64 `json:"pending_five_hour_requests,omitempty"`
 
 	// Missing required telemetry after a generation blocks further generation
 	// until another observation arrives, even if the borrower reconnects.
@@ -86,8 +94,10 @@ func (r LeaseRecord) IsTerminal() bool {
 }
 
 type leaseStoreFile struct {
-	Version int           `json:"version"`
-	Leases  []LeaseRecord `json:"leases"`
+	Version    int                        `json:"version"`
+	USDBlocked bool                       `json:"usd_blocked,omitempty"`
+	Windows    map[string]rateSnapshotDoc `json:"windows,omitempty"`
+	Leases     []LeaseRecord              `json:"leases"`
 }
 
 // LeaseStore persists numeric-only LeaseRecords atomically to leases.json.
@@ -103,8 +113,13 @@ func NewLeaseStore(path string) *LeaseStore {
 
 // Load reads all persisted LeaseRecords. Missing files return an empty slice.
 func (s *LeaseStore) Load() ([]LeaseRecord, error) {
+	file, err := s.load()
+	return file.Leases, err
+}
+
+func (s *LeaseStore) load() (leaseStoreFile, error) {
 	if s == nil || s.path == "" {
-		return nil, nil
+		return leaseStoreFile{}, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -112,25 +127,25 @@ func (s *LeaseStore) Load() ([]LeaseRecord, error) {
 	var file leaseStoreFile
 	if err := config.ReadJSON(s.path, &file); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
+			return leaseStoreFile{}, nil
 		}
-		return nil, fmt.Errorf("load leases from %q: %w", s.path, err)
+		return leaseStoreFile{}, fmt.Errorf("load leases from %q: %w", s.path, err)
 	}
-	return file.Leases, nil
+	return file, nil
 }
 
 // Save atomically writes leases to leases.json with 0600 permissions.
 func (s *LeaseStore) Save(leases []LeaseRecord) error {
+	return s.save(leaseStoreFile{Version: LeasesSchemaVersion, Leases: leases})
+}
+
+func (s *LeaseStore) save(out leaseStoreFile) error {
 	if s == nil || s.path == "" {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	out := leaseStoreFile{
-		Version: LeasesSchemaVersion,
-		Leases:  leases,
-	}
 	if out.Leases == nil {
 		out.Leases = []LeaseRecord{}
 	}

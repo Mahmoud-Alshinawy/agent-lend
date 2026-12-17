@@ -145,7 +145,7 @@ func (c *credStore) get(ctx context.Context, up apiproxy.Upstream) (upstreamCred
 			}
 		}
 		return cr, err
-	case "opencode":
+	case "opencode", openCodeGo:
 		return c.opencode(ctx, up)
 	}
 	return upstreamCreds{}, fmt.Errorf("no credentials for agent %q", up.Agent)
@@ -241,24 +241,38 @@ func jwtExpiry(tok string) time.Time {
 }
 
 func (c *credStore) opencode(ctx context.Context, up apiproxy.Upstream) (upstreamCreds, error) {
+	if up.Agent == openCodeGo {
+		// Go approvals pin a lender account. Check the active key again on
+		// each generation so cached credentials cannot mask a rotation.
+		key, err := c.exportOpenCodeKey(ctx, openCodeGoIntegration)
+		if err != nil {
+			return upstreamCreds{}, err
+		}
+		return openCodeKeyCreds(up.Wire, key), nil
+	}
+	provider := up.Provider
 	c.mu.Lock()
-	k, ok := c.ocKeys[up.Provider]
+	k, ok := c.ocKeys[provider]
 	c.mu.Unlock()
 	if !ok || c.now().Sub(k.at) > openCodeKeyTTL {
-		key, err := c.exportOpenCodeKey(ctx, up.Provider)
+		key, err := c.exportOpenCodeKey(ctx, provider)
 		if err != nil {
 			return upstreamCreds{}, err
 		}
 		k = ocKey{key: key, at: c.now()}
 		c.mu.Lock()
-		c.ocKeys[up.Provider] = k
+		c.ocKeys[provider] = k
 		c.mu.Unlock()
 	}
-	h := map[string]string{"Authorization": "Bearer " + k.key}
-	if up.Wire == apiproxy.WireAnthropic {
-		h = map[string]string{"X-Api-Key": k.key}
+	return openCodeKeyCreds(up.Wire, k.key), nil
+}
+
+func openCodeKeyCreds(wire apiproxy.Wire, key string) upstreamCreds {
+	h := map[string]string{"Authorization": "Bearer " + key}
+	if wire == apiproxy.WireAnthropic {
+		h = map[string]string{"X-Api-Key": key}
 	}
-	return upstreamCreds{headers: h, secrets: []string{k.key}}, nil
+	return upstreamCreds{headers: h, secrets: []string{key}}
 }
 
 func (c *credStore) exportOpenCodeKey(ctx context.Context, provider string) (string, error) {
@@ -422,19 +436,23 @@ func runRefreshCmd(env []string) func(ctx context.Context, rc refreshCmd) ([]byt
 	return func(ctx context.Context, rc refreshCmd) ([]byte, error) {
 		ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
 		defer cancel()
-		cmd := exec.Command(rc.name, rc.args...)
+		path, err := platform.AgentPath(rc.name)
+		if err != nil {
+			return nil, err
+		}
+		cmd := exec.Command(path, rc.args...)
 		platform.BackgroundCommand(cmd)
-		cmd.Env = env
+		cmd.Env = platform.AgentEnv(env)
 		cmd.Stdin = bytes.NewReader(rc.stdin)
+		var input *io.PipeWriter
 		if rc.doneMarker != "" {
 			// Keep stdin open so the app-server stays up until it answers.
 			pr, pw := io.Pipe()
+			defer pr.Close()
+			defer pw.Close()
+			input = pw
 			cmd.Stdin = pr
-			go func() {
-				_, _ = pw.Write(rc.stdin)
-				<-ctx.Done()
-				_ = pw.Close()
-			}()
+			go func() { _, _ = pw.Write(rc.stdin) }()
 		}
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
@@ -472,6 +490,10 @@ func runRefreshCmd(env []string) func(ctx context.Context, rc refreshCmd) ([]byt
 			_ = tree.Kill()
 		}
 		<-done
+		// Wait joins os/exec's stdin copier, even after the child exits.
+		if input != nil {
+			_ = input.Close()
+		}
 		if marker {
 			_ = tree.Kill()
 		}

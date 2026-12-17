@@ -108,18 +108,25 @@ func ListLenders(path string) ([]config.Peer, error) {
 	return lenders, nil
 }
 
-// FindLender resolves a lender by name. An empty name selects the only
-// lender, or fallback when several exist.
-func FindLender(path, name, fallback string) (config.Peer, error) {
-	store, err := loadPeers(path)
+// FindLenderByID resolves a saved identity without falling back to a display name.
+func FindLenderByID(path, id string) (config.Peer, error) {
+	lenders, err := ListLenders(path)
 	if err != nil {
 		return config.Peer{}, err
 	}
-	var lenders []config.Peer
-	for _, p := range store.Peers {
-		if p.Role == config.RoleLender && !p.Revoked {
-			lenders = append(lenders, p)
+	for _, p := range lenders {
+		if id != "" && p.ID == id {
+			return p, nil
 		}
+	}
+	return config.Peer{}, fmt.Errorf("no paired lender with ID %q", id)
+}
+
+// FindLender accepts an unambiguous lender name or ID.
+func FindLender(path, name, fallback string) (config.Peer, error) {
+	lenders, err := ListLenders(path)
+	if err != nil {
+		return config.Peer{}, err
 	}
 	if name == "" {
 		name = fallback
@@ -133,10 +140,17 @@ func FindLender(path, name, fallback string) (config.Peer, error) {
 		}
 		return config.Peer{}, errors.New("several lenders are paired; pick one with --peer")
 	}
+	var match *config.Peer
 	for _, p := range lenders {
 		if strings.EqualFold(p.Name, name) || p.ID == name {
-			return p, nil
+			if match != nil {
+				return config.Peer{}, fmt.Errorf("ambiguous lender name or ID %q", name)
+			}
+			match = &p
 		}
+	}
+	if match != nil {
+		return *match, nil
 	}
 	return config.Peer{}, fmt.Errorf("no paired lender named %q", name)
 }

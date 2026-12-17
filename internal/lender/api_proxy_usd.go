@@ -73,7 +73,12 @@ func (p *apiProxy) serveUSD(ctx context.Context, stream net.Conn, r LeaseRecord,
 		plan, err = biller.Preflight(pre, apiproxy.USDRequest{Method: rt.Method, Path: rt.Path, Model: model, Body: body}, count)
 		cancel()
 		if err != nil {
-			reject(400, err.Error())
+			p.d.logf("proxy: USD preflight rejected for lease %s (%s %s): %v", r.ID, r.Provider, model, err)
+			msg := err.Error()
+			if errors.Is(err, apiproxy.ErrPricing) {
+				msg = apiproxy.ErrPricing.Error()
+			}
+			reject(400, msg)
 			return
 		}
 	}

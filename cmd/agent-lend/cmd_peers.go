@@ -86,7 +86,7 @@ func formatAutoApprove(p *config.AutoApprovePolicy) string {
 }
 
 func cmdPeersList(a *app, args []string) error {
-	if _, err := parse(a.flags("peers list", ""), args); err != nil {
+	if err := parseNoArgs(a.flags("peers list", ""), args); err != nil {
 		return err
 	}
 	paths, err := a.resolvePaths()

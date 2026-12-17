@@ -398,3 +398,95 @@ func TestLentWeeklyOnlyStatus(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestLentIncompleteUsage(t *testing.T) {
+	l := service.LeaseSummary{
+		Agent: "codex", Proxy: true, State: string(protocol.LeaseActive),
+		WeeklyKnown: true, WeeklyCapPct: 5,
+		TokenUsage: protocol.TokenUsage{Requests: 1, Incomplete: 1},
+	}
+	if got := formatLentOption(l, false); !strings.Contains(got, "generation blocked") || strings.Contains(got, "no change") {
+		t.Fatal(got)
+	}
+	l.WeeklyCapPct = 0
+	if got := formatLentOption(l, false); strings.Contains(got, "blocked") || strings.Contains(got, "no change") {
+		t.Fatal(got)
+	}
+}
+
+type sizedRawTerm struct {
+	fakeRawTerm
+	cols, rows uint16
+}
+
+func (s *sizedRawTerm) Size() (uint16, uint16) { return s.cols, s.rows }
+
+func TestPickRawPaginationAndPageKeys(t *testing.T) {
+	t.Parallel()
+	opts := make([]string, 12)
+	for i := range opts {
+		opts[i] = "session-" + string(rune('a'+i))
+	}
+
+	// Small terminal (rows=8 -> pageSize=4): PgDn jumps by 4, PgUp jumps back,
+	// pressing "5" is ignored because len(opts) > 9 (no mismatched 1-9 hotkeys).
+	var out, errBuf bytes.Buffer
+	a := newApp(streams{in: strings.NewReader(""), out: &out, err: &errBuf})
+	term := &sizedRawTerm{
+		fakeRawTerm: fakeRawTerm{chunks: [][]byte{
+			[]byte("5"),       // ignored since len > 9
+			[]byte("\x1b[6~"), // pgdn -> index 4
+			[]byte("\x1b[6~"), // pgdn -> index 8
+			[]byte("\x1b[5~"), // pgup -> index 4
+			[]byte("\x1b[B"),  // down -> index 5
+			[]byte("\r"),      // enter -> 5
+		}},
+		cols: 100,
+		rows: 8,
+	}
+	idx, err := a.pickRaw(term, "Borrowed sessions:", opts, 0)
+	if err != nil || idx != 5 {
+		t.Fatalf("pickRaw paginated = (%d, %v), want (5, nil)", idx, err)
+	}
+	rendered := term.out.String()
+	if !strings.Contains(rendered, "PgUp/PgDn") || !strings.Contains(rendered, "▼") || !strings.Contains(rendered, "▲") {
+		t.Fatalf("expected pagination hint and scroll indicators in output:\n%s", rendered)
+	}
+
+	// PgDn lands on last enabled item when trailing items are disabled; PgUp lands on first enabled item when leading items are disabled.
+	disabled := []bool{true, true, false, false, false, false, true, true}
+	opts8 := []string{"d0", "d1", "e2", "e3", "e4", "e5", "d6", "d7"}
+	term2 := &sizedRawTerm{
+		fakeRawTerm: fakeRawTerm{chunks: [][]byte{
+			[]byte("\x1b[6~"), // pgdn from 2 -> target 6 (disabled), scans back to 5
+			[]byte("\r"),
+		}},
+		cols: 80,
+		rows: 8,
+	}
+	idx, err = a.pickRawSome(term2, "Pick:", opts8, disabled, 2)
+	if err != nil || idx != 5 {
+		t.Fatalf("pickRawSome pgdn with trailing disabled = (%d, %v), want (5, nil)", idx, err)
+	}
+
+	term3 := &sizedRawTerm{
+		fakeRawTerm: fakeRawTerm{chunks: [][]byte{
+			[]byte("\x1b[5~"), // pgup from 5 -> target 1 (disabled), scans forward to 2
+			[]byte("\r"),
+		}},
+		cols: 80,
+		rows: 8,
+	}
+	idx, err = a.pickRawSome(term3, "Pick:", opts8, disabled, 5)
+	if err != nil || idx != 2 {
+		t.Fatalf("pickRawSome pgup with leading disabled = (%d, %v), want (2, nil)", idx, err)
+	}
+
+	// Narrow terminal truncation never leaves untruncated text when maxRunes <= 0.
+	if got := truncateMenuRunes("very-long-option", 0); got != "" {
+		t.Fatalf("truncateMenuRunes(0) = %q, want empty", got)
+	}
+	if got := truncateMenuRunes("very-long-option", -3); got != "" {
+		t.Fatalf("truncateMenuRunes(-3) = %q, want empty", got)
+	}
+}

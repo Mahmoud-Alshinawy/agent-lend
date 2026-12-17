@@ -360,7 +360,7 @@ func (s *session) handleHandoff(env protocol.Envelope) {
 	}
 	s.res.Handoff = out.RelPath
 	if s.res.Reason == "" {
-		s.res.Reason = h.Reason
+		s.res.Reason = PlainText(h.Reason)
 	}
 	r.line(fmt.Sprintf("Session ended: %s. A summary of this session was saved to %s", oneLine(h.Reason), out.RelPath))
 	for _, n := range out.Notes {
@@ -517,7 +517,7 @@ func (s *session) sessionClosed(env protocol.Envelope) {
 		return
 	}
 	if s.res.Reason == "" {
-		s.res.Reason = msg.Reason
+		s.res.Reason = PlainText(msg.Reason)
 	}
 	if msg.ExitCode != 0 {
 		s.res.ExitCode = msg.ExitCode

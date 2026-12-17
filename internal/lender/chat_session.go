@@ -755,7 +755,7 @@ func pauseText(cause PauseCause) string {
 	if cause == PauseFiveHourBurst {
 		return "this lease's 5-hour limit is used up"
 	}
-	return "the lender's 5-hour quota is used up"
+	return "the lender's 5-hour safety reserve was reached"
 }
 
 // pauseGateReason is what a tool call sees while the lease is paused.

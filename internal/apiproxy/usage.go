@@ -91,9 +91,80 @@ type UsageScanner struct {
 	sse      bool
 	sawData  bool
 
-	CodexWindows Windows
-	InputTokens  int64
-	OutputTokens int64
+	CodexWindows                        Windows
+	InputTokens                         int64
+	OutputTokens                        int64
+	CachedInputTokens                   int64
+	CacheWriteTokens                    int64
+	ReasoningTokens                     int64
+	OpenCodeBillingSource               string
+	haveInput, haveFinalOutput, invalid bool
+	terminal, hardTerminal              bool
+	family                              uint8 // 0=unset, 1=input/output, 2=prompt/completion
+}
+
+// isJSONNull reports whether raw is empty or JSON null.
+func isJSONNull(raw json.RawMessage) bool {
+	b := bytes.TrimSpace(raw)
+	return len(b) == 0 || bytes.Equal(b, []byte("null"))
+}
+
+// hasCaseVariantKey reports whether m contains a key that case-folds to one of
+// canonical without matching it byte-for-byte.
+func hasCaseVariantKey(m map[string]json.RawMessage, canonical ...string) bool {
+	for k := range m {
+		for _, want := range canonical {
+			if k != want && strings.EqualFold(k, want) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// parseStrictUsage validates that raw is a JSON object without duplicate or
+// case-variant keys for any known usage fields, and decodes it into usageFields.
+func parseStrictUsage(raw json.RawMessage) (*usageFields, bool) {
+	m, err := ParseBody(raw)
+	if err != nil {
+		return nil, false
+	}
+	if hasCaseVariantKey(m,
+		"input_tokens", "output_tokens", "prompt_tokens", "completion_tokens",
+		"cache_read_input_tokens", "cache_creation_input_tokens",
+		"input_tokens_details", "output_tokens_details", "opencode",
+	) {
+		return nil, false
+	}
+	if sub, ok := m["input_tokens_details"]; ok && !isJSONNull(sub) {
+		sm, err := ParseBody(sub)
+		if err != nil || hasCaseVariantKey(sm, "cached_tokens") {
+			return nil, false
+		}
+	}
+	if sub, ok := m["output_tokens_details"]; ok && !isJSONNull(sub) {
+		sm, err := ParseBody(sub)
+		if err != nil || hasCaseVariantKey(sm, "reasoning_tokens") {
+			return nil, false
+		}
+	}
+	if sub, ok := m["opencode"]; ok && !isJSONNull(sub) {
+		sm, err := ParseBody(sub)
+		if err != nil || hasCaseVariantKey(sm, "billing_source") {
+			return nil, false
+		}
+	}
+	var u usageFields
+	if json.Unmarshal(raw, &u) != nil {
+		return nil, false
+	}
+	return &u, true
+}
+
+// CompleteUsage distinguishes a confirmed zero from a stream cut short
+// before final usage. A Claude message_start alone is only a partial count.
+func (s *UsageScanner) CompleteUsage() bool {
+	return s != nil && s.haveInput && s.haveFinalOutput && !s.invalid && !s.dropped
 }
 
 // NewUsageScanner returns a scanner; sse selects line-by-line parsing.
@@ -170,11 +241,21 @@ func (s *UsageScanner) Close() {
 }
 
 type usageFields struct {
+	CacheRead    *int64 `json:"cache_read_input_tokens"`
+	InputDetails struct {
+		Cached *int64 `json:"cached_tokens"`
+	} `json:"input_tokens_details"`
+	OutputDetails struct {
+		Reasoning *int64 `json:"reasoning_tokens"`
+	} `json:"output_tokens_details"`
 	InputTokens              *int64 `json:"input_tokens"`
 	OutputTokens             *int64 `json:"output_tokens"`
 	CacheCreationInputTokens *int64 `json:"cache_creation_input_tokens"`
 	PromptTokens             *int64 `json:"prompt_tokens"`
 	CompletionTokens         *int64 `json:"completion_tokens"`
+	OpenCode                 struct {
+		BillingSource string `json:"billing_source"`
+	} `json:"opencode"`
 }
 
 type codexWindow struct {
@@ -206,7 +287,21 @@ func (s *UsageScanner) event(data []byte) {
 		s.onEvent(data)
 		return
 	}
+	if bytes.Equal(data, []byte("[DONE]")) {
+		s.terminal = true
+		s.hardTerminal = true
+		return
+	}
 	if len(data) == 0 || data[0] != '{' {
+		return
+	}
+	top, err := ParseBody(data)
+	if err != nil || hasCaseVariantKey(top, "type", "metered_limit_name", "limit_name", "rate_limits", "usage", "message", "response", "error") {
+		s.invalid = true
+		return
+	}
+	if errRaw, ok := top["error"]; ok && !isJSONNull(errRaw) {
+		s.invalid = true
 		return
 	}
 	var ev struct {
@@ -217,15 +312,26 @@ func (s *UsageScanner) event(data []byte) {
 			Primary   *codexWindow `json:"primary"`
 			Secondary *codexWindow `json:"secondary"`
 		} `json:"rate_limits"`
-		Usage   *usageFields `json:"usage"`
-		Message *struct {
-			Usage *usageFields `json:"usage"`
-		} `json:"message"`
-		Response *struct {
-			Usage *usageFields `json:"usage"`
-		} `json:"response"`
 	}
 	if json.Unmarshal(data, &ev) != nil {
+		s.invalid = true
+		return
+	}
+	if ev.Type == "error" || ev.Type == "response.failed" {
+		s.invalid = true
+		return
+	}
+	if ev.Type == "message_stop" {
+		if s.hardTerminal {
+			s.invalid = true
+			return
+		}
+		s.terminal = true
+		s.hardTerminal = true
+		return
+	}
+	if s.hardTerminal {
+		s.invalid = true
 		return
 	}
 	if ev.Type == "codex.rate_limits" && ev.RateLimits != nil {
@@ -239,36 +345,186 @@ func (s *UsageScanner) event(data []byte) {
 		}
 		return
 	}
+
+	var msgUsage, respUsage, topUsage *usageFields
+	if rawMsg, ok := top["message"]; ok && !isJSONNull(rawMsg) {
+		mm, err := ParseBody(rawMsg)
+		if err != nil || hasCaseVariantKey(mm, "usage", "error") {
+			s.invalid = true
+			return
+		}
+		if errRaw, ok := mm["error"]; ok && !isJSONNull(errRaw) {
+			s.invalid = true
+			return
+		}
+		if rawU, ok := mm["usage"]; ok && !isJSONNull(rawU) {
+			u, ok := parseStrictUsage(rawU)
+			if !ok {
+				s.invalid = true
+				return
+			}
+			msgUsage = u
+		}
+	}
+	if rawResp, ok := top["response"]; ok && !isJSONNull(rawResp) {
+		rm, err := ParseBody(rawResp)
+		if err != nil || hasCaseVariantKey(rm, "usage", "error") {
+			s.invalid = true
+			return
+		}
+		if errRaw, ok := rm["error"]; ok && !isJSONNull(errRaw) {
+			s.invalid = true
+			return
+		}
+		if rawU, ok := rm["usage"]; ok && !isJSONNull(rawU) {
+			u, ok := parseStrictUsage(rawU)
+			if !ok {
+				s.invalid = true
+				return
+			}
+			respUsage = u
+		}
+	}
+	if rawU, ok := top["usage"]; ok && !isJSONNull(rawU) {
+		u, ok := parseStrictUsage(rawU)
+		if !ok {
+			s.invalid = true
+			return
+		}
+		topUsage = u
+	}
+
 	switch {
-	case ev.Message != nil && ev.Message.Usage != nil: // anthropic message_start
-		s.apply(ev.Message.Usage, false)
-	case ev.Response != nil && ev.Response.Usage != nil: // responses completed
-		s.apply(ev.Response.Usage, true)
-	case ev.Usage != nil: // anthropic message_delta / plain body / chat chunk
-		s.apply(ev.Usage, ev.Type != "message_delta")
+	case msgUsage != nil: // anthropic message_start
+		s.apply(msgUsage, false, false)
+	case respUsage != nil: // responses completed
+		// A preliminary count cannot fill in a missing final counter.
+		if ev.Type == "response.completed" || ev.Type == "response.incomplete" {
+			// Responses reports both counters in the same final event.
+			// Separate fragments cannot confirm a generation.
+			s.apply(respUsage, true, respUsage.InputTokens != nil && respUsage.OutputTokens != nil)
+			s.terminal = true
+		}
+	case topUsage != nil: // anthropic message_delta / plain body / chat chunk
+		s.recordOpenCodeBillingSource(topUsage)
+		final := !s.sse || ev.Type == "message_delta" ||
+			topUsage.PromptTokens != nil && topUsage.CompletionTokens != nil
+		s.apply(topUsage, ev.Type != "message_delta", final)
+	}
+}
+
+func (s *UsageScanner) recordOpenCodeBillingSource(u *usageFields) {
+	source := u.OpenCode.BillingSource
+	if source == "" {
+		return
+	}
+	if source != "go" && source != "go-plus" {
+		// An explicit non-subscription source cannot be cleared by later usage.
+		s.OpenCodeBillingSource = source
+		return
+	}
+	if u.PromptTokens != nil && u.CompletionTokens != nil && (s.OpenCodeBillingSource == "" || s.OpenCodeBillingSource == "go" || s.OpenCodeBillingSource == "go-plus") {
+		s.OpenCodeBillingSource = source
 	}
 }
 
 // apply records usage. Anthropic's message_delta carries a cumulative
 // output count and may omit input; other events report totals.
-func (s *UsageScanner) apply(u *usageFields, setInput bool) {
-	in := int64(-1)
-	switch {
-	case u.InputTokens != nil:
-		in = *u.InputTokens
-		if u.CacheCreationInputTokens != nil {
-			in += *u.CacheCreationInputTokens
+func (s *UsageScanner) apply(u *usageFields, setInput, final bool) {
+	// Reject nonsensical counters before combining them. Even a billion
+	// tokens is well above the context of a single supported response.
+	for _, n := range []*int64{u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheCreationInputTokens, u.InputDetails.Cached, u.OutputDetails.Reasoning, u.PromptTokens, u.CompletionTokens} {
+		if n != nil && (*n < 0 || *n > 1_000_000_000) {
+			s.invalid = true
+			return
 		}
-	case u.PromptTokens != nil:
-		in = *u.PromptTokens
 	}
-	if in >= 0 && (setInput || s.InputTokens == 0) {
-		s.InputTokens = in
+	// Reject mixed or switching counter families (input/output vs prompt/completion).
+	hasIO := u.InputTokens != nil || u.OutputTokens != nil
+	hasPC := u.PromptTokens != nil || u.CompletionTokens != nil
+	if hasIO && hasPC {
+		s.invalid = true
+		return
 	}
-	switch {
-	case u.OutputTokens != nil && *u.OutputTokens > s.OutputTokens:
-		s.OutputTokens = *u.OutputTokens
-	case u.CompletionTokens != nil && *u.CompletionTokens > s.OutputTokens:
-		s.OutputTokens = *u.CompletionTokens
+	if hasIO {
+		if s.family == 2 {
+			s.invalid = true
+			return
+		}
+		s.family = 1
+	} else if hasPC {
+		if s.family == 1 || u.CacheRead != nil || u.CacheCreationInputTokens != nil || u.InputDetails.Cached != nil {
+			s.invalid = true
+			return
+		}
+		s.family = 2
+	}
+
+	nextIn, nextCached, nextWritten, nextHaveIn := s.InputTokens, s.CachedInputTokens, s.CacheWriteTokens, s.haveInput
+	if u.InputTokens != nil && (setInput || !s.haveInput) {
+		in := *u.InputTokens
+		var cached, written int64
+		// Responses includes cached input in the aggregate. Anthropic
+		// exposes mutually exclusive fresh, cache-read and cache-write totals.
+		if n := u.InputDetails.Cached; n != nil {
+			if *n > in || u.CacheRead != nil || u.CacheCreationInputTokens != nil {
+				s.invalid = true
+				return
+			}
+			cached = *n
+		}
+		if u.CacheRead != nil {
+			cached = *u.CacheRead
+			in += cached
+		}
+		if u.CacheCreationInputTokens != nil {
+			written = *u.CacheCreationInputTokens
+			in += written
+		}
+		if s.haveInput && (s.InputTokens != in || s.CachedInputTokens != cached || s.CacheWriteTokens != written) {
+			s.invalid = true
+			return
+		}
+		nextIn, nextCached, nextWritten, nextHaveIn = in, cached, written, true
+	} else if u.PromptTokens != nil {
+		if s.haveInput && s.InputTokens != *u.PromptTokens {
+			s.invalid = true
+			return
+		}
+		nextIn, nextCached, nextWritten, nextHaveIn = *u.PromptTokens, 0, 0, true
+	}
+
+	out := u.OutputTokens
+	if out == nil {
+		out = u.CompletionTokens
+	}
+	nextOut, nextReasoning := s.OutputTokens, s.ReasoningTokens
+	if out != nil {
+		if s.terminal && *out != s.OutputTokens {
+			s.invalid = true
+			return
+		}
+		if n := u.OutputDetails.Reasoning; n != nil {
+			if *n > *out || (s.terminal && *n != s.ReasoningTokens) {
+				s.invalid = true
+				return
+			}
+			nextReasoning = max(s.ReasoningTokens, *n)
+		}
+		nextOut = max(s.OutputTokens, *out)
+	}
+	if s.terminal {
+		// After a terminal event, only an exact duplicate snapshot is allowed.
+		if nextIn != s.InputTokens || nextCached != s.CachedInputTokens || nextWritten != s.CacheWriteTokens ||
+			nextOut != s.OutputTokens || nextReasoning != s.ReasoningTokens || out == nil {
+			s.invalid = true
+			return
+		}
+	}
+	s.InputTokens, s.CachedInputTokens, s.CacheWriteTokens, s.haveInput = nextIn, nextCached, nextWritten, nextHaveIn
+	if out != nil {
+		s.OutputTokens = nextOut
+		s.ReasoningTokens = nextReasoning
+		s.haveFinalOutput = s.haveFinalOutput || final
 	}
 }

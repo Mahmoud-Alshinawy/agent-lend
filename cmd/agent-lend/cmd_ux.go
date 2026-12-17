@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -41,17 +42,20 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 	args, agentArgs, hasAgentArgs := splitAgentArgs(args)
 	fs := a.flags("use", "[agent] [prompt] [-- agent args...]")
 	sf := addSessionFlags(fs)
+	peerID := fs.String("peer-id", "", "exact paired lender ID for a native session")
 	agentFlag := fs.String("agent", "", "agent to run: claude, codex, opencode, agy (Gemini API, experimental with --chat)")
-	provider := fs.String("provider", "", "provider for opencode (must be in lender's allowed_opencode_providers)")
+	provider := fs.String("provider", "", "OpenCode provider, or the fixed API provider for the selected source")
+	sourceFlag := fs.String("source", "", "native borrowing source: subscription (percentage caps) or api-key (USD budget)")
 	weekly := fs.Float64("weekly", 0, "cap on the lender's weekly quota, in percent")
 	fiveHour := fs.Float64("5h", 0, "cap on the lender's 5-hour quota, in percent")
-	rawUSD := fs.String("usd", "", "USD budget, required for OpenCode and native Antigravity (minimum $0.01; incompatible with --5h, --weekly, --tokens, --turns and --allow-rollover)")
+	rawUSD := fs.String("usd", "", "metered borrowing budget in USD (minimum $0.01; incompatible with --5h, --weekly, --tokens, --turns and --allow-rollover)")
 	turns := fs.Int64("turns", 0, "cap on total turns")
-	tokens := fs.Int64("tokens", 0, "cap on total input+output tokens")
+	tokens := fs.Int64("tokens", 0, "stop after this many input+output tokens (the last response can exceed the limit)")
 	hours := fs.Float64("hours", 0, "lease length in hours (default: the lender's default)")
 	rollover := fs.Bool("allow-rollover", false, "keep the lease across the lender's weekly reset")
 	private := fs.Bool("private", false, "ask the lender to keep the conversation only in the lease workspace")
 	forceNew := fs.Bool("new", false, "request a fresh lease instead of resuming an active one")
+	continueLast := fs.Bool("continue", false, "continue the named agent's latest local conversation (may include personal history shared with the lender)")
 	chat := fs.Bool("chat", false, "run the lender's agent headless in agent-lend's chat (experimental for agy)")
 	bar := fs.Bool("bar", false, "always show agent-lend's bottom status bar")
 	noBar := fs.Bool("no-bar", false, "never show agent-lend's bottom status bar")
@@ -111,18 +115,51 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 	if !*chat && *sf.exec == "" {
 		mode = protocol.ModeProxy
 	}
-	if !agentSpecified && (explicit["provider"] || mode == protocol.ModeProxy && explicit["usd"]) {
+	namedAgent := agentSpecified
+	if !agentSpecified && (explicit["provider"] || mode == protocol.ModeProxy && explicit["usd"] && !explicit["source"]) {
 		agentName = "opencode"
 		agentSpecified = true
 	}
-	usd, budget, err := parseLeaseUSD(agentName, mode, *rawUSD, explicit)
+	if *continueLast {
+		if !namedAgent || mode != protocol.ModeProxy || hasAgentArgs || explicit["exec"] {
+			return usagef("--continue requires a native agent without a prompt, --chat or extra agent arguments (for example, agent-lend use claude --continue)")
+		}
+		agentArgs = continueArgs(agentName)
+	}
+	providerName := canonicalProvider(*provider)
+	source, err := parseBorrowSource(agentName, mode, providerName, *sourceFlag, explicit["source"])
+	if err != nil {
+		return err
+	}
+	if mode == protocol.ModeProxy && providerName != "" && source == "" && (agentName == "claude" || agentName == "codex") {
+		return usagef("--provider for %s requires --source api-key", agentName)
+	}
+	if source == sourceSubscription && explicit["usd"] {
+		return usagef("subscription borrowing uses percentage caps and does not accept --usd")
+	}
+	if source != "" {
+		agentSpecified = true
+	}
+	hasLimit := hasAnyLeaseLimitFlag(explicit)
+	wireAgent, fixedProvider := source.route(agentName)
+	if wireAgent == openCodeGo && (explicit["tokens"] || explicit["turns"]) {
+		return usagef("OpenCode Go uses percentage caps with --5h and --weekly")
+	}
+	if fixedProvider != "" {
+		providerName = fixedProvider
+	}
+	usesUSD := protocol.UsesUSD(wireAgent, mode)
+	usd, budget, err := parseLeaseUSD(wireAgent, mode, *rawUSD, explicit)
 	if err != nil {
 		return err
 	}
 	for name, v := range map[string]float64{"--weekly": *weekly, "--5h": *fiveHour} {
-		if v < 0 || v > 100 {
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 100 {
 			return usagef("%s must be between 0 and 100", name)
 		}
+	}
+	if math.IsNaN(*hours) || math.IsInf(*hours, 0) {
+		return usagef("--hours must be a finite number")
 	}
 	if usd < 0 || *hours < 0 || *turns < 0 || *tokens < 0 {
 		return usagef("--usd, --hours, --turns, and --tokens must not be negative")
@@ -139,7 +176,7 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 
 	wantsFresh := *forceNew
 	for _, f := range []string{"weekly", "5h", "usd", "turns", "tokens", "hours", "allow-rollover", "private", "provider"} {
-		if f == "provider" && protocol.UsesUSD(agentName, mode) {
+		if f == "provider" && (usesUSD || wireAgent == openCodeGo) {
 			continue
 		}
 		if explicit[f] {
@@ -152,27 +189,47 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 	// lender's account. --chat and one-shot prompts use the chat.
 	proxy := !*chat && *sf.exec == "" && (!agentSpecified || proxyCapable(agentName))
 
+	if explicit["peer-id"] && (!proxy || explicit["peer"] || *peerID == "") {
+		return usagef("--peer-id requires a nonempty ID in native mode without --peer")
+	}
 	if !proxy && hasAgentArgs {
 		return usagef("arguments after -- go to the agent CLI, which only runs in proxy mode (without --chat or a prompt)")
 	}
 	if proxy {
+		if explicit["usd"] && !usesUSD && (agentName == "claude" || agentName == "codex") {
+			return usagef("--usd caps need --chat or --source api-key for native %s borrowing", agentName)
+		}
 		for _, f := range []string{"usd", "turns"} {
-			if explicit[f] && !protocol.UsesUSD(agentName, mode) {
+			if explicit[f] && !usesUSD {
 				return usagef("--%s caps need --chat; proxy leases are capped with --5h, --weekly or --tokens", f)
 			}
 		}
-		err := a.useProxy(ctx, env, proxyRun{
+		switch {
+		case explicit["peer-id"]:
+			env.peer, err = client.FindLenderByID(env.paths.PeersPath(), *peerID)
+		case *sf.peer != "":
+			env.peer, err = client.FindLender(env.paths.PeersPath(), *sf.peer, "")
+		case *continueLast || hasContinueEquivalentArg(agentName, agentSpecified, agentArgs):
+			// A picker default can be accepted on EOF. Require an explicit
+			// destination if more than one lender could receive history.
+			env.peer, err = client.FindLender(env.paths.PeersPath(), "", "")
+		}
+		if err != nil {
+			return err
+		}
+		return a.useProxy(ctx, env, proxyRun{
 			agent:          agentName,
 			agentSpecified: agentSpecified,
 			agentArgs:      agentArgs,
 			wantsFresh:     wantsFresh,
-			interactive:    !hasAnyLeaseLimitFlag(explicit) || protocol.UsesUSD(agentName, mode),
+			interactive:    !hasLimit || usesUSD,
+			pickSource:     source == "" && !explicit["provider"] && !explicit["allow-rollover"] && !*continueLast && !hasLimit && a.canUseRawPicker(),
+			source:         source,
 			bar:            *bar,
 			noBar:          *noBar,
-			peerFilter:     *sf.peer,
 			req: protocol.LeaseRequest{
 				Agent:          agentName,
-				Provider:       strings.TrimSpace(*provider),
+				Provider:       providerName,
 				WeeklyPct:      *weekly,
 				FiveHourPct:    *fiveHour,
 				MaxTokens:      *tokens,
@@ -185,7 +242,6 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 				WorkdirHint:    env.project,
 			},
 		})
-		return err
 	}
 
 	if !wantsFresh {
@@ -203,10 +259,10 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 		}
 		candidates, err := env.book.Active(filterPeerID, filterAgent)
 		candidates = chatLeases(candidates)
-		if *provider != "" {
+		if providerName != "" {
 			filtered := candidates[:0]
 			for _, l := range candidates {
-				if strings.EqualFold(l.Provider, *provider) {
+				if strings.EqualFold(l.Provider, providerName) {
 					filtered = append(filtered, l)
 				}
 			}
@@ -260,7 +316,7 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 
 	req := protocol.LeaseRequest{
 		Agent:          agentName,
-		Provider:       strings.TrimSpace(*provider),
+		Provider:       providerName,
 		WeeklyPct:      *weekly,
 		FiveHourPct:    *fiveHour,
 		MaxUSD:         usd,
@@ -309,13 +365,8 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 // cmdLend starts the lender daemon in the foreground, or reports cleanly if
 // it is already running.
 func cmdLend(ctx context.Context, a *app, args []string) error {
-	for _, arg := range args {
-		if arg == "-h" || arg == "--help" || arg == "-help" {
-			return cmdDaemon(ctx, a, args)
-		}
-		if arg == "--" {
-			break
-		}
+	if err := parseNoArgs(a.flags("lend", ""), args); err != nil {
+		return err
 	}
 	paths, err := a.paths()
 	if err == nil {
@@ -328,6 +379,78 @@ func cmdLend(ctx context.Context, a *app, args []string) error {
 		}
 	}
 	return cmdDaemon(ctx, a, args)
+}
+
+// hasContinueEquivalentArg reports whether raw agent pass-through arguments
+// request loading local conversation history (such as --continue, --resume,
+// --session, --conversation, or `codex resume`), so EOF cannot silently pick
+// a default lender when multiple lenders are paired.
+func hasContinueEquivalentArg(agent string, specified bool, args []string) bool {
+	checkClaude := !specified || agent == "claude"
+	checkCodex := !specified || agent == "codex"
+	checkOpenCode := !specified || agent == "opencode"
+	checkAgy := !specified || agent == "agy"
+
+	firstPos := ""
+	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			lower := strings.ToLower(arg)
+			if checkCodex {
+				if firstPos == "" && lower == "resume" {
+					return true
+				}
+				if firstPos == "exec" && lower == "resume" {
+					return true
+				}
+			}
+			if firstPos == "" {
+				firstPos = lower
+			}
+			continue
+		}
+		name, _, _ := strings.Cut(arg, "=")
+		lower := strings.ToLower(name)
+		switch lower {
+		case "--continue", "-c":
+			if checkClaude || checkOpenCode || checkAgy {
+				return true
+			}
+		case "--resume", "-r":
+			if checkClaude || (checkAgy && lower == "--resume") {
+				return true
+			}
+		case "--fork-session", "--from-pr", "--teleport":
+			if checkClaude {
+				return true
+			}
+		case "--session", "-s":
+			if checkOpenCode {
+				return true
+			}
+		case "--conversation":
+			if checkAgy {
+				return true
+			}
+		default:
+			// Bundled short flags like -cp, -cr, -cs.
+			if strings.HasPrefix(lower, "-") && !strings.HasPrefix(lower, "--") && len(lower) > 2 {
+				shorts := lower[1:]
+				if (checkClaude || checkOpenCode || checkAgy) && strings.ContainsRune(shorts, 'c') {
+					return true
+				}
+				if checkClaude && strings.ContainsRune(shorts, 'r') {
+					return true
+				}
+				if checkOpenCode && strings.ContainsRune(shorts, 's') {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // cmdStop ends a lease: with an ID it releases it as borrower if found in
@@ -510,11 +633,11 @@ func levenshtein(a, b string) int {
 	return prev[lb]
 }
 
-// chatLeases drops proxy leases, which the chat flow can't open.
+// chatLeases drops leases that require the native CLI.
 func chatLeases(in []client.BorrowedLease) []client.BorrowedLease {
 	out := in[:0:0]
 	for _, l := range in {
-		if !l.IsProxy() {
+		if !l.IsProxy() && !(l.EffectiveAgent() == "opencode" && (isOpenCodeGo(l.Provider) || isOpenCodeZen(l.Provider))) {
 			out = append(out, l)
 		}
 	}

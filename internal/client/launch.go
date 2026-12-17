@@ -33,6 +33,8 @@ type LaunchParams struct {
 	LeaseModel string
 	Cwd        string
 	BaseEnv    []string
+	// StateDir is the borrower's agent-lend data directory for isolated OpenCode state.
+	StateDir string
 	// StatusLine is the Claude status-line decision (Claude only).
 	StatusLine StatusLineDecision
 }
@@ -62,7 +64,7 @@ func InstallHint(agent string) string {
 		return "npm install -g @anthropic-ai/claude-code   (or: curl -fsSL https://claude.ai/install.sh | bash)"
 	case "codex":
 		return "npm install -g @openai/codex"
-	case "opencode":
+	case "opencode", apiproxy.OpenCodeGoProvider:
 		return "curl -fsSL https://opencode.ai/install | bash   (or: npm install -g opencode-ai)"
 	}
 	return ""
@@ -89,8 +91,46 @@ func OpenCodeWire(provider string) apiproxy.Wire {
 	return apiproxy.WireOpenAI
 }
 
+// LaunchWire selects the loopback error dialect for the effective CLI and
+// lease provider. The caller must verify the lease's billing source first.
+func LaunchWire(agent, provider string) (apiproxy.Wire, error) {
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	switch agent {
+	case "claude":
+		if provider == "openai" {
+			return "", errors.New("metered Claude requires the anthropic provider")
+		}
+		return apiproxy.WireAnthropic, nil
+	case "codex":
+		switch provider {
+		case "openai":
+			return apiproxy.WireOpenAI, nil
+		case "anthropic":
+			return "", errors.New("metered Codex requires the openai provider")
+		}
+		return apiproxy.WireCodex, nil
+	case "opencode":
+		if provider == "" || provider == apiproxy.OpenCodeGoProvider {
+			return "", errors.New("OpenCode API borrowing requires an API provider")
+		}
+		return OpenCodeWire(provider), nil
+	case apiproxy.OpenCodeGoProvider:
+		if provider != apiproxy.OpenCodeGoProvider {
+			return "", errors.New("OpenCode Go borrowing requires the opencode-go provider")
+		}
+		return apiproxy.WireOpenAI, nil
+	case "agy":
+		return apiproxy.WireGemini, nil
+	default:
+		return "", fmt.Errorf("%s can't run in proxy mode; use --chat", agent)
+	}
+}
+
 // FindAgentCLI returns the path of an installed agent CLI.
 func FindAgentCLI(agent string) (string, error) {
+	if agent == apiproxy.OpenCodeGoProvider {
+		agent = "opencode"
+	}
 	path, err := lookPath(agent)
 	if err != nil {
 		return "", fmt.Errorf("%w: %s", ErrAgentNotInstalled, agent)
@@ -102,11 +142,19 @@ func FindAgentCLI(agent string) (string, error) {
 // environment variables and arguments for the child; it never writes the
 // borrower's agent configuration.
 func BuildLaunch(p LaunchParams) (LaunchSpec, error) {
-	path, err := lookPath(p.Agent)
+	path, err := FindAgentCLI(p.Agent)
 	if err != nil {
-		return LaunchSpec{}, fmt.Errorf("%w: %s", ErrAgentNotInstalled, p.Agent)
+		return LaunchSpec{}, err
 	}
-	spec := LaunchSpec{Path: path}
+	p.Provider = strings.ToLower(strings.TrimSpace(p.Provider))
+	wire, err := LaunchWire(p.Agent, p.Provider)
+	if err != nil {
+		return LaunchSpec{}, err
+	}
+	spec := LaunchSpec{Path: path, Wire: wire}
+	if pinnedOpenCodeProvider(p) || p.Agent == "claude" && p.Provider == "anthropic" || p.Agent == "codex" && p.Provider == "openai" {
+		return buildProviderLaunch(spec, p)
+	}
 	drop := map[string]bool{}
 	for _, k := range claudeDroppedEnv {
 		drop[k] = true
@@ -124,7 +172,6 @@ func BuildLaunch(p LaunchParams) (LaunchSpec, error) {
 	case "agy":
 		return agyLaunch(path, p)
 	case "claude":
-		spec.Wire = apiproxy.WireAnthropic
 		add = append(add,
 			"ANTHROPIC_BASE_URL="+p.ProxyURL,
 			"ANTHROPIC_AUTH_TOKEN="+p.Secret,
@@ -153,7 +200,6 @@ func BuildLaunch(p LaunchParams) (LaunchSpec, error) {
 		spec.Args = append(spec.Args, p.AgentArgs...)
 
 	case "codex":
-		spec.Wire = apiproxy.WireCodex
 		add = append(add, EnvProxyToken+"="+p.Secret)
 		addStatus()
 		name := "agent-lend"
@@ -176,22 +222,23 @@ func BuildLaunch(p LaunchParams) (LaunchSpec, error) {
 		spec.Args = append(spec.Args, p.AgentArgs...)
 
 	case "opencode":
-		provider := strings.ToLower(strings.TrimSpace(p.Provider))
-		if provider == "" {
-			return LaunchSpec{}, errors.New("opencode needs a provider")
-		}
+		provider := p.Provider
 		if err := ValidateOpenCodeArgs(p.AgentArgs); err != nil {
 			return LaunchSpec{}, err
 		}
-		spec.Wire = OpenCodeWire(provider)
+		isolatedEnv, err := isolatedOpenCodeEnv(p.StateDir, provider)
+		if err != nil {
+			return LaunchSpec{}, err
+		}
 		base := p.ProxyURL
 		if spec.Wire == apiproxy.WireAnthropic {
 			base += "/v1"
 		}
 		integration := map[string]any{"options": map[string]any{"baseURL": base, "apiKey": p.Secret}}
 		cfg := map[string]any{
-			"enabled_providers": []string{provider},
-			"provider":          map[string]any{provider: integration},
+			"enabled_providers":  []string{provider},
+			"disabled_providers": []string{},
+			"provider":           map[string]any{provider: integration},
 		}
 		if model != "" {
 			full := model
@@ -212,24 +259,46 @@ func BuildLaunch(p LaunchParams) (LaunchSpec, error) {
 		if err != nil {
 			return LaunchSpec{}, err
 		}
-		drop["OPENCODE_CONFIG_CONTENT"] = true
-		add = append(add, "OPENCODE_CONFIG_CONTENT="+content)
+		add = append(add, isolatedEnv...)
+		add = append(add,
+			"NO_PROXY=127.0.0.1,localhost",
+			"no_proxy=127.0.0.1,localhost",
+			"OPENCODE_CONFIG_CONTENT="+content,
+		)
 		addStatus()
 		spec.Args = openCodeArgs(p.AgentArgs)
 
-	default:
-		return LaunchSpec{}, fmt.Errorf("%s can't run in proxy mode; use --chat", p.Agent)
 	}
 
 	for _, kv := range p.BaseEnv {
 		k, _, _ := strings.Cut(kv, "=")
+		upper := strings.ToUpper(k)
 		if drop[k] || (p.Agent == "claude" && strings.HasPrefix(k, "ANTHROPIC_DEFAULT_")) {
+			continue
+		}
+		if p.Agent == "opencode" && openCodeLaunchDropsEnv(upper) {
 			continue
 		}
 		spec.Env = append(spec.Env, kv)
 	}
 	spec.Env = append(spec.Env, add...)
 	return spec, nil
+}
+
+// openCodeLaunchDropsEnv drops personal OpenCode auth/state, provider API keys,
+// and system proxy env vars so generic OpenCode USD runs cannot override the
+// loopback proxy secret or bypass the local proxy.
+func openCodeLaunchDropsEnv(upperKey string) bool {
+	if providerLaunchDropsEnv("opencode", upperKey) {
+		return true
+	}
+	switch upperKey {
+	case "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY",
+		"GROQ_API_KEY", "MISTRAL_API_KEY", "XAI_API_KEY", "TOGETHER_API_KEY",
+		"FIREWORKS_API_KEY", "PERPLEXITY_API_KEY", "COHERE_API_KEY":
+		return true
+	}
+	return false
 }
 
 // pickSmallModel prefers an allowed Haiku model for Claude's background calls.

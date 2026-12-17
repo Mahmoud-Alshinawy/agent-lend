@@ -46,6 +46,7 @@ func vtMenuReader(read func(context.Context) (byte, error)) menuReader {
 		}
 		switch b {
 		case '[', 'O':
+			var params []byte
 			for {
 				b, err = read(seq)
 				if err != nil {
@@ -56,9 +57,20 @@ func vtMenuReader(read func(context.Context) (byte, error)) menuReader {
 					return "up", nil
 				case 'B':
 					return "down", nil
+				case '~':
+					switch string(params) {
+					case "5":
+						return "pgup", nil
+					case "6":
+						return "pgdn", nil
+					}
+					return "", nil
 				}
 				if b >= 0x40 && b <= 0x7e {
 					return "", nil
+				}
+				if len(params) < 8 {
+					params = append(params, b)
 				}
 			}
 		case ']', 'P', '_', '^':

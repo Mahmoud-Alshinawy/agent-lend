@@ -148,6 +148,7 @@ type LeaseApproval struct {
 
 // LeaseStatus reports current lease state and quota utilization.
 type LeaseStatus struct {
+	TokenUsage          TokenUsage `json:"token_usage,omitzero"`
 	Balance             Balance    `json:"balance,omitzero"`
 	Provider            string     `json:"provider,omitempty"`
 	LeaseID             string     `json:"lease_id"`

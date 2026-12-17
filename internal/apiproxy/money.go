@@ -96,6 +96,8 @@ func ProviderLabel(p string) string {
 		return "DeepSeek"
 	case "openrouter":
 		return "OpenRouter"
+	case OpenCodeConsoleProvider:
+		return "OpenCode Console"
 	case "openai":
 		return "OpenAI"
 	case "anthropic":

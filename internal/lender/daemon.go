@@ -390,17 +390,27 @@ func (d *Daemon) RevokePeer(peerID, reason string) error {
 
 // lookupLivePeer returns the latest stored peer record (reloading peers.json
 // when available so CLI changes like `peers trust` or `peers remove` take effect
-// immediately). When peers.json loads cleanly, a deleted peer is not resurrected
-// from stale in-memory state.
+// immediately). When peers.json exists and fails to load (e.g. corrupt JSON),
+// this fails closed rather than falling back to stale in-memory state.
 func (d *Daemon) lookupLivePeer(peerID string) (config.Peer, bool) {
 	d.peersMu.RLock()
 	defer d.peersMu.RUnlock()
 	if d.paths.PeersPath() != "" {
-		if fresh, err := config.LoadPeers(d.paths.PeersPath()); err == nil {
+		fresh, err := config.LoadPeers(d.paths.PeersPath())
+		if err == nil {
 			return fresh.GetByID(peerID)
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			d.logf("failed to reload peers.json (failing closed): %v", err)
+			return config.Peer{}, false
 		}
 	}
 	return d.peers.GetByID(peerID)
+}
+
+func (d *Daemon) isPeerActive(peerID string) bool {
+	p, ok := d.lookupLivePeer(peerID)
+	return ok && !p.Revoked
 }
 
 // Stop shuts the daemon down. Sessions stop their running turns without a
@@ -811,6 +821,7 @@ func (d *Daemon) currentUsage(cancel <-chan struct{}) UsageReading {
 func (d *Daemon) leaseStatus(rec LeaseRecord) protocol.LeaseStatus {
 	snap := d.quota.Snapshot()
 	st := protocol.LeaseStatus{
+		TokenUsage:          rec.TokenUsage,
 		Balance:             rec.Balance,
 		Provider:            rec.Provider,
 		Mode:                rec.Mode,
@@ -896,8 +907,12 @@ func (d *Daemon) verifyPeerToken(req protocol.AuthRequest) (config.Peer, bool) {
 
 	store := d.peers
 	if d.paths.PeersPath() != "" {
-		if fresh, err := config.LoadPeers(d.paths.PeersPath()); err == nil {
+		fresh, err := config.LoadPeers(d.paths.PeersPath())
+		if err == nil {
 			store = fresh
+		} else if !errors.Is(err, os.ErrNotExist) {
+			d.logf("failed to reload peers.json during auth (failing closed): %v", err)
+			return config.Peer{}, false
 		}
 	}
 	for _, p := range store.Peers {

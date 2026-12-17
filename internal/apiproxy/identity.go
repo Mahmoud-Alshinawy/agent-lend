@@ -222,3 +222,15 @@ func RewriteHeaders(w Wire, h http.Header, id Identity) {
 		}
 	}
 }
+
+// RewriteHeaders applies the upstream's identity and session header rules after
+// RequestHeaders. OpenCode sends X-Session-Id for custom providers and
+// X-OpenCode-Session for native OpenCode providers.
+func (u Upstream) RewriteHeaders(h http.Header, id Identity) {
+	RewriteHeaders(u.Wire, h, id)
+	if u.Provider == OpenCodeGoProvider && h.Get("X-OpenCode-Session") == "" {
+		if session := h.Get("X-Session-Id"); session != "" {
+			h.Set("X-OpenCode-Session", session)
+		}
+	}
+}

@@ -50,7 +50,7 @@ func (t *OSTerminal) Size() (uint16, uint16) {
 }
 
 func (t *OSTerminal) MakeRaw() (func() error, error) {
-	restoreOut, err := enableVTOutput(t.Out)
+	restoreOut, err := enableVTOutput(t.Out, true)
 	if err != nil {
 		return nil, err
 	}

@@ -9,6 +9,7 @@ import (
 	"syscall"
 
 	"github.com/creack/pty"
+	"golang.org/x/sys/unix"
 )
 
 type unixPTY struct {
@@ -24,6 +25,14 @@ func startPlatformPTY(path string, args, env []string, dir string, cols, rows in
 	if err != nil {
 		return nil, err
 	}
+	// The PTY library calls Fd during setup, putting the master in
+	// blocking mode. Restore polling so Close interrupts both directions.
+	if err := unix.SetNonblock(int(f.Fd()), true); err != nil {
+		_ = f.Close()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return nil, err
+	}
 	return &unixPTY{f: f, cmd: cmd}, nil
 }
 
@@ -31,7 +40,18 @@ func (p *unixPTY) Read(b []byte) (int, error)  { return p.f.Read(b) }
 func (p *unixPTY) Write(b []byte) (int, error) { return p.f.Write(b) }
 
 func (p *unixPTY) Resize(cols, rows int) error {
-	return pty.Setsize(p.f, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
+	// pty.Setsize calls Fd, which would re-enable blocking writes.
+	raw, err := p.f.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var resizeErr error
+	if err := raw.Control(func(fd uintptr) {
+		resizeErr = unix.IoctlSetWinsize(int(fd), unix.TIOCSWINSZ, &unix.Winsize{Col: uint16(cols), Row: uint16(rows)})
+	}); err != nil {
+		return err
+	}
+	return resizeErr
 }
 
 func (p *unixPTY) Wait() (int, error) {

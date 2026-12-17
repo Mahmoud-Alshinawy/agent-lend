@@ -17,12 +17,14 @@ const Badge = "◈ BORROWED"
 // ProxyStatus is what the borrower knows about a proxy lease, built only
 // from the lender's lease messages.
 type ProxyStatus struct {
-	Routed   bool             `json:"routed,omitempty"`
-	Balance  protocol.Balance `json:"balance,omitzero"`
-	Provider string           `json:"provider,omitempty"`
-	Mode     string           `json:"mode,omitempty"`
-	Lender   string           `json:"lender"`
-	Agent    string           `json:"agent"`
+	TokenUsage protocol.TokenUsage `json:"token_usage,omitzero"`
+	MaxTokens  int64               `json:"max_tokens,omitempty"`
+	Routed     bool                `json:"routed,omitempty"`
+	Balance    protocol.Balance    `json:"balance,omitzero"`
+	Provider   string              `json:"provider,omitempty"`
+	Mode       string              `json:"mode,omitempty"`
+	Lender     string              `json:"lender"`
+	Agent      string              `json:"agent"`
 	// FiveHourPct is the lender's real 5-hour window utilization.
 	FiveHourPct  float64   `json:"five_hour_pct"`
 	HaveFiveHour bool      `json:"have_five_hour"`
@@ -84,6 +86,25 @@ func (b *StatusBoard) ApplyLeaseStatus(s protocol.LeaseStatus) {
 			st.Balance = s.Balance
 			st.Provider = CleanText(s.Provider, 40)
 			st.Mode = s.Mode
+		}
+		// Beta.4 sent only a cumulative count. Never turn that into an
+		// input count or let an old push replace an equally precise split.
+		u, prev := s.TokenUsage, st.TokenUsage
+		// An older subscription snapshot can also erase the percentage
+		// caps that explain why the current generation is blocked.
+		if u.Sequence < prev.Sequence {
+			return
+		}
+		if u == (protocol.TokenUsage{}) && s.UsedTokens > 0 {
+			u.Legacy, u.Aggregate = true, s.UsedTokens
+		}
+		if u.Requests >= prev.Requests &&
+			u.Total() >= prev.Total() && u.Incomplete >= prev.Incomplete &&
+			(u.Aggregate == 0 || prev.Aggregate > 0 || u.Total() > prev.Total()) {
+			st.TokenUsage = u
+			if s.MaxTokens > 0 {
+				st.MaxTokens = s.MaxTokens
+			}
 		}
 		st.FiveHourPct = s.FiveHourUtilization
 		st.HaveFiveHour = s.FiveHourKnown || s.FiveHourResetsAt != nil || s.FiveHourUtilization > 0
@@ -153,6 +174,10 @@ func (b *StatusBoard) ApplyRefusal(kind string, resetsAt time.Time) {
 	}
 	b.update(func(st *ProxyStatus) {
 		st.Paused = true
+		st.Reason = "lender reserve"
+		if kind == apiproxy.RefusalCap {
+			st.Reason = "lease 5h cap"
+		}
 		if !resetsAt.IsZero() {
 			st.ResetsAt = resetsAt
 		}
@@ -194,9 +219,11 @@ func clock(t, now time.Time) string {
 
 // LeaseWindowText labels attributed usage separately from account usage.
 // A missing reading is not evidence that the borrower has spent 0%.
-func LeaseWindowText(label string, used, cap float64, known bool) string {
+func LeaseWindowText(label string, used, cap float64, known, hasRequests bool) string {
 	value := "pending"
-	if known {
+	if known && used == 0 && hasRequests {
+		value = "no change"
+	} else if known {
 		value = fmt.Sprintf("%.1f%%", used)
 		if used > 0 && used < 0.05 {
 			value = "<0.1%"
@@ -222,14 +249,38 @@ func FormatStatusLine(st ProxyStatus, now time.Time) string {
 	}
 	five := st.HaveFiveHour && (st.ResetsAt.IsZero() || st.ResetsAt.After(now))
 	weekly := st.HaveWeekly && (st.WeeklyResetsAt.IsZero() || st.WeeklyResetsAt.After(now))
+	pause := "PAUSED"
+	if st.Paused && !st.Ended {
+		if st.Reason != "" {
+			pause += " · " + CleanText(st.Reason, 80)
+		}
+		if st.ResetsAt.After(now) {
+			pause += fmt.Sprintf(" · resumes %s (in %s)", clock(st.ResetsAt, now), apiproxy.Countdown(st.ResetsAt.Sub(now)))
+		}
+		if st.Reason != "" {
+			parts = append(parts, pause)
+		}
+	}
+	if tokens := TokenProgress(st.TokenUsage, st.MaxTokens); tokens != "" {
+		parts = append(parts, tokens)
+	}
+	if st.GenerationBlocked() {
+		parts = append(parts, "blocked · request a new lease (--new)")
+	}
+	window := func(label string, used, cap float64, known bool) string {
+		if used == 0 && (st.TokenUsage.Incomplete > 0 || st.TokenUsage.Pending) {
+			known = false
+		}
+		return LeaseWindowText(label, used, cap, known, st.TokenUsage.Requests > 0)
+	}
 	if st.UsedPct > 0 || st.UsedWeeklyPct > 0 {
 		parts = append(parts, "est.")
 	}
 	if five || st.CapPct > 0 || st.UsedPct > 0 || (!weekly && (st.Agent == "claude" || st.Agent == "codex" && st.WeeklyCapPct == 0)) {
-		parts = append(parts, LeaseWindowText("5h", st.UsedPct, st.CapPct, five))
+		parts = append(parts, window("5h", st.UsedPct, st.CapPct, five))
 	}
 	if weekly || st.WeeklyCapPct > 0 || st.UsedWeeklyPct > 0 {
-		parts = append(parts, LeaseWindowText("wk", st.UsedWeeklyPct, st.WeeklyCapPct, weekly || st.UsedWeeklyPct > 0))
+		parts = append(parts, window("wk", st.UsedWeeklyPct, st.WeeklyCapPct, weekly || st.UsedWeeklyPct > 0))
 	}
 	if five && !st.Paused && !st.Ended {
 		parts = append(parts, fmt.Sprintf("lender 5h %.0f%%", st.FiveHourPct))
@@ -241,11 +292,9 @@ func FormatStatusLine(st ProxyStatus, now time.Time) string {
 			parts = append(parts, st.Reason)
 		}
 	case st.Paused:
-		p := "PAUSED"
-		if !st.ResetsAt.IsZero() {
-			p += fmt.Sprintf(" · resumes %s (in %s)", clock(st.ResetsAt, now), apiproxy.Countdown(st.ResetsAt.Sub(now)))
+		if st.Reason == "" {
+			parts = append(parts, pause)
 		}
-		parts = append(parts, p)
 	case !st.ResetsAt.IsZero() && st.ResetsAt.After(now):
 		parts = append(parts, "resets "+clock(st.ResetsAt, now))
 	}
@@ -268,7 +317,9 @@ func FormatTitle(st ProxyStatus, child string) string {
 		parts = append(parts, fmt.Sprintf("lender 5h %.0f%%", st.FiveHourPct))
 	}
 	if st.Paused {
-		parts = append(parts, "PAUSED")
+		if st.Reason == "" {
+			parts = append(parts, "PAUSED")
+		}
 	}
 	if c := CleanText(child, 60); c != "" {
 		parts = append(parts, c)

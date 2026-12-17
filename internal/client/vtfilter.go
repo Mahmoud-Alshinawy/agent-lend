@@ -27,6 +27,8 @@ type vtFilter struct {
 	state vtState
 	seq   []byte
 	alt   bool
+	// Kitty maintains independent keyboard flag stacks on the two screens.
+	mainKeys, altKeys int
 
 	// title renders the window title for a child title.
 	title func(child string) string
@@ -85,6 +87,7 @@ func (f *vtFilter) Process(dst, p []byte) []byte {
 				dst = append(dst, f.seq...)
 				dst = append(dst, f.region()...)
 				f.alt = false
+				f.mainKeys, f.altKeys = 0, 0
 				f.done()
 				f.notify()
 			default:
@@ -156,12 +159,40 @@ func (f *vtFilter) notify() {
 	}
 }
 
+// popKeys releases only unbalanced pushes. An unconditional pop at shell
+// handoff can reset the caller's own keyboard protocol after a normal exit.
+func popKeys(depth int) string {
+	if depth == 0 {
+		return ""
+	}
+	return fmt.Sprintf("\x1b[<%du", depth)
+}
+
 // csi handles a complete CSI sequence in f.seq.
 func (f *vtFilter) csi(dst []byte) []byte {
 	body := f.seq[2 : len(f.seq)-1]
 	final := f.seq[len(f.seq)-1]
 	private := len(body) > 0 && (body[0] == '?' || body[0] == '>' || body[0] == '<' || body[0] == '=')
 	switch {
+	case final == 'u' && len(body) > 0 && (body[0] == '>' || body[0] == '<'):
+		n, err := strconv.Atoi(string(body[1:]))
+		if len(body) == 1 || err == nil && n >= 0 {
+			depth := &f.mainKeys
+			if f.alt {
+				depth = &f.altKeys
+			}
+			if body[0] == '>' {
+				*depth++
+			} else {
+				// Never forward a pop into the caller's keyboard stack.
+				if max(1, n) > *depth {
+					dst = append(dst, popKeys(*depth)...)
+					*depth = 0
+					return dst
+				}
+				*depth -= max(1, n)
+			}
+		}
 	case final == 'r' && !private && f.barRow > 1 && isParams(body):
 		top, bottom := 1, f.barRow-1
 		ps := splitParams(body)
@@ -176,16 +207,19 @@ func (f *vtFilter) csi(dst []byte) []byte {
 		}
 		return append(dst, fmt.Sprintf("\x1b[%d;%dr", top, bottom)...)
 	case (final == 'h' || final == 'l') && len(body) > 0 && body[0] == '?':
-		dst = append(dst, f.seq...)
 		for _, p := range splitParams(body[1:]) {
 			if p == 1049 || p == 1047 || p == 47 {
+				if f.alt && final == 'l' {
+					dst = append(dst, popKeys(f.altKeys)...)
+					f.altKeys = 0
+				}
 				f.alt = final == 'h'
+				dst = append(dst, f.seq...)
 				dst = append(dst, f.region()...)
 				f.notify()
-				break
+				return dst
 			}
 		}
-		return dst
 	case final == 'J' && !private:
 		dst = append(dst, f.seq...)
 		if ps := splitParams(body); len(ps) > 0 && (ps[0] == 2 || ps[0] == 3) {

@@ -88,6 +88,7 @@ func commands() []command {
 
 		{name: "join", group: "Borrow", args: "[alend1:invite]", summary: "Pair with a lender using its invite", run: cmdJoin},
 		{name: "use", aliases: []string{"borrow"}, group: "Borrow", args: "[agent] [-- agent args]", summary: "Run a borrowed agent: your CLI, the lender's account", run: cmdUse},
+		{name: "history", aliases: []string{"sessions"}, group: "Borrow", summary: "Browse and continue past borrowed sessions", run: cmdHistory},
 
 		// Backward-compatible aliases (hidden from grouped help, still runnable).
 		{name: "daemon", hidden: true, summary: "Run the lender daemon in the foreground", run: cmdDaemon},
@@ -162,7 +163,8 @@ func (a *app) usage(w io.Writer) {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Borrow:")
 	fmt.Fprintln(w, "  join       Pair with a lender (run or paste the invite command)")
-	fmt.Fprintln(w, "  use        Start or resume a borrowed agent chat")
+	fmt.Fprintln(w, "  use        Start or resume a lease. Use <agent> --continue for the latest local conversation")
+	fmt.Fprintln(w, "  history    Browse and continue past borrowed sessions")
 	fmt.Fprintln(w, "  stop       End a borrowed or lent lease")
 	fmt.Fprintln(w, "  status     Show leases you hold and lend")
 	fmt.Fprintln(w)
@@ -256,6 +258,18 @@ func parse(fs *flag.FlagSet, args []string) ([]string, error) {
 	return positional, nil
 }
 
+// parseNoArgs parses flags and rejects any unexpected positional arguments.
+func parseNoArgs(fs *flag.FlagSet, args []string) error {
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return usagef("unexpected argument %q", pos[0])
+	}
+	return nil
+}
+
 func (a *app) resolvePaths() (config.Paths, error) {
 	p, err := a.paths()
 	if err != nil {
@@ -302,7 +316,7 @@ func (l *listFlag) Set(v string) error {
 }
 
 func cmdVersion(_ context.Context, a *app, args []string) error {
-	if _, err := parse(a.flags("version", ""), args); err != nil {
+	if err := parseNoArgs(a.flags("version", ""), args); err != nil {
 		return err
 	}
 	fmt.Fprintf(a.out, "agent-lend %s (%s)\n", version, commit)

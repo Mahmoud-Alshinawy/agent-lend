@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/apiproxy"
@@ -45,12 +46,18 @@ type apiProxy struct {
 
 	// handlers bounds concurrent StreamAPI handlers lender-wide.
 	handlers chan struct{}
+	// One subscription request at a time across all OpenCode Go leases.
+	goSlot           chan struct{}
+	lastGoUsage      openCodeGoUsage // guarded by goSlot
+	goAccount        string          // guarded by goSlot
+	goBillingBlocked atomic.Bool
 	// admitHook, when set (tests), sees a lease's admitted count after
 	// each admission.
 	admitHook func(leaseID string, admitted int)
 
-	mu     sync.Mutex
-	leases map[string]*proxyLease
+	mu            sync.Mutex
+	leases        map[string]*proxyLease
+	lastCodexRead time.Time
 }
 
 type proxyLease struct {
@@ -59,8 +66,6 @@ type proxyLease struct {
 	// queued or in flight); at most apiproxy.MaxQueued.
 	admitted int
 	active   map[*proxyCall]struct{}
-	cumIn    int64
-	cumOut   int64
 	lastPush time.Time
 	pushWait bool
 }
@@ -97,6 +102,7 @@ func newAPIProxy(d *Daemon, rt http.RoundTripper) *apiProxy {
 		idleLimit: proxyIdleTimeout,
 		leases:    map[string]*proxyLease{},
 		handlers:  make(chan struct{}, proxyMaxHandlers),
+		goSlot:    make(chan struct{}, 1),
 	}
 }
 
@@ -139,7 +145,22 @@ func (p *apiProxy) upstreamFor(rec LeaseRecord) (apiproxy.Upstream, error) {
 	case "agy":
 		return apiproxy.GeminiUpstream(), nil
 	case "opencode":
+		if strings.EqualFold(strings.TrimSpace(rec.Provider), apiproxy.OpenCodeGoProvider) {
+			return apiproxy.Upstream{}, errors.New("OpenCode Go requires a subscription lease")
+		}
+		if strings.EqualFold(strings.TrimSpace(rec.Provider), apiproxy.OpenCodeConsoleProvider) &&
+			(rec.Mode != protocol.ModeProxy || !verifiedProvider(p.d.policyConfig(), rec.Provider)) {
+			return apiproxy.Upstream{}, errors.New("OpenCode Console paid API lending requires explicit opt-in and proxy mode")
+		}
 		return apiproxy.OpenCodeUpstream(rec.Provider, nil)
+	case openCodeGo:
+		if rec.Provider != apiproxy.OpenCodeGoProvider || rec.Mode != protocol.ModeProxy || rec.Model != apiproxy.OpenCodeGoModel || rec.Balance != (protocol.Balance{}) || rec.MaxUSD != 0 || rec.MaxTokens != 0 || rec.MaxTurns != 0 {
+			return apiproxy.Upstream{}, errors.New("invalid OpenCode Go subscription lease")
+		}
+		if !p.d.policyConfig().OpenCodeGoEnabled {
+			return apiproxy.Upstream{}, errors.New(reasonOpenCodeGoOff)
+		}
+		return apiproxy.OpenCodeUpstream(apiproxy.OpenCodeGoProvider, nil)
 	}
 	return apiproxy.Upstream{}, fmt.Errorf("%s can't be lent in proxy mode", rec.Agent)
 }
@@ -211,12 +232,19 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID, local
 
 	rec, ok := p.d.quota.GetLease(leaseID)
 	local := localKey != ""
+	if !local && !p.d.isPeerActive(peer.ID) {
+		refuse(refusal{status: http.StatusForbidden, kind: apiproxy.RefusalEnded, message: "peer access has been revoked"})
+		return
+	}
 	if !ok || rec.PeerID != peer.ID || (rec.Mode == protocol.ModeProxy) == local || local && (!chatAuthorized(req.Header, localKey) || rec.Balance.Version != protocol.USDVersion) {
 		refuse(refusal{status: 403, kind: apiproxy.RefusalForbidden, message: "not authorized for this lease"})
 		return
 	}
 	if rec.Agent == "agy" {
 		wire = apiproxy.WireGemini
+	}
+	if rec.Agent == openCodeGo {
+		wire = apiproxy.WireOpenAI
 	}
 	if rec.Balance.Exhausted() {
 		refuse(refusal{status: 402, kind: apiproxy.RefusalEnded, message: exhaustedMessage(rec.Balance)})
@@ -231,7 +259,7 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID, local
 	limit := apiproxy.MaxInFlight
 	// Avoid a background title request competing with generation for a
 	// small lease's one affordable full-context hold.
-	if rec.Agent == "agy" {
+	if rec.Agent == "agy" || rec.Agent == openCodeGo || rec.MaxTokens > 0 {
 		limit = 1
 	}
 	pl := p.lease(leaseID, limit)
@@ -295,6 +323,17 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID, local
 			refuse(refusal{status: http.StatusForbidden, kind: apiproxy.RefusalModel, message: fmt.Sprintf("agent-lend: the lender doesn't allow model %q (allowed: %s)", truncateUTF8(model, 80), strings.Join(p.d.cfg.AllowedModels, ", "))})
 			return
 		}
+		if rec.Agent == openCodeGo {
+			if model != apiproxy.OpenCodeGoModel {
+				refuse(refusal{status: http.StatusForbidden, kind: apiproxy.RefusalModel, message: "OpenCode Go only allows " + apiproxy.OpenCodeGoModel})
+				return
+			}
+			body, err = prepareOpenCodeGoStream(body)
+			if err != nil {
+				refuse(refusal{status: http.StatusBadRequest, kind: apiproxy.RefusalModel, message: err.Error()})
+				return
+			}
+		}
 	} else if req.Method != http.MethodGet && req.Method != http.MethodHead {
 		body = nil
 	}
@@ -313,6 +352,12 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID, local
 	}()
 
 	if r, blocked := p.admit(leaseID); blocked {
+		// The triggering request remains refused, even on a successful
+		// read. A retry must pass all admission and accounting checks.
+		if r.status == http.StatusTooManyRequests && r.resetsAt.IsZero() && rec.Agent == "codex" &&
+			(rt.Path == "/responses" || (rt.Path == "/models" && len(body) == 0)) {
+			r.message = p.recoverCodexQuota(ctx, leaseID)
+		}
 		refuse(r)
 		return
 	}
@@ -333,24 +378,54 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID, local
 		return
 	}
 
+	if rec.Agent == openCodeGo {
+		p.serveOpenCodeGo(ctx, stream, rec, up, rt, req, body, refuse, logLine)
+		return
+	}
 	if rec.Balance.Version != 0 || protocol.UsesUSD(rec.Agent, rec.Mode) {
 		p.serveUSD(ctx, stream, rec, up, rt, model, body)
 		return
 	}
 	generation := rt.Path == "/responses" || rt.Path == "/responses/compact" || rt.Path == "/v1/messages"
+	limited := generation && rec.MaxTokens > 0
 	if generation {
 		latest, _ := p.d.quota.GetLease(leaseID)
 		if msg := p.d.quota.proxyQuotaProblem(latest); msg != "" {
 			refuse(refusal{status: http.StatusForbidden, kind: apiproxy.RefusalForbidden, message: "agent-lend: " + msg})
 			return
 		}
+		if limited {
+			if rt.Path != "/responses" {
+				err = errors.New("cannot bound this request on a token-limited lease. Start a fresh conversation without compaction")
+			} else {
+				body, err = limitTokenRequest(latest, body)
+			}
+			if err == nil {
+				err = p.d.quota.beginTokenRequest(leaseID)
+			}
+			if err != nil {
+				refuse(refusal{status: http.StatusForbidden, kind: apiproxy.RefusalForbidden, message: "agent-lend: " + err.Error()})
+				return
+			}
+		}
 	}
+	if limited {
+		p.pushUsage(leaseID)
+	}
+	startedAt := p.d.quota.now()
 	resp, secrets, err := p.forward(ctx, up, rt, req, body)
 	if err != nil {
 		var r refusal
 		if errors.As(err, &r) {
+			if limited {
+				p.cancelTokenRequest(leaseID)
+			}
 			refuse(r)
 		} else {
+			if limited {
+				p.d.quota.unconfirmedTokenRequest(leaseID)
+				p.pushUsage(leaseID)
+			}
 			refuse(refusal{status: http.StatusBadGateway, kind: apiproxy.RefusalUpstream, message: "agent-lend: the lender could not reach the upstream API"})
 		}
 		return
@@ -362,7 +437,18 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID, local
 	receivedAt := p.d.quota.now()
 	n, scan := p.relay(ctx, stream, resp, secrets)
 	logLine(method, path, resp.StatusCode, n, model)
-	p.account(leaseID, up, resp, scan, receivedAt, generation && resp.StatusCode >= 200 && resp.StatusCode < 300)
+	if limited && resp.StatusCode >= 300 {
+		// Only explicit rejections release the hold. A timeout or
+		// upstream failure does not establish whether generation ran.
+		switch resp.StatusCode {
+		case 400, 401, 403, 404, 405, 413, 415, 422, 429:
+			p.cancelTokenRequest(leaseID)
+		default:
+			p.d.quota.unconfirmedTokenRequest(leaseID)
+			p.pushUsage(leaseID)
+		}
+	}
+	p.account(leaseID, up, resp, scan, startedAt, receivedAt, generation && resp.StatusCode >= 200 && resp.StatusCode < 300)
 }
 
 // admit decides whether a new request may start now.
@@ -505,7 +591,7 @@ func (w *deadlineWriter) Write(b []byte) (int, error) {
 }
 
 // account feeds the response into the quota engine and pushes lease.usage.
-func (p *apiProxy) account(leaseID string, up apiproxy.Upstream, resp *http.Response, scan *apiproxy.UsageScanner, receivedAt time.Time, generation bool) {
+func (p *apiProxy) account(leaseID string, up apiproxy.Upstream, resp *http.Response, scan *apiproxy.UsageScanner, startedAt, receivedAt time.Time, generation bool) {
 	var win apiproxy.Windows
 	switch up.Wire {
 	case apiproxy.WireAnthropic:
@@ -523,29 +609,41 @@ func (p *apiProxy) account(leaseID string, up apiproxy.Upstream, resp *http.Resp
 			}
 		}
 	}
-	var in, out int64
-	if scan != nil {
-		in, out = scan.InputTokens, scan.OutputTokens
-	}
-	p.mu.Lock()
-	pl := p.leases[leaseID]
-	var cumIn, cumOut int64
-	if pl != nil {
-		pl.cumIn += in
-		pl.cumOut += out
-		cumIn, cumOut = pl.cumIn, pl.cumOut
-	}
-	p.mu.Unlock()
-	if pl == nil {
+	if !generation && win.Empty() {
 		return
 	}
-	if !generation && in == 0 && out == 0 && win.Empty() {
-		return
-	}
-	if _, err := p.d.quota.ingestProxy(leaseID, proxyUsage{generation: generation, windows: win, cumInput: cumIn, cumOutput: cumOut, deltaInput: in, deltaOutput: out}); err != nil && !errors.Is(err, ErrLeaseNotFound) {
+	u := subscriptionResponseUsage(scan, generation)
+	u.windows, u.startedAt = win, startedAt
+	if _, err := p.d.quota.ingestProxy(leaseID, u); err != nil && !errors.Is(err, ErrLeaseNotFound) {
+		if generation {
+			p.d.quota.unconfirmedTokenRequest(leaseID)
+		}
 		p.d.logf("proxy: quota update for lease %s: %v", leaseID, err)
 	}
 	p.pushUsage(leaseID)
+}
+
+func subscriptionResponseUsage(scan *apiproxy.UsageScanner, generation bool) proxyUsage {
+	u := proxyUsage{generation: generation}
+	if generation {
+		u.usage.Requests = 1
+		if !scan.CompleteUsage() {
+			u.usage.Incomplete = 1
+		}
+		if scan != nil {
+			u.deltaInput, u.deltaOutput = scan.InputTokens, scan.OutputTokens
+			u.usage.Input, u.usage.Output = u.deltaInput, u.deltaOutput
+			u.usage.Cached, u.usage.CacheWrite, u.usage.Reasoning = scan.CachedInputTokens, scan.CacheWriteTokens, scan.ReasoningTokens
+		}
+	}
+	return u
+}
+
+func (p *apiProxy) cancelTokenRequest(id string) {
+	if err := p.d.quota.cancelTokenRequest(id); err != nil {
+		p.d.logf("proxy: release token reservation for %s: %v", id, err)
+	}
+	p.pushUsage(id)
 }
 
 // pushUsage sends lease.usage at most once a second per lease, with one

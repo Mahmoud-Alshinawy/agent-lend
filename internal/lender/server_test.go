@@ -16,6 +16,23 @@ import (
 	"github.com/hashicorp/yamux"
 )
 
+func TestApprovalExplainsProxyLimits(t *testing.T) {
+	for _, req := range []protocol.LeaseRequest{
+		{Mode: protocol.ModeProxy, MaxTokens: 500},
+		{Mode: protocol.ModeProxy, WeeklyPct: 5},
+		{Mode: protocol.ModeProxy, FiveHourPct: 10},
+		{Mode: protocol.ModeProxy},
+		{MaxTokens: 500},
+	} {
+		body := buildApprovalPopup("peer", "codex", false, req, QuotaSnapshot{}, UsageReading{}, time.Hour, time.Minute).Body
+		capped := req.Mode == protocol.ModeProxy && (req.MaxTokens > 0 || req.WeeklyPct > 0 || req.FiveHourPct > 0)
+		if strings.Contains(body, "approve a new lease") != capped ||
+			strings.Contains(body, "Input is estimated") != (req.Mode == protocol.ModeProxy && req.MaxTokens > 0) {
+			t.Fatalf("unexpected approval for %+v: %s", req, body)
+		}
+	}
+}
+
 func dialTestClient(t *testing.T, addr, spkiPin string) (*yamux.Session, *protocol.ControlCodec) {
 	t.Helper()
 	tlsCfg, err := crypto.NewClientTLSConfig(spkiPin)

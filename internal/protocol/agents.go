@@ -1,5 +1,8 @@
 package protocol
 
+// AgentOpenCodeGo is the wire agent for OpenCode Go subscription leases.
+const AgentOpenCodeGo = "opencode-go"
+
 // Lendable-agent discovery. A borrower asks which agents the lender can lend
 // before it shows its picker, so it never offers something the lender will
 // refuse. Lenders that predate this answer agents.list with an

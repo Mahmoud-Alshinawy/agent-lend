@@ -166,13 +166,9 @@ func TestProxyQuotaWindowsAndEnforcement(t *testing.T) {
 			at := c.Now().Add(time.Hour).Truncate(time.Second)
 			five := &apiproxy.Window{UsedPct: 20, ResetsAt: at}
 			week := &apiproxy.Window{UsedPct: 41, ResetsAt: at}
-			var n int64
 			sample := func(f, w *apiproxy.Window, generation bool) LeaseRecord {
 				t.Helper()
-				if generation {
-					n++
-				}
-				_, err := e.ingestProxy("lease", proxyUsage{generation: generation, windows: apiproxy.Windows{FiveHour: f, SevenDay: w}, cumInput: n, deltaInput: 1})
+				_, err := e.ingestProxy("lease", proxyUsage{generation: generation, windows: apiproxy.Windows{FiveHour: f, SevenDay: w}, deltaInput: 1})
 				if err != nil {
 					t.Fatal(err)
 				}

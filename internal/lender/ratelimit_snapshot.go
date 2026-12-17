@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/protocol"
 )
 
 // rateSnapshotFile holds the last rate-limit readings (both windows and
@@ -14,7 +15,21 @@ const rateSnapshotFile = "ratelimits.json"
 // request without probing.
 const freshReadingAge = 5 * time.Minute
 
+// agentWindowState tracks the account high-water marks, isolated by agent.
+type agentWindowState struct {
+	fiveHour, sevenDay accountWindow
+}
+
+type accountWindow struct {
+	windowSnapshot
+	known bool
+	// A dated snapshot can bound the age of a higher legacy high-water
+	// mark for attribution, without presenting that mark as a live reading.
+	baselineSince time.Time
+}
+
 type windowSnapshot struct {
+	PeakAt     time.Time `json:"peak_at,omitzero"`
 	UsedPct    float64   `json:"used_pct"`
 	ResetsAt   time.Time `json:"resets_at"`
 	ObservedAt time.Time `json:"observed_at"`
@@ -35,20 +50,23 @@ func (e *QuotaEngine) saveRateSnapshotLocked() {
 	if e.snapshotPath == "" {
 		return
 	}
-	var doc rateSnapshotDoc
-	if !e.fiveHourObservedAt.IsZero() {
-		doc.FiveHour = &windowSnapshot{UsedPct: e.lastFiveHourPct, ResetsAt: e.lastFiveHourResetsAt, ObservedAt: e.fiveHourObservedAt}
-	}
-	if !e.sevenDayObservedAt.IsZero() {
-		doc.SevenDay = &windowSnapshot{UsedPct: e.lastSevenDayPct, ResetsAt: e.lastSevenDayResetsAt, ObservedAt: e.sevenDayObservedAt}
-	}
-	_ = config.WriteJSONAtomic(e.snapshotPath, doc)
+	_ = config.WriteJSONAtomic(e.snapshotPath, e.snapshot())
 }
 
-// loadRateSnapshot seeds the engine from the saved readings. A window whose
-// reset time already passed is dropped: after clock skew or a long downtime
-// it describes a window that no longer exists, not a pause.
-func (e *QuotaEngine) loadRateSnapshot() {
+func (ws *agentWindowState) snapshot() rateSnapshotDoc {
+	var doc rateSnapshotDoc
+	if !ws.fiveHour.ObservedAt.IsZero() {
+		doc.FiveHour = &ws.fiveHour.windowSnapshot
+	}
+	if !ws.sevenDay.ObservedAt.IsZero() {
+		doc.SevenDay = &ws.sevenDay.windowSnapshot
+	}
+	return doc
+}
+
+// The separate Claude snapshot may be one write ahead of the lease store.
+// Merge each window independently before dropping expired observations.
+func (e *QuotaEngine) loadRateSnapshot(now time.Time) {
 	if e.snapshotPath == "" {
 		return
 	}
@@ -56,43 +74,115 @@ func (e *QuotaEngine) loadRateSnapshot() {
 	if config.ReadJSON(e.snapshotPath, &doc) != nil {
 		return
 	}
-	now := e.now().UTC()
-	if w := doc.FiveHour; w != nil && now.Before(w.ResetsAt) {
-		e.hasFiveHourBaseline = true
-		e.lastFiveHourPct = w.UsedPct
-		e.lastFiveHourResetsAt = w.ResetsAt
-		e.fiveHourObservedAt = w.ObservedAt
+	e.agentWindowState.restoreSnapshot(doc, now)
+}
+
+func (ws *agentWindowState) restoreSnapshot(doc rateSnapshotDoc, now time.Time) {
+	restore := func(dst *accountWindow, src *windowSnapshot) {
+		if src == nil || !validPct(src.UsedPct) || src.ObservedAt.IsZero() || src.ObservedAt.After(now) ||
+			src.ObservedAt.Before(dst.ObservedAt) ||
+			(!src.ResetsAt.IsZero() && !src.ResetsAt.After(src.ObservedAt)) ||
+			(src.ObservedAt.Equal(dst.ObservedAt) && src.UsedPct < dst.UsedPct) {
+			return
+		}
+		dst.windowSnapshot, dst.known = *src, true
+		if dst.PeakAt.IsZero() || dst.PeakAt.After(dst.ObservedAt) {
+			dst.PeakAt = dst.ObservedAt
+		}
 	}
-	if w := doc.SevenDay; w != nil && now.Before(w.ResetsAt) {
-		e.hasSevenDayBaseline = true
-		e.lastSevenDayPct = w.UsedPct
-		e.lastSevenDayResetsAt = w.ResetsAt
-		e.sevenDayObservedAt = w.ObservedAt
+	restore(&ws.fiveHour, doc.FiveHour)
+	restore(&ws.sevenDay, doc.SevenDay)
+}
+
+func (rec *LeaseRecord) restoresQuota(now time.Time) bool {
+	return rec.Balance.Version == 0 && !rec.IsTerminal() &&
+		(rec.ExpiresAt == nil || rec.ExpiresAt.After(now)) &&
+		(!rec.StopAtWeeklyReset || rec.LastResetsAt.IsZero() || rec.LastResetsAt.After(now))
+}
+
+// Account observations take precedence over lease copies. In particular a
+// reset date orders windows, not observations. A lease cannot date a later
+// undated reading, even if its own reset date is still in the future.
+func (q *QuotaEngine) restoreLeaseWindows(rec *LeaseRecord, stored rateSnapshotDoc, now time.Time) {
+	ws := q.windowsLocked(leaseAgent(rec))
+	week, five := &ws.sevenDay, &ws.fiveHour
+	if stored.SevenDay == nil && validPct(rec.LastPct) && rec.LastResetsAt.After(now) {
+		// Legacy lease-only files lack an observation time. Use the largest
+		// same-window value to avoid replaying a rise, never UpdatedAt.
+		if week.ObservedAt.IsZero() && week.baselineSince.IsZero() && rec.LastResetsAt.After(week.ResetsAt) {
+			*week = accountWindow{known: true, windowSnapshot: windowSnapshot{UsedPct: rec.LastPct, ResetsAt: rec.LastResetsAt}}
+		} else if rec.LastResetsAt.Equal(week.ResetsAt) && rec.LastPct > week.UsedPct {
+			if !week.ObservedAt.IsZero() {
+				week.baselineSince = week.ObservedAt
+			}
+			week.UsedPct, week.ObservedAt = rec.LastPct, time.Time{}
+		}
+	}
+	if stored.FiveHour == nil && rec.FiveHourResetsAt.After(now) && rec.FiveHourResetsAt.After(five.ResetsAt) &&
+		(five.ObservedAt.IsZero() || (!five.ResetsAt.IsZero() && five.UsedPct < float64(100-q.reservePct)-1e-9)) {
+		// A legacy lease can supply a deadline, never a 5h percentage.
+		*five = accountWindow{windowSnapshot: windowSnapshot{ResetsAt: rec.FiveHourResetsAt}}
 	}
 }
 
-// restoreLeaseWindows reconciles the account snapshot with persisted leases
-// at startup. Old deadlines are retained to recognize a rollover.
-func (e *QuotaEngine) restoreLeaseWindows(rec *LeaseRecord) {
-	if !isClaudeLease(rec) {
+// Select the newest observation before discarding expired windows. Otherwise
+// an older undated peak from the other file can survive a confirmed reset.
+func (ws *agentWindowState) dropExpired(now time.Time) {
+	for _, w := range []*accountWindow{&ws.fiveHour, &ws.sevenDay} {
+		if !w.ResetsAt.IsZero() && !w.ResetsAt.After(now) {
+			*w = accountWindow{}
+		}
+	}
+}
+
+func (w accountWindow) rolledSince(old *windowSnapshot, duration time.Duration) bool {
+	if old == nil || !w.ObservedAt.After(old.ObservedAt) {
+		return false
+	}
+	if !old.ResetsAt.IsZero() {
+		return !old.ResetsAt.After(w.ObservedAt) || w.ResetsAt.Sub(old.ResetsAt) >= duration-2*time.Second
+	}
+	peak := old.PeakAt
+	if peak.IsZero() {
+		peak = old.ObservedAt
+	}
+	return !peak.IsZero() && w.ObservedAt.Sub(peak) >= duration && w.UsedPct < old.UsedPct
+}
+
+func (q *QuotaEngine) reconcileLease(rec *LeaseRecord, stored rateSnapshotDoc, now time.Time) {
+	ws := q.windowsLocked(leaseAgent(rec))
+	week, five := &ws.sevenDay, &ws.fiveHour
+	if !week.ObservedAt.IsZero() && (rec.LastResetsAt.IsZero() || rec.LastResetsAt.After(now)) {
+		if week.rolledSince(stored.SevenDay, 7*24*time.Hour) {
+			rec.PendingWeeklyCost, rec.PendingWeeklyRequests = 0, 0
+			if rec.StopAtWeeklyReset {
+				q.expireLeaseLocked(rec, now, "weekly quota reset reached")
+				return
+			}
+		}
+		rec.LastPct, rec.LastResetsAt = week.UsedPct, week.ResetsAt
+	}
+	if five.ObservedAt.IsZero() {
 		return
 	}
-	// Older or ended leases can have a lower reading for the same
-	// weekly window. Never replay that gap against the next borrower.
-	if !rec.LastResetsAt.IsZero() && (rec.LastResetsAt.After(e.lastSevenDayResetsAt) ||
-		(rec.LastResetsAt.Equal(e.lastSevenDayResetsAt) && rec.LastPct > e.lastSevenDayPct)) {
-		e.sevenDayObservedAt = time.Time{}
-		e.lastSevenDayResetsAt = rec.LastResetsAt
-		e.lastSevenDayPct = rec.LastPct
-		e.hasSevenDayBaseline = true
+	// Claude's separate snapshot may have reached disk before the lease
+	// transaction. Do not let a stale lease timer release the new reserve.
+	expired := !five.ResetsAt.IsZero() && !five.ResetsAt.After(now)
+	if expired || five.rolledSince(stored.FiveHour, 5*time.Hour) ||
+		(!rec.FiveHourResetsAt.IsZero() && !rec.FiveHourResetsAt.After(five.ObservedAt)) {
+		rec.UsedFiveHourPct, rec.PendingFiveHourCost = 0, 0
+		rec.PendingFiveHourRequests = 0
+		if rec.State == protocol.LeasePaused && (rec.PauseCause == PauseLenderReserve || rec.PauseCause == PauseFiveHourBurst) {
+			rec.State, rec.PauseCause = protocol.LeaseActive, PauseNone
+		}
 	}
-	// The lease stores the 5h deadline but no account percentage.
-	// Only loadRateSnapshot can restore a valid 5h baseline.
-	if rec.FiveHourResetsAt.After(e.lastFiveHourResetsAt) {
-		e.lastFiveHourResetsAt = rec.FiveHourResetsAt
-		e.fiveHourObservedAt = time.Time{}
-		e.hasFiveHourBaseline = false
-		e.lastFiveHourPct = 0
+	if expired {
+		rec.FiveHourResetsAt = time.Time{}
+		return
+	}
+	rec.FiveHourResetsAt = five.ResetsAt
+	if five.UsedPct >= float64(100-q.reservePct)-1e-9 {
+		rec.State, rec.PauseCause = protocol.LeasePaused, PauseLenderReserve
 	}
 }
 
@@ -112,31 +202,20 @@ func (e *QuotaEngine) AgentReading(agent string, maxAge time.Duration) UsageRead
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := e.now().UTC()
-	usable := func(observed, resets time.Time) bool {
-		if observed.IsZero() || (!resets.IsZero() && !now.Before(resets)) {
-			return false
+	read := func(w accountWindow) *windowSnapshot {
+		if w.ObservedAt.IsZero() || (!w.ResetsAt.IsZero() && !now.Before(w.ResetsAt)) || (maxAge > 0 && now.Sub(w.ObservedAt) > maxAge) {
+			return nil
 		}
-		return maxAge <= 0 || now.Sub(observed) <= maxAge
+		return &w.windowSnapshot
 	}
-	var r UsageReading
+	ws := &e.agentWindowState
 	if agent != "" && agent != "claude" {
-		if ws := e.agentWindows[agent]; ws != nil {
-			if usable(ws.fiveHourObservedAt, ws.lastFiveHourResetsAt) {
-				r.FiveHour = &windowSnapshot{UsedPct: ws.lastFiveHourPct, ResetsAt: ws.lastFiveHourResetsAt, ObservedAt: ws.fiveHourObservedAt}
-			}
-			if usable(ws.sevenDayObservedAt, ws.lastSevenDayResetsAt) {
-				r.SevenDay = &windowSnapshot{UsedPct: ws.lastSevenDayPct, ResetsAt: ws.lastSevenDayResetsAt, ObservedAt: ws.sevenDayObservedAt}
-			}
+		ws = e.agentWindows[agent]
+		if ws == nil {
+			return UsageReading{}
 		}
-		return r
 	}
-	if usable(e.fiveHourObservedAt, e.lastFiveHourResetsAt) {
-		r.FiveHour = &windowSnapshot{UsedPct: e.lastFiveHourPct, ResetsAt: e.lastFiveHourResetsAt, ObservedAt: e.fiveHourObservedAt}
-	}
-	if usable(e.sevenDayObservedAt, e.lastSevenDayResetsAt) {
-		r.SevenDay = &windowSnapshot{UsedPct: e.lastSevenDayPct, ResetsAt: e.lastSevenDayResetsAt, ObservedAt: e.sevenDayObservedAt}
-	}
-	return r
+	return UsageReading{FiveHour: read(ws.fiveHour), SevenDay: read(ws.sevenDay)}
 }
 
 // noQuotaReason explains why the lender cannot lend right now, or returns

@@ -12,7 +12,7 @@ import (
 func cmdWatch(ctx context.Context, a *app, args []string) error {
 	fs := a.flags("watch", "")
 	once := fs.Bool("once", false, "print one dashboard snapshot and exit")
-	if _, err := parse(fs, args); err != nil {
+	if err := parseNoArgs(fs, args); err != nil {
 		return err
 	}
 	paths, err := a.resolvePaths()

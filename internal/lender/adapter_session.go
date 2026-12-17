@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
+	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
@@ -64,11 +65,19 @@ func validateAdapterLeaseRequest(ctx context.Context, reg *adapters.Registry, cf
 		return nil, err
 	}
 	if ad.Name() == "opencode" {
+		if !slices.ContainsFunc(config.SupportedOpenCodeProviders(), func(p string) bool {
+			return strings.EqualFold(p, strings.TrimSpace(req.Provider))
+		}) {
+			return nil, fmt.Errorf("OpenCode provider %q is unsupported for paid API lending", req.Provider)
+		}
 		if !isOpenCodeProviderAllowed(cfg.AllowedOpenCodeProviders, req.Provider) {
 			if len(cfg.AllowedOpenCodeProviders) == 0 {
 				return nil, errors.New("opencode is disabled: lender has no allowed_opencode_providers configured")
 			}
 			return nil, fmt.Errorf("opencode provider %q is not in lender's allowed_opencode_providers (%s)", req.Provider, strings.Join(cfg.AllowedOpenCodeProviders, ", "))
+		}
+		if strings.EqualFold(strings.TrimSpace(req.Provider), apiproxy.OpenCodeConsoleProvider) && req.Mode != protocol.ModeProxy {
+			return nil, errors.New("OpenCode Console paid API lending requires proxy mode")
 		}
 	}
 	limits := ad.Limits()

@@ -259,7 +259,7 @@ func execRun(ctx context.Context, req runRequest) ([]byte, error) {
 	}
 	cmd := exec.CommandContext(ctx, req.Name, req.Args...)
 	platform.BackgroundCommand(cmd)
-	cmd.Env = req.Env
+	cmd.Env = platform.AgentEnv(req.Env)
 	cmd.Dir = req.Dir
 	cmd.Stdin = bytes.NewReader(req.Stdin)
 	cmd.WaitDelay = 2 * time.Second
@@ -301,7 +301,7 @@ var _ io.Writer = (*cappedBuffer)(nil)
 
 // resolveBinary finds name on PATH, or checks an absolute path.
 func resolveBinary(name string) (string, error) {
-	return exec.LookPath(name)
+	return platform.AgentPath(name)
 }
 
 // briefArgs renders tool arguments as one short line. Long strings, such as

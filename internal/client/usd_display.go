@@ -67,12 +67,6 @@ func USDReport(st ProxyStatus, fresh bool) string {
 		text += "Last known balance. Could not refresh lease status.\n"
 	case b.Exhausted():
 		text += fmt.Sprintf("Borrowing budget exhausted (%s / %s).\nRequest a new lease to continue.\n", b.Spent(), b.Limit)
-	case !st.Ended:
-		cmd := "agent-lend borrow " + CleanText(st.Agent, 24)
-		if st.Mode != protocol.ModeProxy {
-			cmd += " --chat"
-		}
-		text += "\nThis lease is still active. Resume with " + cmd + "\n"
 	}
 	return text
 }

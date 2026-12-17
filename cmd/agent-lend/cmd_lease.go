@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"strings"
@@ -19,7 +20,7 @@ import (
 )
 
 func cmdPair(ctx context.Context, a *app, args []string) error {
-	if _, err := parse(a.flags("invite", ""), args); err != nil {
+	if err := parseNoArgs(a.flags("invite", ""), args); err != nil {
 		return err
 	}
 	paths, err := a.resolvePaths()
@@ -197,7 +198,7 @@ func cmdRequest(ctx context.Context, a *app, args []string) error {
 	hours := fs.Float64("hours", 0, "lease length in hours (default: the lender's default)")
 	rollover := fs.Bool("allow-rollover", false, "keep the lease across the lender's weekly reset")
 	private := fs.Bool("private", false, "ask the lender to keep the conversation only in the lease workspace")
-	if _, err := parse(fs, args); err != nil {
+	if err := parseNoArgs(fs, args); err != nil {
 		return err
 	}
 	explicit := make(map[string]bool)
@@ -219,9 +220,12 @@ func cmdRequest(ctx context.Context, a *app, args []string) error {
 		return err
 	}
 	for name, v := range map[string]float64{"--weekly": *weekly, "--5h": *fiveHour} {
-		if v < 0 || v > 100 {
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 100 {
 			return usagef("%s must be between 0 and 100", name)
 		}
+	}
+	if math.IsNaN(*hours) || math.IsInf(*hours, 0) {
+		return usagef("--hours must be a finite number")
 	}
 	if usd < 0 || *hours < 0 || *turns < 0 || *tokens < 0 {
 		return usagef("--usd, --hours, --turns, and --tokens must not be negative")
@@ -234,7 +238,7 @@ func cmdRequest(ctx context.Context, a *app, args []string) error {
 
 	req := protocol.LeaseRequest{
 		Agent:          agentName,
-		Provider:       strings.TrimSpace(*provider),
+		Provider:       canonicalProvider(*provider),
 		WeeklyPct:      *weekly,
 		FiveHourPct:    *fiveHour,
 		MaxUSD:         usd,
@@ -275,7 +279,7 @@ func cmdRequest(ctx context.Context, a *app, args []string) error {
 	}); err != nil {
 		return err
 	}
-	fmt.Fprintf(a.err, "Lease %s approved%s.\n", approval.LeaseID, untilText(approval.ExpiresAt))
+	fmt.Fprintf(a.err, "Lease %s approved%s.\n", sanitizeMenuText(approval.LeaseID), untilText(approval.ExpiresAt))
 	a.adoptLeaseModel(sf, approval)
 	return a.runSession(ctx, conn, env, approval.LeaseID, sf)
 }
@@ -284,7 +288,7 @@ func cmdOpen(ctx context.Context, a *app, args []string) error {
 	fs := a.flags("open", "")
 	sf := addSessionFlags(fs)
 	leaseID := fs.String("lease", "", "lease to use (default: your newest lease from this lender)")
-	if _, err := parse(fs, args); err != nil {
+	if err := parseNoArgs(fs, args); err != nil {
 		return err
 	}
 	env, err := a.sessionEnv(sf)
@@ -318,7 +322,13 @@ func cmdOpen(ctx context.Context, a *app, args []string) error {
 	// Re-attach to the lease's last session so its conversation carries on.
 	if l, ok, err := env.book.Find(id); err == nil && ok {
 		if l.IsProxy() {
-			return fmt.Errorf("native lease: resume with agent-lend use %s", sanitizeMenuText(l.EffectiveAgent()))
+			if cmd := proxyResumeCommand(l); cmd != "" {
+				return fmt.Errorf("native lease: resume with %s", cmd)
+			}
+			return errors.New("native lease: use the same borrower agent, lender and source to resume")
+		}
+		if l.EffectiveAgent() == "opencode" && (isOpenCodeZen(l.Provider) || isOpenCodeGo(l.Provider)) {
+			return errors.New("OpenCode Console and Go require native mode")
 		}
 		env.sessionID = l.SessionID
 	}
@@ -339,6 +349,8 @@ type sessionEnv struct {
 	mode    gate.Mode
 	// sessionID re-attaches to an earlier session of the lease.
 	sessionID string
+	// historyID links a continued history entry across lease refreshes.
+	historyID string
 }
 
 func (a *app) baseSessionEnv(sf *sessionFlags) (sessionEnv, error) {
@@ -400,6 +412,34 @@ func (a *app) runSession(ctx context.Context, conn *client.Conn, env sessionEnv,
 			_ = env.book.SetBalance(leaseID, board.Get().Balance)
 		}()
 	}
+	startedAt := time.Now().UTC()
+	hb := client.NewHistoryBook(paths.DataDir)
+	leaseRec, hasLease, _ := env.book.Find(leaseID)
+	histEntry := client.BorrowedSession{
+		ID:             env.historyID,
+		Agent:          leaseRec.EffectiveAgent(),
+		Provider:       leaseRec.Provider,
+		Mode:           protocol.ModeChat,
+		PeerID:         env.peer.ID,
+		PeerName:       env.peer.Name,
+		LeaseID:        leaseID,
+		Model:          firstNonEmpty(*sf.model, leaseRec.Model),
+		WorkingDir:     env.project,
+		StartedAt:      startedAt,
+		LastUsedAt:     startedAt,
+		LeaseExpiresAt: leaseRec.ExpiresAt,
+		LeaseState:     "active",
+		AgentSessionID: sessionID,
+		ResumeKind:     client.ResumeLeaseOnly,
+	}
+	if histEntry.Agent == "claude" {
+		histEntry.ResumeKind = client.ResumeChatSession
+	}
+	if !hasLease {
+		histEntry.Agent = "claude"
+		histEntry.ResumeKind = client.ResumeChatSession
+	}
+
 	res, err := client.RunSession(ctx, conn, client.SessionOptions{
 		LeaseID:   leaseID,
 		PeerName:  env.peer.Name,
@@ -407,6 +447,11 @@ func (a *app) runSession(ctx context.Context, conn *client.Conn, env sessionEnv,
 		OnSession: func(id string) {
 			if *sf.exec == "" {
 				_ = env.book.SetSession(leaseID, id)
+				histEntry.AgentSessionID = id
+				histEntry.LastUsedAt = time.Now().UTC()
+				if saved, uErr := hb.Upsert(histEntry); uErr == nil {
+					histEntry = saved
+				}
 			}
 		},
 		ProjectDir:   env.project,
@@ -420,16 +465,25 @@ func (a *app) runSession(ctx context.Context, conn *client.Conn, env sessionEnv,
 		Model:        *sf.model,
 		Terminal:     a.terminal(),
 	})
+	if *sf.exec == "" {
+		finishedAt := time.Now().UTC()
+		histEntry.LastUsedAt = finishedAt
+		if err != nil || (!res.Disconnected && (res.Reason != "" || res.Handoff != "")) {
+			histEntry.LeaseState = "ended"
+			histEntry.EndedAt = &finishedAt
+		}
+		_, _ = hb.Upsert(histEntry)
+	}
 	if err != nil {
 		return err
 	}
 	switch {
 	case res.Disconnected && *sf.exec == "":
-		fmt.Fprintf(a.err, "Left the session. Lease %s is still active; `agent-lend use` continues the conversation.\n", leaseID)
+		fmt.Fprintf(a.err, "Left the session. Lease %s is still active; `agent-lend use` continues the conversation.\n", sanitizeMenuText(leaseID))
 	case res.Handoff != "":
 		// The handoff notice already said why the session ended.
 	case res.Reason != "":
-		fmt.Fprintf(a.err, "Session ended: %s\n", res.Reason)
+		fmt.Fprintf(a.err, "Session ended: %s\n", sanitizeMenuText(res.Reason))
 	}
 	if res.ExitCode != 0 {
 		return exitStatus{res.ExitCode}
@@ -460,7 +514,8 @@ func releaseBorrowedLease(ctx context.Context, a *app, paths config.Paths, bcfg 
 	if err := book.Remove(lease.LeaseID); err != nil {
 		return err
 	}
-	fmt.Fprintf(a.out, "Released lease %s.\n", lease.LeaseID)
+	_ = client.NewHistoryBook(paths.DataDir).MarkLeaseEnded(lease.LeaseID, time.Now())
+	fmt.Fprintf(a.out, "Released lease %s.\n", sanitizeMenuText(lease.LeaseID))
 	return nil
 }
 

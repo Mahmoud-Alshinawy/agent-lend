@@ -35,6 +35,9 @@ type streamOpener func(leaseID string) (net.Conn, error)
 type APIProxyOptions struct {
 	Conn    *Conn
 	LeaseID string
+	// Agent is the effective local CLI. Codex using WireOpenAI needs its
+	// Codex-specific Responses metadata removed for the metered API.
+	Agent string
 	// Wire is the agent's error format for refusals made here.
 	Wire  apiproxy.Wire
 	Board *StatusBoard
@@ -44,8 +47,11 @@ type APIProxyOptions struct {
 
 // ProxyStats summarises a run for the closing message.
 type ProxyStats struct {
-	Requests     int64
-	Refused      int64
+	Requests int64
+	Refused  int64
+	// Successful subscription generations and the subset with final counts.
+	Generations  int64
+	Complete     int64
 	InputTokens  int64
 	OutputTokens int64
 }
@@ -187,6 +193,13 @@ func (p *APIProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.refuse(w, http.StatusRequestEntityTooLarge, "agent-lend: request body is larger than 32 MiB")
 		return
 	}
+	if p.opts.Agent == "codex" && p.opts.Wire == apiproxy.WireOpenAI && r.Method == http.MethodPost && r.URL.Path == "/responses" {
+		body, err = prepareMeteredCodexBody(body)
+		if err != nil {
+			p.refuse(w, http.StatusBadRequest, "agent-lend: expected an uncompressed Responses JSON object")
+			return
+		}
+	}
 
 	stream, err := p.opts.open(p.opts.LeaseID)
 	if err != nil {
@@ -229,6 +242,53 @@ func (p *APIProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.relayResponse(w, resp)
 }
 
+func prepareMeteredCodexBody(body []byte) ([]byte, error) {
+	fields, err := apiproxy.ParseBody(body)
+	if err != nil {
+		return nil, err
+	}
+	// The Codex CLI adds installation, session and turn metadata even on
+	// custom providers. The metered API needs none of these identifiers.
+	delete(fields, "client_metadata")
+	if raw, ok := fields["tools"]; ok {
+		var tools []json.RawMessage
+		if err := json.Unmarshal(raw, &tools); err != nil {
+			return nil, err
+		}
+		kept := tools[:0]
+		for _, tool := range tools {
+			if !isCodexLocalNamespace(tool) {
+				kept = append(kept, tool)
+			}
+		}
+		if len(kept) != len(tools) {
+			fields["tools"], err = json.Marshal(kept)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return json.Marshal(fields)
+}
+
+// Codex bundles these CLI-local features as tool namespaces. Drop the whole
+// namespace, leaving ordinary function tools and unknown types for preflight.
+func isCodexLocalNamespace(tool json.RawMessage) bool {
+	fields, err := apiproxy.ParseBody(tool)
+	if err != nil {
+		return false
+	}
+	var kind, name string
+	if json.Unmarshal(fields["type"], &kind) != nil || kind != "namespace" || json.Unmarshal(fields["name"], &name) != nil {
+		return false
+	}
+	switch name {
+	case "message_user", "multi_agent_v1", "goals":
+		return true
+	}
+	return false
+}
+
 func (p *APIProxy) relayResponse(w http.ResponseWriter, resp *http.Response) {
 	kind := resp.Header.Get(protocol.HeaderRefusal)
 	var resetsAt time.Time
@@ -247,6 +307,16 @@ func (p *APIProxy) relayResponse(w http.ResponseWriter, resp *http.Response) {
 		h[ck] = vs
 	}
 	p.mu.Lock()
+	// Match the generation routes used by lender accounting. Metadata
+	// and failed requests have no expected generation usage.
+	path := resp.Request.URL.Path
+	generation := kind == "" && resp.StatusCode >= 200 && resp.StatusCode < 300 &&
+		resp.Request.Method == http.MethodPost &&
+		(path == "/v1/messages" || path == "/responses" || path == "/responses/compact" ||
+			p.opts.Agent == apiproxy.OpenCodeGoProvider && path == "/chat/completions")
+	if generation {
+		p.stats.Generations++
+	}
 	p.stats.Requests++
 	if kind != "" {
 		p.stats.Refused++
@@ -284,8 +354,14 @@ func (p *APIProxy) relayResponse(w http.ResponseWriter, resp *http.Response) {
 			break
 		}
 	}
+	if !generation {
+		return
+	}
 	scan.Close()
 	p.mu.Lock()
+	if scan.CompleteUsage() {
+		p.stats.Complete++
+	}
 	p.stats.InputTokens += scan.InputTokens
 	p.stats.OutputTokens += scan.OutputTokens
 	p.mu.Unlock()

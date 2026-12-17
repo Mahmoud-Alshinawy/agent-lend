@@ -3,8 +3,8 @@ package lender
 import (
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/adapters"
 	"github.com/agent-lend/agent-lend/internal/apiproxy"
+	"github.com/agent-lend/agent-lend/internal/protocol"
 )
 
 const codexWeeklyOnlyHint = "Codex reported weekly usage but no current 5-hour quota. Request a new lease with --weekly and no --5h."
@@ -12,12 +12,13 @@ const codexWeeklyOnlyHint = "Codex reported weekly usage but no current 5-hour q
 // proxyUsage is what one proxied response told us.
 type proxyUsage struct {
 	generation bool
-	windows    apiproxy.Windows
-	// Cumulative tokens of the lease's proxied requests so far (the
-	// engine tracks per-session maxima and attributes deltas).
-	cumInput, cumOutput int64
-	// Delta tokens of this request, used as the attribution weight for
-	// Claude's account-wide windows.
+	recovery   bool
+	// A Go preflight can pick up usage published after its previous postflight.
+	borrowerObservation bool
+	windows             apiproxy.Windows
+	startedAt           time.Time
+	usage               protocol.TokenUsage
+	// Per-response totals from the lender's scanner.
 	deltaInput, deltaOutput int64
 }
 
@@ -31,23 +32,31 @@ func (e *QuotaEngine) ingestProxy(leaseID string, u proxyUsage) ([]QuotaTransiti
 		e.mu.Unlock()
 		return nil, ErrLeaseNotFound
 	}
+	if rec.Balance.Version != 0 {
+		e.mu.Unlock()
+		return nil, nil
+	}
 	now := e.now().UTC()
 	// A long-running stream can finish after its window reset. A relative
 	// reset timestamp can drift across adjacent seconds between requests.
 	// A missing timestamp does not invalidate a known, current deadline.
-	valid := func(w *apiproxy.Window, previous time.Time) *apiproxy.Window {
-		if w != nil && !w.ResetsAt.IsZero() && !now.Before(w.ResetsAt) {
+	valid := func(w *apiproxy.Window, previous time.Time, duration time.Duration) *apiproxy.Window {
+		if w != nil && (!validPct(w.UsedPct) || (!w.ResetsAt.IsZero() && !now.Before(w.ResetsAt))) {
 			return nil
 		}
-		if w != nil && previous.After(now) && (w.ResetsAt.IsZero() || w.ResetsAt.Sub(previous).Abs() <= 2*time.Second) {
-			copy := *w
-			copy.ResetsAt = previous
-			return &copy
+		if w != nil && !w.ResetsAt.IsZero() && previous.Sub(w.ResetsAt) >= duration-2*time.Second {
+			return nil
 		}
 		return w
 	}
-	u.windows.FiveHour = valid(u.windows.FiveHour, rec.FiveHourResetsAt)
-	u.windows.SevenDay = valid(u.windows.SevenDay, rec.LastResetsAt)
+	ws := e.windowsLocked(leaseAgent(rec))
+	if u.recovery && (!canRecoverCodex(rec) || ws.fiveHour.ObservedAt.After(u.startedAt) ||
+		now.Sub(u.startedAt) > freshReadingAge || now.Before(u.startedAt)) {
+		e.mu.Unlock()
+		return nil, nil
+	}
+	u.windows.FiveHour = valid(u.windows.FiveHour, ws.fiveHour.ResetsAt, 5*time.Hour)
+	u.windows.SevenDay = valid(u.windows.SevenDay, ws.sevenDay.ResetsAt, 7*24*time.Hour)
 	if u.generation {
 		if u.windows.FiveHour == nil && rec.MissingFiveHour < 2 {
 			rec.MissingFiveHour++
@@ -55,74 +64,28 @@ func (e *QuotaEngine) ingestProxy(leaseID string, u proxyUsage) ([]QuotaTransiti
 		if rec.WeeklyCapPct > 0 && u.windows.SevenDay == nil && rec.MissingWeekly < 2 {
 			rec.MissingWeekly++
 		}
-	}
-	// A weekly reading can also recover a weekly-only Codex lease after a
-	// partial response. Never clear an explicit cap or ignore a known live
-	// 5h reserve window, even if its provider omitted the reset timestamp.
-	weeklyOnly := rec.Agent == "codex" && u.windows.SevenDay != nil
-	if ws := e.agentWindows["codex"]; weeklyOnly && ws != nil {
-		if ws.lastFiveHourResetsAt.IsZero() {
-			weeklyOnly = ws.fiveHourObservedAt.IsZero() || now.Sub(ws.fiveHourObservedAt) > freshReadingAge
-		} else {
-			weeklyOnly = !ws.lastFiveHourResetsAt.After(now)
-		}
-	}
-	for _, l := range e.leases {
-		if l.IsTerminal() || leaseAgent(l) != leaseAgent(rec) {
-			continue
-		}
-		if u.windows.FiveHour != nil || (weeklyOnly && l.FiveHourCapPct == 0 && !l.FiveHourResetsAt.After(now)) {
-			l.MissingFiveHour = 0
-		}
-		if u.windows.SevenDay != nil {
-			l.MissingWeekly = 0
-		}
-	}
-	claude := isClaudeLease(rec)
-	if claude {
+		rec.TokenUsage.Add(u.usage)
 		rec.UsedInputTokens += u.deltaInput
 		rec.UsedOutputTokens += u.deltaOutput
-		if act := float64(u.deltaInput + u.deltaOutput); act > 0 && !rec.IsTerminal() {
-			// Tokens are the attribution weight; only ratios between
-			// leases matter when a window delta is shared out.
-			rec.PendingWeeklyCost += act
-			rec.PendingFiveHourCost += act
-		}
 		rec.UpdatedAt = now
-	}
-	if u.windows.Empty() && (claude || (u.deltaInput == 0 && u.deltaOutput == 0)) {
-		err := e.persistLocked()
-		e.mu.Unlock()
-		return nil, err
-	}
-	e.mu.Unlock()
-	if claude {
-		rl := &RateLimits{}
-		if w := u.windows.FiveHour; w != nil {
-			rl.FiveHour = &RateLimitWindow{Utilization: w.UsedPct, ResetsAt: FlexibleTime{w.ResetsAt}}
+		if u.usage.Incomplete > 0 {
+			// Keep partial counters above, but don't compare a fragment
+			// with a complete generation when splitting account movement.
+			rec.addRequestActivity(now)
+		} else {
+			rec.addActivity(activityTokens, float64(u.deltaInput)+float64(u.deltaOutput), now)
 		}
-		if w := u.windows.SevenDay; w != nil {
-			rl.SevenDay = &RateLimitWindow{Utilization: w.UsedPct, ResetsAt: FlexibleTime{w.ResetsAt}}
-		}
-		return e.IngestStatusLine(leaseID, "proxy:"+leaseID, StatusLinePayload{RateLimits: rl})
 	}
-
-	s := adapters.TelemetrySample{InputTokens: u.cumInput, OutputTokens: u.cumOutput}
-	if w := u.windows.FiveHour; w != nil {
-		pct, at := w.UsedPct, w.ResetsAt.Unix()
-		s.FiveHourUsedPct, s.FiveHourResetsAt = &pct, &at
-	}
-	if w := u.windows.SevenDay; w != nil {
-		pct, at := w.UsedPct, w.ResetsAt.Unix()
-		s.SevenDayUsedPct, s.SevenDayResetsAt = &pct, &at
-	}
-	return e.ingestAdapterSampleForSession(leaseID, "proxy:"+leaseID, s)
+	trs := e.accountLocked(leaseAgent(rec), u.windows, u.startedAt, now, u.generation || u.borrowerObservation)
+	return e.finishSampleLocked(trs)
 }
 
-// proxyQuotaProblem tolerates a single partial generation response only
-// while that same account window is still fresh. A new reading (including
-// from a metadata request) clears the block without requiring a new lease.
+// Metadata can recover a missing account window. It cannot recover a
+// particular generation's missing consumption, even after reconnect.
 func (e *QuotaEngine) proxyQuotaProblem(r LeaseRecord) string {
+	if r.Balance.Version == 0 && (r.WeeklyCapPct > 0 || r.FiveHourCapPct > 0) && r.TokenUsage.Incomplete > 0 {
+		return "incomplete generation usage; some account movement cannot be attributed to this lease. Generation blocked. Request a new lease with --new for lender approval."
+	}
 	current := e.AgentReading(leaseAgent(&r), freshReadingAge)
 	if current.SevenDay != nil && current.SevenDay.UsedPct >= 100 {
 		return "the lender's weekly quota has been used up; wait for the weekly reset"

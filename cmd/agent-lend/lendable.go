@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
 
@@ -92,7 +92,7 @@ func (l lendableAgents) check(agent, provider string) error {
 	if !ag.Available {
 		return fmt.Errorf("%s: %s", ag.Name, ag.Reason)
 	}
-	provider = strings.TrimSpace(provider)
+	provider = canonicalProvider(provider)
 	if ag.Name == "opencode" && provider != "" && matchProvider(ag.Providers, provider) == "" {
 		return fmt.Errorf("opencode: lender hasn't shared provider %q (shared: %s)", sanitizeMenuText(provider), strings.Join(ag.Providers, ", "))
 	}
@@ -163,7 +163,7 @@ func (a *app) pickOpenCodeProvider(req *protocol.LeaseRequest, lendable lendable
 		}
 		labels := make([]string, len(ag.Providers))
 		for i, p := range ag.Providers {
-			labels[i] = apiproxy.ProviderLabel(p)
+			labels[i] = borrowProviderLabel(p)
 		}
 		idx, err := a.pick("OpenCode provider:", "Pick a provider", labels, 0)
 		if err != nil {
@@ -202,30 +202,58 @@ func (a *app) prepareLease(ctx context.Context, src lendableSource, lenderName s
 // prepareLeaseList is prepareLease that also returns the lender's list
 // (nil for lenders too old to send one).
 func (a *app) prepareLeaseList(ctx context.Context, src lendableSource, lenderName string, req *protocol.LeaseRequest, agentSpecified, interactive bool) (lendableAgents, error) {
+	lendable, err := a.borrowCatalog(ctx, src, lenderName, req.Mode)
+	if err != nil {
+		return nil, err
+	}
+	return a.prepareLeaseFromList(lenderName, req, agentSpecified, interactive, lendable)
+}
+
+func (a *app) borrowCatalog(ctx context.Context, src lendableSource, lenderName, mode string) (lendableAgents, error) {
 	lendable, err := a.fetchLendable(ctx, src, lenderName)
 	if err != nil {
 		return nil, err
 	}
 	if lendable != nil {
 		lendable = append(lendableAgents{}, lendable...)
+		if mode != protocol.ModeProxy {
+			lendable = slices.DeleteFunc(lendable, func(ag protocol.LendableAgent) bool { return ag.Name == openCodeGo })
+		}
 	}
-	agyMode(lendable, req.Mode)
+	agyMode(lendable, mode)
 	for i := range lendable {
 		ag := &lendable[i]
+		if ag.Name == "opencode" {
+			ag.Providers = slices.DeleteFunc(slices.Clone(ag.Providers), func(p string) bool {
+				return isOpenCodeGo(p) || mode != protocol.ModeProxy && isOpenCodeZen(p)
+			})
+			ag.ProxyProviders = slices.DeleteFunc(slices.Clone(ag.ProxyProviders), isOpenCodeGo)
+			if mode != protocol.ModeProxy && ag.Available && len(ag.Providers) == 0 && slices.ContainsFunc(ag.ProxyProviders, isOpenCodeZen) {
+				ag.Available = false
+				ag.Reason = "OpenCode Console (Zen) requires native mode without --chat"
+			}
+		}
 		if !ag.Available || len(ag.Modes) == 0 || ag.Name == "agy" {
 			continue
 		}
-		if req.Mode != protocol.ModeProxy && !containsFold(ag.Modes, protocol.ModeChat) {
+		if mode != protocol.ModeProxy && !containsFold(ag.Modes, protocol.ModeChat) {
 			ag.Available = false
 			ag.Reason = "native mode only. Update the lender CLI or omit --chat"
 		}
-		if req.Mode == protocol.ModeProxy && !containsFold(ag.Modes, protocol.ModeProxy) {
+		if mode == protocol.ModeProxy && !containsFold(ag.Modes, protocol.ModeProxy) {
 			ag.Available = false
 			ag.Reason = "only --chat is available on the lender"
 		}
 	}
-	if req.Mode == protocol.ModeProxy {
+	if mode == protocol.ModeProxy {
 		orderGeminiPicker(lendable)
+	}
+	return lendable, nil
+}
+
+func (a *app) prepareLeaseFromList(lenderName string, req *protocol.LeaseRequest, agentSpecified, interactive bool, lendable lendableAgents) (lendableAgents, error) {
+	if req.Mode != protocol.ModeProxy && req.Agent == "opencode" && isOpenCodeZen(req.Provider) {
+		return nil, usagef("OpenCode Console (Zen) requires native mode without --chat or a positional prompt")
 	}
 	if lendable != nil && !lendable.anyAvailable() {
 		return nil, lendable.nothingToLend(lenderName)

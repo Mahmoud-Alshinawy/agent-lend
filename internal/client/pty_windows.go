@@ -20,7 +20,7 @@ type conPTY struct {
 	process windows.Handle
 	in      *os.File
 	out     *os.File
-	once    sync.Once
+	mu      sync.Mutex // serialize resize and close on the pseudo console
 }
 
 func startPlatformPTY(path string, args, env []string, dir string, cols, rows int) (childPTY, error) {
@@ -67,7 +67,6 @@ func startPlatformPTY(path string, args, env []string, dir string, cols, rows in
 	}
 	si := &windows.StartupInfoEx{ProcThreadAttributeList: attrs.List()}
 	si.Cb = uint32(unsafe.Sizeof(*si))
-	si.Flags = windows.STARTF_USESTDHANDLES
 
 	cmdLine, err := windows.UTF16PtrFromString(windows.ComposeCommandLine(append([]string{path}, args...)))
 	if err != nil {
@@ -118,6 +117,11 @@ func (p *conPTY) Read(b []byte) (int, error)  { return p.out.Read(b) }
 func (p *conPTY) Write(b []byte) (int, error) { return p.in.Write(b) }
 
 func (p *conPTY) Resize(cols, rows int) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.hpc == 0 {
+		return os.ErrClosed
+	}
 	return windows.ResizePseudoConsole(p.hpc, windows.Coord{X: int16(cols), Y: int16(rows)})
 }
 
@@ -145,7 +149,12 @@ func (p *conPTY) Kill() error {
 }
 
 func (p *conPTY) closeConsole() {
-	p.once.Do(func() { windows.ClosePseudoConsole(p.hpc) })
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.hpc != 0 {
+		windows.ClosePseudoConsole(p.hpc)
+		p.hpc = 0
+	}
 }
 
 func (p *conPTY) Close() error {

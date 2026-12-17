@@ -19,7 +19,7 @@ import (
 func cmdInit(ctx context.Context, a *app, args []string) error {
 	fs := a.flags("init", "")
 	nameFlag := fs.String("name", "", "display name other machines see (default: this machine's hostname)")
-	if _, err := parse(fs, args); err != nil {
+	if err := parseNoArgs(fs, args); err != nil {
 		return err
 	}
 	paths, err := a.resolvePaths()
@@ -154,6 +154,7 @@ func cmdConfig(_ context.Context, a *app, args []string) error {
 		for _, k := range configKeys() {
 			fmt.Fprintf(a.err, "  %s\n", k)
 		}
+		fmt.Fprintln(a.err, "\nBefore enabling lender.opencode_go_enabled, confirm Use balance is off and the paid budget is $0 in the OpenCode workspace.")
 	}
 	pos, err := parse(fs, args)
 	if err != nil {
@@ -213,6 +214,9 @@ func cmdConfig(_ context.Context, a *app, args []string) error {
 				if err := lender.ValidateReservePct(cfg.ReservePct); err != nil {
 					return usageError{err.Error()}
 				}
+			}
+			if field == "opencode_go_enabled" && cfg.OpenCodeGoEnabled {
+				fmt.Fprintln(a.err, "Confirm Use balance is off and the paid budget is $0 in the OpenCode workspace before enabling Go lending. Agent-lend cannot verify these settings.")
 			}
 			return config.SaveLenderConfig(paths.LenderConfigPath(), cfg)
 		}

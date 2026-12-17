@@ -16,59 +16,153 @@ type billingScanner struct {
 	plan                 *pricePlan
 	fields               map[string]json.RawMessage
 	bad, terminal, delta bool
+	family               uint8 // 0=unset, 1=input/output, 2=prompt/completion
 }
 
 func (b *ProviderBiller) NewScanner(plan USDPlan, status int, h http.Header) USDScanner {
+	if p, ok := plan.(*openCodeConsolePlan); ok {
+		s := &openCodeConsoleScanner{UsageScanner: NewUsageScanner(h.Get("Content-Type")), plan: p, bad: status != http.StatusOK}
+		s.onEvent = s.consume
+		return s
+	}
 	s := &billingScanner{UsageScanner: NewUsageScanner(h.Get("Content-Type")), plan: plan.(*pricePlan), bad: status != 200, fields: make(map[string]json.RawMessage)}
 	s.onEvent = s.consume
 	return s
 }
 
 func (s *billingScanner) consume(data []byte) {
+	if s.bad || s.terminal {
+		s.bad = true
+		return
+	}
 	if bytes.Equal(data, []byte("[DONE]")) {
 		if s.plan.Provider != "anthropic" {
 			s.terminal = true
 		}
 		return
 	}
-	type payload struct {
-		Model string
-		Usage map[string]json.RawMessage
-	}
-	var e struct {
-		payload
-		Type              string
-		Response, Message *payload
-	}
-	if json.Unmarshal(data, &e) != nil || e.Type == "error" {
+	top, err := ParseBody(data)
+	if err != nil || hasCaseVariantKey(top, "type", "model", "usage", "response", "message", "error") {
 		s.bad = true
 		return
 	}
-	row := e.payload
-	switch e.Type {
+	if errRaw, ok := top["error"]; ok && !isJSONNull(errRaw) {
+		s.bad = true
+		return
+	}
+	var eventType string
+	if rawType, ok := top["type"]; ok && !isJSONNull(rawType) {
+		if json.Unmarshal(rawType, &eventType) != nil {
+			s.bad = true
+			return
+		}
+	}
+	if eventType == "error" || eventType == "response.failed" {
+		s.bad = true
+		return
+	}
+	rowObj := top
+	switch eventType {
 	case "message_start":
-		if e.Message != nil {
-			row = *e.Message
+		if rawMsg, ok := top["message"]; ok && !isJSONNull(rawMsg) {
+			mm, err := ParseBody(rawMsg)
+			if err != nil || hasCaseVariantKey(mm, "model", "usage", "error") {
+				s.bad = true
+				return
+			}
+			if errRaw, ok := mm["error"]; ok && !isJSONNull(errRaw) {
+				s.bad = true
+				return
+			}
+			rowObj = mm
 		}
 	case "message_delta":
 		s.delta = true
 	case "message_stop":
 		s.terminal = s.delta
+		if !s.terminal {
+			s.bad = true
+			return
+		}
 	case "response.completed", "response.incomplete":
-		if e.Response != nil {
-			row = *e.Response
+		if rawResp, ok := top["response"]; ok && !isJSONNull(rawResp) {
+			rm, err := ParseBody(rawResp)
+			if err != nil || hasCaseVariantKey(rm, "model", "usage", "error") {
+				s.bad = true
+				return
+			}
+			if errRaw, ok := rm["error"]; ok && !isJSONNull(errRaw) {
+				s.bad = true
+				return
+			}
+			rowObj = rm
 			s.terminal = true
 		}
 	}
-	if row.Model != "" && !slices.Contains(s.plan.IDs, row.Model) {
-		s.bad = true
+	if rawModel, ok := rowObj["model"]; ok && !isJSONNull(rawModel) {
+		var model string
+		if json.Unmarshal(rawModel, &model) != nil || (model != "" && !slices.Contains(s.plan.IDs, model)) {
+			s.bad = true
+			return
+		}
 	}
-	if len(row.Usage) == 0 {
+	rawUsage, hasUsage := rowObj["usage"]
+	if !hasUsage || isJSONNull(rawUsage) {
 		return
+	}
+	usageMap, err := ParseBody(rawUsage)
+	if err != nil || hasCaseVariantKey(usageMap,
+		"input_tokens", "output_tokens", "prompt_tokens", "completion_tokens",
+		"prompt_cache_hit_tokens", "prompt_cache_miss_tokens",
+		"cache_read_input_tokens", "cache_creation_input_tokens", "cache_creation",
+		"input_tokens_details", "prompt_tokens_details", "cost", "is_byok",
+	) {
+		s.bad = true
+		return
+	}
+	if len(usageMap) == 0 {
+		return
+	}
+	// Reject mixed or switching token counter families.
+	hasIO := hasNonNullKey(usageMap, "input_tokens") || hasNonNullKey(usageMap, "output_tokens") || hasNonNullKey(usageMap, "input_tokens_details")
+	hasPC := hasNonNullKey(usageMap, "prompt_tokens") || hasNonNullKey(usageMap, "completion_tokens") || hasNonNullKey(usageMap, "prompt_tokens_details")
+	if hasIO && hasPC {
+		s.bad = true
+		return
+	}
+	if hasIO {
+		if s.family == 2 {
+			s.bad = true
+			return
+		}
+		s.family = 1
+	} else if hasPC {
+		if s.family == 1 {
+			s.bad = true
+			return
+		}
+		s.family = 2
+	}
+	// Validate nested objects strictly against duplicate/case-variant keys.
+	if sub, ok := usageMap["cache_creation"]; ok && !isJSONNull(sub) {
+		sm, err := ParseBody(sub)
+		if err != nil || hasCaseVariantKey(sm, "ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens") {
+			s.bad = true
+			return
+		}
+	}
+	for _, detKey := range []string{"input_tokens_details", "prompt_tokens_details"} {
+		if sub, ok := usageMap[detKey]; ok && !isJSONNull(sub) {
+			sm, err := ParseBody(sub)
+			if err != nil || hasCaseVariantKey(sm, "cached_tokens") {
+				s.bad = true
+				return
+			}
+		}
 	}
 	// Cumulative snapshots replace counters. Anthropic's final delta can
 	// omit the original input counters. Regressing totals are ambiguous.
-	for k, v := range row.Usage {
+	for k, v := range usageMap {
 		if prev := s.fields[k]; prev != nil && !bytes.Equal(prev, v) {
 			var a, b int64
 			if json.Unmarshal(prev, &a) != nil || json.Unmarshal(v, &b) != nil || b < a {
@@ -77,6 +171,11 @@ func (s *billingScanner) consume(data []byte) {
 		}
 		s.fields[k] = v
 	}
+}
+
+func hasNonNullKey(m map[string]json.RawMessage, k string) bool {
+	v, ok := m[k]
+	return ok && !isJSONNull(v)
 }
 
 // Peak rates are the safe side of holiday and boundary uncertainty.
@@ -123,6 +222,9 @@ func (s *billingScanner) Finish() (USDUsage, error) {
 	}
 	raw, _ := json.Marshal(s.fields)
 	if json.Unmarshal(raw, &u) != nil {
+		return USDUsage{}, errUncertain
+	}
+	if (u.Input != nil || u.Output != nil) && (u.Prompt != nil || u.Completion != nil) {
 		return USDUsage{}, errUncertain
 	}
 	if u.Prompt != nil {

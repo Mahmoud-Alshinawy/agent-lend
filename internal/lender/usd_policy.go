@@ -13,6 +13,9 @@ import (
 
 func verifiedProvider(cfg config.LenderConfig, provider string) bool {
 	p := strings.ToLower(provider)
+	if p == apiproxy.OpenCodeConsoleProvider && !isOpenCodeProviderAllowed(cfg.AllowedOpenCodeProviders, p) {
+		return false
+	}
 	_, ok := apiproxy.DefaultOpenCodeEndpoints[p]
 	for name := range cfg.OpenCodeProviderEndpoints {
 		if strings.EqualFold(name, p) {
@@ -35,6 +38,9 @@ func financialProblem(agent string, req protocol.LeaseRequest, cfg config.Lender
 	if agent == "opencode" && !verifiedProvider(cfg, req.Provider) {
 		return "unverified endpoint or unavailable USD pricing"
 	}
+	if agent == "opencode" && req.Provider == apiproxy.OpenCodeConsoleProvider && req.Mode != protocol.ModeProxy {
+		return "OpenCode Console paid API lending requires proxy mode"
+	}
 	return ""
 }
 
@@ -49,7 +55,17 @@ func financialPopup(peer, agent string, req protocol.LeaseRequest, dur, timeout 
 		agent = "Antigravity (Gemini Developer API billing)"
 	}
 	if agent == "opencode" {
-		agent = "OpenCode (uses your paid API credits)"
+		agent = "OpenCode (paid API credits)"
+		if req.Mode == protocol.ModeProxy {
+			switch req.Provider {
+			case apiproxy.OpenCodeConsoleProvider:
+				agent = "OpenCode Console (paid API credits)"
+			case "anthropic":
+				agent = "OpenCode or Claude Code (paid API credits)"
+			case "openai":
+				agent = "OpenCode or Codex (paid API credits)"
+			}
+		}
 	}
 	mode := "Chat"
 	if req.Mode == protocol.ModeProxy {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"runtime"
 	"sync"
 
 	"github.com/agent-lend/agent-lend/internal/platform"
@@ -63,10 +64,17 @@ func (ExecRunner) Start(_ context.Context, spec ProcessSpec) (Process, error) {
 	if spec.Path == "" {
 		return nil, errors.New("process path must not be empty")
 	}
+	if runtime.GOOS == "windows" {
+		path, err := platform.AgentPath(spec.Path)
+		if err != nil {
+			return nil, err
+		}
+		spec.Path = path
+	}
 	cmd := exec.Command(spec.Path, spec.Args...)
 	platform.BackgroundCommand(cmd)
 	cmd.Dir = spec.Dir
-	cmd.Env = spec.Env
+	cmd.Env = platform.AgentEnv(spec.Env)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err

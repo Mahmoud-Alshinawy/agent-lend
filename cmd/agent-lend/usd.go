@@ -12,7 +12,7 @@ import (
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
 
-const missingUSD = "OpenCode or native Antigravity requires --usd (minimum $0.01), e.g. agent-lend borrow agy --usd 2"
+const missingUSD = "metered borrowing requires --usd (minimum $0.01), e.g. agent-lend borrow agy --usd 2"
 
 func parseLeaseUSD(agent, mode, raw string, explicit map[string]bool) (float64, apiproxy.USD, error) {
 	if protocol.UsesUSD(agent, mode) {
@@ -69,7 +69,11 @@ func (a *app) pickUSD(req *protocol.LeaseRequest) error {
 
 func (a *app) waitingForApproval(req protocol.LeaseRequest, name string) {
 	if protocol.UsesUSD(req.Agent, req.Mode) {
-		fmt.Fprintf(a.err, "Requesting %s of %s usage from %s...\nWaiting for approval...\n", req.Budget, sanitizeMenuText(apiproxy.ProviderLabel(req.Provider)), sanitizeMenuText(name))
+		fmt.Fprintf(a.err, "Requesting %s of %s usage from %s...\nWaiting for approval...\n", req.Budget, sanitizeMenuText(borrowProviderLabel(req.Provider)), sanitizeMenuText(name))
+		return
+	}
+	if req.Agent == openCodeGo {
+		fmt.Fprintf(a.err, "Waiting for %s to approve the OpenCode Go subscription lease...\n", sanitizeMenuText(name))
 		return
 	}
 	fmt.Fprintf(a.err, "Waiting for %s to approve the %s lease...\n", sanitizeMenuText(name), canonicalAgent(req.Agent))

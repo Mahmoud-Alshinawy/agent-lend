@@ -28,6 +28,18 @@ func (GeminiBiller) NewScanner(plan USDPlan, status int, h http.Header) USDScann
 }
 
 func (s *geminiScanner) consume(data []byte) {
+	if s.bad {
+		return
+	}
+	top, err := ParseBody(data)
+	if err != nil || hasCaseVariantKey(top, "candidates", "usageMetadata", "modelVersion", "error") {
+		s.bad = true
+		return
+	}
+	if errRaw, ok := top["error"]; ok && !isJSONNull(errRaw) {
+		s.bad = true
+		return
+	}
 	var ev struct {
 		Candidates []struct {
 			FinishReason string `json:"finishReason"`
@@ -36,7 +48,7 @@ func (s *geminiScanner) consume(data []byte) {
 		Model string          `json:"modelVersion"`
 		Error json.RawMessage `json:"error"`
 	}
-	if _, err := ParseBody(data); err != nil || json.Unmarshal(data, &ev) != nil || ev.Error != nil || len(ev.Candidates) > 1 || ev.Model != "" && ev.Model != s.plan.model {
+	if json.Unmarshal(data, &ev) != nil || len(ev.Candidates) > 1 || ev.Model != "" && ev.Model != s.plan.model {
 		s.bad = true
 		return
 	}
@@ -51,14 +63,19 @@ func (s *geminiScanner) consume(data []byte) {
 			return
 		}
 	}
-	if len(ev.Usage) == 0 {
+	if len(ev.Usage) == 0 || isJSONNull(ev.Usage) {
 		if terminal || s.done {
 			s.bad = true
 		}
 		return
 	}
+	usageMap, err := ParseBody(ev.Usage)
+	if err != nil || hasCaseVariantKey(usageMap, "promptTokenCount", "cachedContentTokenCount", "candidatesTokenCount", "thoughtsTokenCount", "toolUsePromptTokenCount", "totalTokenCount") {
+		s.bad = true
+		return
+	}
 	var u geminiMetadata
-	if _, err := ParseBody(ev.Usage); err != nil || json.Unmarshal(ev.Usage, &u) != nil ||
+	if json.Unmarshal(ev.Usage, &u) != nil ||
 		u.Prompt < 0 || u.Prompt > 1048576 || u.Cached < 0 || u.Cached > u.Prompt || u.Candidates < 0 || u.Candidates > 65536 ||
 		u.Thinking < 0 || u.Thinking > 65536-u.Candidates || u.Tools != 0 ||
 		u.Prompt < s.last.Prompt || u.Candidates < s.last.Candidates || u.Thinking < s.last.Thinking || u.Total < s.last.Total || s.done && u != s.last {

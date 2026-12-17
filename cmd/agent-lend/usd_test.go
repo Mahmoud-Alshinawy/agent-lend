@@ -10,6 +10,7 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
 	"github.com/agent-lend/agent-lend/internal/apiproxy"
+	"github.com/agent-lend/agent-lend/internal/client"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
@@ -77,10 +78,14 @@ func TestUSDNativeAliasesAndResume(t *testing.T) {
 	}
 	bin := t.TempDir()
 	if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte(`#!/bin/sh
+case "$1" in session) echo '[]'; exit 0;; esac
+printf '%s' "$*" > "$TEST_OPENCODE_ARGS"
 case "$OPENCODE_CONFIG_CONTENT" in *127.0.0.1*deepseek*|*deepseek*127.0.0.1*) exit 0;; *) exit 2;; esac
 `), 0700); err != nil {
 		t.Fatal(err)
 	}
+	args := filepath.Join(bin, "args")
+	t.Setenv("TEST_OPENCODE_ARGS", args)
 	t.Setenv("PATH", bin)
 	t.Setenv("OPENCODE_CONFIG_CONTENT", "")
 	l, u := newHarness(t), newHarness(t)
@@ -100,8 +105,57 @@ case "$OPENCODE_CONFIG_CONTENT" in *127.0.0.1*deepseek*|*deepseek*127.0.0.1*) ex
 		if u.run(t, "", cmd, "opencode", "--provider", "deepseek", "--usd", "2.50", "--hours", "3", "--no-bar") != exitOK || !strings.Contains(u.stderr.String(), "Budget       $2.50") {
 			t.Fatal(u.stderr.String())
 		}
-		if u.run(t, "", cmd, "opencode", "--provider", "deepseek") != exitOK || !strings.Contains(u.stderr.String(), "Resuming") || approver.n.Load() != int32(i+1) {
+		for _, want := range []string{"agent-lend stop", "Lease expires", "--peer-id", "latest local conversation may be personal"} {
+			if !strings.Contains(u.stderr.String(), want) {
+				t.Errorf("missing %q in %s", want, u.stderr.String())
+			}
+		}
+		if got, err := os.ReadFile(args); err != nil || string(got) != "--standalone" || !strings.Contains(u.stderr.String(), "--continue") {
+			t.Fatalf("unexpected first launch %q, %v, %s", got, err, u.stderr.String())
+		}
+		if u.run(t, "", cmd, "opencode", "--provider", "deepseek", "--continue") != exitOK || !strings.Contains(u.stderr.String(), "Resuming") || approver.n.Load() != int32(i+1) {
 			t.Fatal(u.stderr.String(), approver.n.Load())
 		}
+		if got, err := os.ReadFile(args); err != nil || string(got) != "--standalone --continue" {
+			t.Fatalf("unexpected continuation %q, %v", got, err)
+		}
+	}
+
+	path := u.paths.PeersPath()
+	peer, err := client.FindLender(path, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer.Name = "renamed"
+	if err := client.SaveLender(path, peer); err != nil {
+		t.Fatal(err)
+	}
+	other := peer
+	other.ID, other.Name = "other", peer.ID
+	if err := client.SaveLender(path, other); err != nil {
+		t.Fatal(err)
+	}
+	if u.run(t, "", "use", "opencode", "--continue") == exitOK || !strings.Contains(u.stderr.String(), "several lenders") {
+		t.Fatal(u.stderr.String())
+	}
+	if u.run(t, "", "use", "opencode", "--continue", "--peer", peer.ID) == exitOK || !strings.Contains(u.stderr.String(), "ambiguous") {
+		t.Fatal(u.stderr.String())
+	}
+	book := client.NewLeaseBook(u.paths.DataDir)
+	leases, err := book.Active(peer.ID, "opencode")
+	if err != nil || len(leases) != 2 {
+		t.Fatal(leases, err)
+	}
+	for _, choice := range [][]string{{"--peer-id", peer.ID}, {"--peer", peer.Name}} {
+		if u.run(t, "2\n", "use", "opencode", "--continue", choice[0], choice[1]) != exitOK ||
+			!strings.Contains(u.stderr.String(), leases[1].LeaseID+" on renamed") || approver.n.Load() != 2 {
+			t.Fatal(u.stderr.String(), approver.n.Load())
+		}
+	}
+	if l.run(t, "", "revoke", leases[1].LeaseID) != exitOK {
+		t.Fatal(l.stderr.String())
+	}
+	if u.run(t, "2\n", "use", "opencode", "--continue", "--peer-id", peer.ID, "--provider", "deepseek") != exitOK || approver.n.Load() != 3 {
+		t.Fatal(u.stderr.String(), approver.n.Load())
 	}
 }

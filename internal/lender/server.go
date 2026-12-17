@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
+	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/platform"
 	"github.com/agent-lend/agent-lend/internal/protocol"
@@ -264,6 +265,15 @@ func (pc *peerConn) controlLoop() {
 			}
 			return
 		}
+		if env.Type != protocol.MsgHeartbeat && !pc.daemon.isPeerActive(pc.peer.ID) {
+			_ = pc.codec.WriteMessage(protocol.MsgError, env.ID, protocol.ErrorMessage{
+				Code:    "peer_revoked",
+				Message: "peer access has been revoked",
+				RefID:   env.ID,
+			})
+			pc.Close()
+			return
+		}
 		switch env.Type {
 		case protocol.MsgHeartbeat:
 			pc.handleHeartbeat(env)
@@ -376,7 +386,25 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 	var ad adapters.Adapter
 	var reading UsageReading
 	var leaseModel string // agy: the model sessions run when they name none
-	if agent == "claude" {
+	var goKeyFingerprint string
+	if agent == openCodeGo {
+		ctx, cancel := context.WithTimeout(context.Background(), agentDetectTimeout)
+		err := pc.daemon.validateOpenCodeGoLease(ctx, policy, req)
+		if err == nil {
+			reading, goKeyFingerprint, err = pc.daemon.proxy.openCodeGoLeaseReading(ctx)
+		}
+		cancel()
+		if err != nil {
+			var reset *time.Time
+			var blocked refusal
+			if errors.As(err, &blocked) {
+				reset = timePtr(blocked.resetsAt)
+			}
+			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{RequestID: req.RequestID, Agent: agent, Reason: err.Error(), ResetsAt: reset})
+			return
+		}
+		leaseModel = apiproxy.OpenCodeGoModel
+	} else if agent == "claude" {
 		if req.MaxTokens > 0 {
 			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
 				RequestID: req.RequestID,
@@ -487,6 +515,16 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{RequestID: req.RequestID, Agent: agent, Reason: reason})
 		return
 	}
+	if agent == "opencode" && protocol.UsesUSD(agent, req.Mode) {
+		if minBudget, err := apiproxy.MinUSDBudget(req.Provider, leaseModel); err == nil && req.Budget < minBudget {
+			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
+				RequestID: req.RequestID,
+				Agent:     agent,
+				Reason:    fmt.Sprintf("budget %s is below the minimum %s required for %s", req.Budget, minBudget, leaseModel),
+			})
+			return
+		}
+	}
 	livePeer, peerOK := pc.daemon.lookupLivePeer(pc.peer.ID)
 	if !peerOK || livePeer.Revoked {
 		_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
@@ -497,7 +535,7 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		return
 	}
 
-	manual := manualUSD(agent, req)
+	manual := agent == openCodeGo || manualUSD(agent, req)
 	approved := !manual && pc.daemon.cfg.AutoApproveTrusted
 	autoApprovedByPolicy := false
 	if !manual && !approved && livePeer.AutoApprove.Allows(agent, ad != nil && ad.Experimental(), req.AllowRollover, dur, req.FiveHourPct, req.WeeklyPct, req.MaxUSD, req.MaxTurns) {
@@ -543,6 +581,14 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		})
 		return
 	}
+	if agent == openCodeGo && !pc.daemon.policyConfig().OpenCodeGoEnabled {
+		_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{RequestID: req.RequestID, Agent: agent, Reason: reasonOpenCodeGoOff})
+		return
+	}
+	if agent == openCodeGo && pc.daemon.proxy.goBillingBlocked.Load() {
+		_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{RequestID: req.RequestID, Agent: agent, Reason: reasonOpenCodeGoBillingBlocked})
+		return
+	}
 
 	// Re-check peer revocation and connection liveness after any blocking popup
 	// so a concurrent RevokePeer cannot miss a newly created lease.
@@ -566,23 +612,29 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 	}
 
 	expiresAt := time.Now().UTC().Add(dur)
-	rec, err := pc.daemon.quota.CreateLease(LeaseCreateParams{
-		ID:             leaseID,
-		PeerID:         pc.peer.ID,
-		Agent:          agent,
-		Provider:       req.Provider,
-		Model:          leaseModel,
-		WeeklyCapPct:   req.WeeklyPct,
-		FiveHourCapPct: req.FiveHourPct,
-		MaxUSD:         req.MaxUSD,
-		Budget:         req.Budget,
-		MaxTurns:       req.MaxTurns,
-		MaxTokens:      req.MaxTokens,
-		AllowRollover:  req.AllowRollover,
-		Private:        req.Private,
-		Mode:           leaseMode(proxyMode),
-		ExpiresAt:      &expiresAt,
-	})
+	params := LeaseCreateParams{
+		ID:               leaseID,
+		PeerID:           pc.peer.ID,
+		Agent:            agent,
+		Provider:         req.Provider,
+		Model:            leaseModel,
+		GoKeyFingerprint: goKeyFingerprint,
+		WeeklyCapPct:     req.WeeklyPct,
+		FiveHourCapPct:   req.FiveHourPct,
+		MaxUSD:           req.MaxUSD,
+		Budget:           req.Budget,
+		MaxTurns:         req.MaxTurns,
+		MaxTokens:        req.MaxTokens,
+		AllowRollover:    req.AllowRollover,
+		Private:          req.Private,
+		Mode:             leaseMode(proxyMode),
+		ExpiresAt:        &expiresAt,
+	}
+	create := pc.daemon.quota.CreateLease
+	if agent == openCodeGo {
+		create = pc.daemon.proxy.createOpenCodeGoLease
+	}
+	rec, err := create(params)
 	if err != nil {
 		_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
 			RequestID: req.RequestID,
@@ -610,6 +662,10 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		resetsAt = &t
 	}
 
+	allowedModels := pc.daemon.cfg.AllowedModels
+	if agent == openCodeGo {
+		allowedModels = []string{apiproxy.OpenCodeGoModel}
+	}
 	_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
 		RequestID:              req.RequestID,
 		LeaseID:                rec.ID,
@@ -620,7 +676,7 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		GrantedDurationSeconds: int64(dur.Seconds()),
 		ExpiresAt:              rec.ExpiresAt,
 		ResetsAt:               resetsAt,
-		AllowedModels:          pc.daemon.cfg.AllowedModels,
+		AllowedModels:          allowedModels,
 		Model:                  rec.Model,
 		Mode:                   leaseMode(proxyMode),
 	})
@@ -698,6 +754,11 @@ func (pc *peerConn) handleSessionOpen(env protocol.Envelope) {
 	req, err := protocol.DecodePayload[protocol.SessionOpen](env)
 	if err != nil {
 		pc.rejectOpen(env, "", "invalid session.open payload")
+		return
+	}
+	if !pc.daemon.isPeerActive(pc.peer.ID) {
+		pc.rejectOpen(env, req.SessionID, "peer access has been revoked")
+		pc.Close()
 		return
 	}
 	if !req.Chat {
@@ -908,6 +969,12 @@ func buildApprovalPopup(peerName, agent string, experimental bool, req protocol.
 	if req.Mode == protocol.ModeProxy {
 		b.WriteString("Mode: proxy (the borrower runs the agent on their machine; only API calls use your login)\n")
 	}
+	approveLabel := "Approve Lease"
+	if agent == openCodeGo {
+		fmt.Fprintf(&b, "OpenCode Go subscription model: %s\n", apiproxy.OpenCodeGoModel)
+		b.WriteString("Paid fallback risk: OpenCode can charge your Console balance when Use balance is on. Agent-lend cannot verify that setting. Approve only after confirming Use balance is OFF and your paid budget is zero.\n")
+		approveLabel = "Confirm and approve Go"
+	}
 	if experimental {
 		b.WriteString("WARNING: EXPERIMENTAL agent — tool lockdown is hook-enforced, not flag-verified.\n")
 	}
@@ -925,6 +992,11 @@ func buildApprovalPopup(peerName, agent string, experimental bool, req protocol.
 	}
 	if req.MaxTokens > 0 {
 		fmt.Fprintf(&b, "Requested Token Cap: %d\n", req.MaxTokens)
+		if req.Mode == protocol.ModeProxy {
+			b.WriteString("Requires output limit support. Input is estimated, so provider overhead can push usage over the cap.\n")
+		} else {
+			b.WriteString("Checked after each response. The last response may exceed the limit.\n")
+		}
 	}
 	fmt.Fprintf(&b, "Duration: %s\n", dur.Round(time.Minute))
 	if reading.FiveHour != nil {
@@ -935,10 +1007,15 @@ func buildApprovalPopup(peerName, agent string, experimental bool, req protocol.
 	if reading.SevenDay != nil {
 		fmt.Fprintf(&b, "Current Weekly Usage: %.1f%%\n", reading.SevenDay.UsedPct)
 	}
-	if agent == "claude" || agent == "codex" {
-		b.WriteString("Lease percentages are estimates. Your own simultaneous usage may count toward the borrower's cap.\n")
+	if agent == "claude" || agent == "codex" || agent == openCodeGo {
+		b.WriteString("Lease percentages are estimates of the full account quota. Your simultaneous usage can count toward this cap.\n")
+		if req.Mode == protocol.ModeProxy && (req.MaxTokens > 0 || req.FiveHourPct > 0 || req.WeeklyPct > 0) {
+			b.WriteString("An incomplete usage report blocks further generation until you approve a new lease.\n")
+		}
 	}
-	if req.Mode == protocol.ModeProxy && (reading.FiveHour == nil || reading.SevenDay == nil) {
+	if agent == openCodeGo {
+		b.WriteString("Agent-lend checks the 5-hour, weekly, and monthly limits before each request. An in-flight request can use more than the remaining allowance or lease cap.\n")
+	} else if req.Mode == protocol.ModeProxy && (reading.FiveHour == nil || reading.SevenDay == nil) {
 		b.WriteString("Missing quota readings depend on provider responses. The first reading sets the baseline.\n")
 	}
 	if !snap.SevenDayResetsAt.IsZero() {
@@ -957,7 +1034,7 @@ func buildApprovalPopup(peerName, agent string, experimental bool, req protocol.
 	return platform.ApprovalRequest{
 		Title:        fmt.Sprintf("agent-lend: Lease request from %s", peerName),
 		Body:         strings.TrimSpace(b.String()),
-		ApproveLabel: "Approve Lease",
+		ApproveLabel: approveLabel,
 		DenyLabel:    "Deny",
 		Timeout:      timeout,
 	}
@@ -973,11 +1050,12 @@ func leaseMode(proxy bool) string {
 // proxyLeaseProblem refuses proxy-mode requests the proxy can't honour.
 func proxyLeaseProblem(agent string, req protocol.LeaseRequest) string {
 	switch agent {
-	case "claude", "codex", "opencode", "agy":
+	case "claude", "codex", "opencode", "agy", openCodeGo:
 	default:
 		return agent + " can't be lent in proxy mode; use `agent-lend use " + agent + " --chat`"
 	}
-	if protocol.UsesUSD(agent, protocol.ModeProxy) {
+	if protocol.UsesUSD(agent, protocol.ModeProxy) || agent == openCodeGo {
+		// OpenCode Go validates its own zero-paid-budget and percentage caps.
 		return ""
 	}
 	if req.MaxUSD > 0 {

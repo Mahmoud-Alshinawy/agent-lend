@@ -50,14 +50,27 @@ try {
     Expand-Archive -Path $ArchivePath -DestinationPath $ExtractDir -Force
 
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-    Copy-Item -Path (Join-Path $ExtractDir "agent-lend.exe") -Destination (Join-Path $InstallDir "agent-lend.exe") -Force
+    $CliSrc = Join-Path $ExtractDir "agent-lend.exe"
+    $CliDst = Join-Path $InstallDir "agent-lend.exe"
+    $CliBackup = Join-Path $TempDir "agent-lend.exe.bak"
+    $HadCli = Test-Path $CliDst
+    if ($HadCli) {
+        Copy-Item -Path $CliDst -Destination $CliBackup -Force
+    }
+
+    Copy-Item -Path $CliSrc -Destination $CliDst -Force
     $DaemonExe = Join-Path $ExtractDir "agent-lendd.exe"
     if (Test-Path $DaemonExe) {
         try {
             Copy-Item -Path $DaemonExe -Destination (Join-Path $InstallDir "agent-lendd.exe") -Force
         }
         catch {
-            Write-Warning "Could not replace agent-lendd.exe (it may be running). Stop the background daemon and re-run the installer to update it."
+            if ($HadCli) {
+                Copy-Item -Path $CliBackup -Destination $CliDst -Force -ErrorAction SilentlyContinue
+            } else {
+                Remove-Item -Path $CliDst -Force -ErrorAction SilentlyContinue
+            }
+            throw "Could not replace agent-lendd.exe (it may be running); rolled back agent-lend.exe. Stop the background daemon (`agent-lend service uninstall` or stop agent-lendd) and re-run the installer."
         }
     }
 

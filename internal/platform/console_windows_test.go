@@ -28,10 +28,21 @@ func TestBackgroundCommand(t *testing.T) {
 // Run the test binary as a console application, just like a version probe.
 // It must still return its output through the pipe without a console.
 func TestBackgroundCommandNoConsole(t *testing.T) {
-	if os.Getenv("AL_TEST_CONSOLE_CHILD") == "1" {
+	if stage := os.Getenv("AL_TEST_CONSOLE_CHILD"); stage != "" {
 		hwnd, _, _ := windows.NewLazySystemDLL("kernel32.dll").NewProc("GetConsoleWindow").Call()
 		if hwnd != 0 {
 			t.Fatal("background command has a console window")
+		}
+		if stage == "1" {
+			// Simulate a CLI wrapper launching another console program with
+			// the default creation flags and its parent's standard handles.
+			child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestBackgroundCommandNoConsole$")
+			child.Env = append(os.Environ(), "AL_TEST_CONSOLE_CHILD=2")
+			child.Stdout, child.Stderr = os.Stdout, os.Stderr
+			if err := child.Run(); err != nil {
+				t.Fatal(err)
+			}
+			return
 		}
 		fmt.Println("probe completed")
 		return

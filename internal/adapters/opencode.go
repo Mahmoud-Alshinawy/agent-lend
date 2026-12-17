@@ -72,7 +72,7 @@ func (o *OpenCode) Detect(ctx context.Context) DetectResult {
 		return res
 	}
 	res.Binary = bin
-	out, err := o.run(ctx, runRequest{Name: bin, Args: []string{"--version"}, Timeout: 15 * time.Second})
+	out, err := o.run(ctx, runRequest{Name: bin, Args: []string{"--version"}, Env: o.lenderEnv, Timeout: 15 * time.Second})
 	if err != nil {
 		res.CheckFailed = true
 		res.Problem = fmt.Sprintf("opencode --version failed: %v", err)

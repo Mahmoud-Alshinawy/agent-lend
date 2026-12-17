@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/apiproxy"
@@ -74,14 +75,18 @@ type LenderConfig struct {
 	OpenCodeBinary          string   `json:"opencode_binary,omitempty"`
 	AntigravityBinary       string   `json:"antigravity_binary,omitempty"`
 	AllowExperimentalAgents bool     `json:"allow_experimental_agents"`
-	// Omission discovers supported providers with local keys. Explicit empty
-	// or null lists disable lending and must survive subsequent config writes.
+	// Omission discovers default providers with local keys. OpenCode Console
+	// requires an explicit "opencode" entry. Empty or null lists disable USD
+	// OpenCode lending and must survive subsequent config writes.
 	AllowedOpenCodeProviders []string `json:"allowed_opencode_providers"`
 	// OpenCodeProviderEndpoints adds or overrides proxy-mode upstreams for
 	// OpenCode providers ({id: {base_url, wire}}, https only). anthropic,
-	// openai, deepseek and openrouter are built in.
+	// openai, deepseek and openrouter are built in. Console has a fixed endpoint.
 	OpenCodeProviderEndpoints map[string]apiproxy.Endpoint `json:"opencode_provider_endpoints,omitempty"`
-	AutoApproveTrusted        bool                         `json:"auto_approve_trusted"`
+	// OpenCodeGoEnabled confirms that the OpenCode workspace has Use balance
+	// turned off and a $0 paid budget. Go lending is disabled by default.
+	OpenCodeGoEnabled  bool `json:"opencode_go_enabled"`
+	AutoApproveTrusted bool `json:"auto_approve_trusted"`
 	// AllowedModels, when set, is the only models any lent agent may use.
 	// It is one list for every agent: in proxy mode each request's "model"
 	// is checked against it, so list Claude, Codex and OpenCode model IDs
@@ -96,6 +101,10 @@ type LenderConfig struct {
 // SupportedOpenCodeProviders are candidates for discovery. Every lease still
 // requires a detected API key, verified pricing and explicit spending approval.
 func SupportedOpenCodeProviders() []string {
+	return append(defaultOpenCodeProviders(), apiproxy.OpenCodeConsoleProvider)
+}
+
+func defaultOpenCodeProviders() []string {
 	return []string{"anthropic", "deepseek", "openai", "openrouter"}
 }
 
@@ -111,7 +120,7 @@ func DefaultLenderConfig() LenderConfig {
 		MaxLeaseDuration:         DurationOf(24 * time.Hour),
 		ApprovalTimeout:          DurationOf(60 * time.Second),
 		ClaudeBinary:             DefaultClaudeBinary,
-		AllowedOpenCodeProviders: SupportedOpenCodeProviders(),
+		AllowedOpenCodeProviders: defaultOpenCodeProviders(),
 		AutoApproveTrusted:       false,
 		SummaryOnCutoff:          true,
 	}
@@ -122,8 +131,8 @@ func (c LenderConfig) Validate() error {
 	if c.ListenAddr == "" {
 		return errors.New("listen_addr must not be empty")
 	}
-	if c.ReservePct < 0 || c.ReservePct > 100 {
-		return fmt.Errorf("reserve_pct must be between 0 and 100, got %d", c.ReservePct)
+	if c.ReservePct <= 0 || c.ReservePct >= 100 {
+		return fmt.Errorf("reserve_pct must be between 1 and 99, got %d", c.ReservePct)
 	}
 	if c.MaxConcurrentSessions < 1 {
 		return fmt.Errorf("max_concurrent_sessions must be >= 1, got %d", c.MaxConcurrentSessions)
@@ -141,6 +150,9 @@ func (c LenderConfig) Validate() error {
 		return errors.New("claude_binary must not be empty")
 	}
 	for id, ep := range c.OpenCodeProviderEndpoints {
+		if strings.EqualFold(strings.TrimSpace(id), apiproxy.OpenCodeConsoleProvider) {
+			return fmt.Errorf("opencode_provider_endpoints[%q]: OpenCode Console has a fixed proxy endpoint", id)
+		}
 		if err := apiproxy.ValidateEndpoint(ep); err != nil {
 			return fmt.Errorf("opencode_provider_endpoints[%q]: %w", id, err)
 		}

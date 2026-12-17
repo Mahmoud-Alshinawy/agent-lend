@@ -92,23 +92,25 @@ type DaemonStatus struct {
 
 // LeaseSummary is one lease as the lender sees it.
 type LeaseSummary struct {
-	Balance         protocol.Balance `json:"balance,omitzero"`
-	Provider        string           `json:"provider,omitempty"`
-	ID              string           `json:"id"`
-	Peer            string           `json:"peer"`
-	Agent           string           `json:"agent,omitempty"`
-	State           string           `json:"state"`
-	PauseCause      string           `json:"pause_cause,omitempty"`
-	Proxy           bool             `json:"proxy,omitempty"`
-	FiveHourKnown   bool             `json:"five_hour_known,omitempty"`
-	WeeklyKnown     bool             `json:"weekly_known,omitempty"`
-	UsedFiveHourPct float64          `json:"used_five_hour_pct,omitempty"`
-	FiveHourCapPct  float64          `json:"five_hour_cap_pct,omitempty"`
-	UsedWeeklyPct   float64          `json:"used_weekly_pct"`
-	WeeklyCapPct    float64          `json:"weekly_cap_pct,omitempty"`
-	UsedUSD         float64          `json:"used_usd"`
-	MaxUSD          float64          `json:"max_usd,omitempty"`
-	ExpiresAt       *time.Time       `json:"expires_at,omitempty"`
+	TokenUsage      protocol.TokenUsage `json:"token_usage,omitzero"`
+	MaxTokens       int64               `json:"max_tokens,omitempty"`
+	Balance         protocol.Balance    `json:"balance,omitzero"`
+	Provider        string              `json:"provider,omitempty"`
+	ID              string              `json:"id"`
+	Peer            string              `json:"peer"`
+	Agent           string              `json:"agent,omitempty"`
+	State           string              `json:"state"`
+	PauseCause      string              `json:"pause_cause,omitempty"`
+	Proxy           bool                `json:"proxy,omitempty"`
+	FiveHourKnown   bool                `json:"five_hour_known,omitempty"`
+	WeeklyKnown     bool                `json:"weekly_known,omitempty"`
+	UsedFiveHourPct float64             `json:"used_five_hour_pct,omitempty"`
+	FiveHourCapPct  float64             `json:"five_hour_cap_pct,omitempty"`
+	UsedWeeklyPct   float64             `json:"used_weekly_pct"`
+	WeeklyCapPct    float64             `json:"weekly_cap_pct,omitempty"`
+	UsedUSD         float64             `json:"used_usd"`
+	MaxUSD          float64             `json:"max_usd,omitempty"`
+	ExpiresAt       *time.Time          `json:"expires_at,omitempty"`
 }
 
 type controlInfo struct {

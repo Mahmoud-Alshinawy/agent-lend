@@ -128,6 +128,11 @@ func (p Paths) LeasesPath() string {
 	return filepath.Join(p.DataDir, "leases.json")
 }
 
+// BorrowedHistoryPath returns the path to borrowed_history.json.
+func (p Paths) BorrowedHistoryPath() string {
+	return filepath.Join(p.DataDir, "borrowed_history.json")
+}
+
 // AuditLogPath returns the path to audit.log.
 func (p Paths) AuditLogPath() string {
 	return filepath.Join(p.DataDir, "audit.log")

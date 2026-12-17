@@ -194,7 +194,7 @@ func TestChat_PauseResumeAtResetThenExpiryHandoff(t *testing.T) {
 			paused = &evs[i]
 		}
 	}
-	if paused == nil || paused.ResetsAt == nil || !strings.Contains(paused.Text, "5-hour quota is used up") {
+	if paused == nil || paused.ResetsAt == nil || !strings.Contains(paused.Text, "5-hour safety reserve was reached") {
 		t.Fatalf("no pause notice before the turn ended: %+v", evs)
 	}
 	if !paused.ResetsAt.Equal(clock.Now().Add(time.Hour).Truncate(time.Second)) {

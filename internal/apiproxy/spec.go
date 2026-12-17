@@ -63,12 +63,25 @@ type Endpoint struct {
 	Wire    Wire   `json:"wire"`
 }
 
+const (
+	// OpenCodeConsoleProvider identifies the pay-as-you-go Console API.
+	OpenCodeConsoleProvider = "opencode"
+	opencodeConsoleBaseURL  = "https://opencode.ai/inference/openai/v1"
+	// OpenCodeGoProvider identifies the Go subscription endpoint.
+	OpenCodeGoProvider = "opencode-go"
+	// OpenCodeGoModel is the Go plan's pinned Chat Completions model.
+	OpenCodeGoModel   = "kimi-k3"
+	opencodeGoBaseURL = "https://opencode.ai/inference/go/openai/v1"
+)
+
 // DefaultOpenCodeEndpoints are built in so a lender only lists provider names.
 var DefaultOpenCodeEndpoints = map[string]Endpoint{
-	"anthropic":  {BaseURL: "https://api.anthropic.com", Wire: WireAnthropic},
-	"openai":     {BaseURL: "https://api.openai.com/v1", Wire: WireOpenAI},
-	"deepseek":   {BaseURL: "https://api.deepseek.com", Wire: WireOpenAI},
-	"openrouter": {BaseURL: "https://openrouter.ai/api/v1", Wire: WireOpenAI},
+	OpenCodeConsoleProvider: {BaseURL: opencodeConsoleBaseURL, Wire: WireOpenAI},
+	"anthropic":             {BaseURL: "https://api.anthropic.com", Wire: WireAnthropic},
+	"openai":                {BaseURL: "https://api.openai.com/v1", Wire: WireOpenAI},
+	"deepseek":              {BaseURL: "https://api.deepseek.com", Wire: WireOpenAI},
+	"openrouter":            {BaseURL: "https://openrouter.ai/api/v1", Wire: WireOpenAI},
+	OpenCodeGoProvider:      {BaseURL: opencodeGoBaseURL, Wire: WireOpenAI},
 }
 
 var anthropicRoutes = []Route{
@@ -99,10 +112,33 @@ func CodexUpstream() Upstream {
 	return Upstream{Agent: "codex", Wire: WireCodex, Base: mustURL("https://chatgpt.com/backend-api/codex"), Routes: codexRoutes}
 }
 
-// OpenCodeUpstream resolves an OpenCode provider from the built-in defaults,
-// overridden by the lender's extra endpoints.
+// OpenCodeUpstream resolves an OpenCode provider from the built-in defaults
+// and the lender's extra endpoints. The Console and Go endpoints are fixed.
 func OpenCodeUpstream(provider string, extra map[string]Endpoint) (Upstream, error) {
 	provider = strings.ToLower(strings.TrimSpace(provider))
+	if provider == OpenCodeConsoleProvider {
+		for id := range extra {
+			if strings.EqualFold(strings.TrimSpace(id), provider) {
+				return Upstream{}, errors.New("OpenCode Console has a fixed proxy endpoint")
+			}
+		}
+		return Upstream{
+			Agent:    "opencode",
+			Provider: OpenCodeConsoleProvider,
+			Wire:     WireOpenAI,
+			Base:     mustURL(opencodeConsoleBaseURL),
+			Routes:   []Route{{Method: http.MethodPost, Path: "/chat/completions", Model: true}},
+		}, nil
+	}
+	if provider == OpenCodeGoProvider {
+		return Upstream{
+			Agent:    OpenCodeGoProvider,
+			Provider: OpenCodeGoProvider,
+			Wire:     WireOpenAI,
+			Base:     mustURL(opencodeGoBaseURL),
+			Routes:   []Route{{Method: http.MethodPost, Path: "/chat/completions", Model: true}},
+		}, nil
+	}
 	ep, ok := extra[provider]
 	if !ok {
 		ep, ok = DefaultOpenCodeEndpoints[provider]

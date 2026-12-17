@@ -59,6 +59,10 @@ func consoleMenuReader(in *os.File) (menuReader, error) {
 				return "up", nil
 			case windows.VK_DOWN:
 				return "down", nil
+			case windows.VK_PRIOR:
+				return "pgup", nil
+			case windows.VK_NEXT:
+				return "pgdn", nil
 			case windows.VK_ESCAPE:
 				return "esc", nil
 			case windows.VK_RETURN:

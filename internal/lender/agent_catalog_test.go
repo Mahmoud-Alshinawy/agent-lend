@@ -90,10 +90,10 @@ func TestBuildAgentAvailability(t *testing.T) {
 			wantFixes: []string{"agent-lend config set lender.allowed_opencode_providers anthropic,openai"},
 		},
 		{
-			name:       "opencode providers without keys",
+			name:       "opencode signed-in providers disallowed",
 			det:        AgentDetection{Name: "opencode", Limits: budgetLimits, Result: openai},
 			providers:  []string{"groq", "mistral"},
-			wantReason: reasonNoAPIKeys, wantKind: protocol.QuotaUSDTokensTurns,
+			wantReason: "lender disallows the signed-in OpenCode providers", wantKind: protocol.QuotaUSDTokensTurns,
 			wantFixes: []string{"agent-lend config set lender.allowed_opencode_providers anthropic,openai"},
 		},
 		{
@@ -226,7 +226,7 @@ func (s *stubDetect) Detect(context.Context) adapters.DetectResult { return s.re
 func TestDaemon_AgentsListAndLiveLendingPolicy(t *testing.T) {
 	t.Parallel()
 	ocRes := installed("opencode")
-	ocRes.KeyProviders = []string{"openai"}
+	ocRes.KeyProviders = []string{"openai", "opencode"}
 	reg, err := adapters.NewRegistry(
 		&stubDetect{Adapter: adapters.NewOpenCode(), res: ocRes},
 		&stubDetect{Adapter: adapters.NewAntigravity(), res: installed("agy")},
@@ -298,7 +298,7 @@ func TestDaemon_AgentsListAndLiveLendingPolicy(t *testing.T) {
 	}
 
 	got := list()
-	if len(got) != 3 || !got["claude"].Available || got["claude"].QuotaKind != protocol.QuotaPercentWindows {
+	if len(got) != 4 || !got["claude"].Available || got["claude"].QuotaKind != protocol.QuotaPercentWindows {
 		t.Fatalf("agents = %+v", got)
 	}
 	if a := got["agy"]; a.Available || a.Reason != reasonExperimentalOff || !a.Experimental {
@@ -306,6 +306,9 @@ func TestDaemon_AgentsListAndLiveLendingPolicy(t *testing.T) {
 	}
 	if a := got["opencode"]; !a.Available || strings.Join(a.Providers, ",") != "openai" {
 		t.Errorf("opencode discovery = %+v", a)
+	}
+	if a := got["opencode-go"]; a.Available || a.Reason != reasonOpenCodeGoOff || a.QuotaKind != protocol.QuotaPercentWindows || a.USDVersion != 0 {
+		t.Errorf("opencode-go disabled = %+v", a)
 	}
 	cfg.AllowedOpenCodeProviders = []string{}
 	if err := config.SaveLenderConfig(paths.LenderConfigPath(), cfg); err != nil {
@@ -333,6 +336,14 @@ func TestDaemon_AgentsListAndLiveLendingPolicy(t *testing.T) {
 	}
 	if la := lease("opencode", "anthropic"); la.Approved || !strings.Contains(la.Reason, "(OpenAI, groq)") {
 		t.Errorf("opencode lease after config set = %+v", la)
+	}
+	cfg.OpenCodeGoEnabled = true
+	if err := config.SaveLenderConfig(paths.LenderConfigPath(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if a := list()["opencode-go"]; !a.Available || a.Reason != "" || a.QuotaKind != protocol.QuotaPercentWindows || a.USDVersion != 0 ||
+		strings.Join(a.Providers, ",") != "opencode-go" || strings.Join(a.Modes, ",") != "proxy" {
+		t.Errorf("opencode-go after live opt-in = %+v", a)
 	}
 
 	// An unreadable config keeps the policy the daemon started with.
@@ -454,6 +465,42 @@ func TestClaudeLoginDetection(t *testing.T) {
 		}
 		if got := l.detectClaude(context.Background(), creds); got.AuthOK != tc.want || strings.Contains(got.Problem, "dummy") {
 			t.Errorf("detection = %+v want auth %v", got, tc.want)
+		}
+	}
+}
+
+type countCatalogProbe struct {
+	adapters.Adapter
+	count atomic.Int32
+}
+
+func (p *countCatalogProbe) Detect(context.Context) adapters.DetectResult {
+	p.count.Add(1)
+	return installed(p.Name())
+}
+
+func TestCatalogDoesNotRunDisabledAgents(t *testing.T) {
+	t.Parallel()
+	oc := &countCatalogProbe{Adapter: adapters.NewOpenCode()}
+	agy := &countCatalogProbe{Adapter: adapters.NewAntigravity()}
+	reg, err := adapters.NewRegistry(oc, agy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultLenderConfig()
+	cfg.AllowExperimentalAgents = false
+	cfg.AllowedOpenCodeProviders = nil
+	launcher := NewLauncher(cfg, nil, WithProcessRunner(newFakeClaude()))
+	dets := detectAgents(t.Context(), reg, launcher, nil, cfg)
+	if oc.count.Load() != 0 || agy.count.Load() != 0 {
+		t.Fatal("listing agents launched disabled integrations")
+	}
+	for _, a := range BuildAgentAvailability(dets, cfg) {
+		if a.Name == "claude" {
+			continue
+		}
+		if a.Available || a.Reason == reasonNotInstalled || len(a.Fixes) != 1 || !strings.HasPrefix(a.Fixes[0], "agent-lend config set") {
+			t.Fatalf("disabled %s reported an installation or authentication problem: %+v", a.Name, a)
 		}
 	}
 }

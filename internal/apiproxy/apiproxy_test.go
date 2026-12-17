@@ -102,6 +102,85 @@ func TestValidateEndpoint(t *testing.T) {
 	}
 }
 
+func TestOpenCodeGoUpstream(t *testing.T) {
+	const base = "https://opencode.ai/inference/go/openai/v1"
+	if ep := DefaultOpenCodeEndpoints["opencode-go"]; ep.BaseURL != base || ep.Wire != WireOpenAI {
+		t.Fatalf("OpenCode Go default = %+v", ep)
+	}
+	up, err := OpenCodeUpstream(" OpenCode-Go ", map[string]Endpoint{
+		"opencode-go": {BaseURL: "https://other.example/v1", Wire: WireAnthropic},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if up.Agent != "opencode-go" || up.Provider != "opencode-go" || up.Wire != WireOpenAI {
+		t.Fatalf("OpenCode Go upstream = %+v", up)
+	}
+	for _, line := range []string{
+		"POST /chat/completions?x=1", "GET /chat/completions", "POST /responses",
+		"GET /models", "GET /usage", "POST /embeddings", "POST /v1/messages",
+	} {
+		r := readReq(t, line+" HTTP/1.1\r\nHost: x\r\n\r\n")
+		if _, err := up.Match(r); err == nil {
+			t.Errorf("OpenCode Go accepted %s", line)
+		}
+	}
+	r := readReq(t, "POST /chat/completions HTTP/1.1\r\nHost: x\r\n\r\n")
+	route, err := up.Match(r)
+	if err != nil || !route.Model {
+		t.Fatalf("OpenCode Go Chat Completions route = %+v, err = %v", route, err)
+	}
+	if got := up.Target(route, r.URL.RawQuery).String(); got != base+"/chat/completions" {
+		t.Errorf("OpenCode Go target = %s", got)
+	}
+	if DefaultUSDModel(OpenCodeGoProvider) != "" || HasUSDModel(OpenCodeGoProvider, OpenCodeGoModel) {
+		t.Fatal("OpenCode Go is eligible for USD billing")
+	}
+}
+
+func TestOpenCodeGoRequestHeaders(t *testing.T) {
+	goUpstream, err := OpenCodeUpstream(OpenCodeGoProvider, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	openAI, err := OpenCodeUpstream("openai", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		up     Upstream
+		native string
+		custom string
+		want   string
+	}{
+		{name: "native", up: goUpstream, native: "native-session", custom: "custom-session", want: "native-session"},
+		{name: "custom", up: goUpstream, custom: "custom-session", want: "custom-session"},
+		{name: "absent", up: goUpstream},
+		{name: "other provider", up: openAI, custom: "custom-session"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := http.Header{}
+			h.Set("User-Agent", "opencode/1.0")
+			h.Set("Authorization", "Bearer borrower")
+			if tc.native != "" {
+				h.Set("X-OpenCode-Session", tc.native)
+			}
+			if tc.custom != "" {
+				h.Set("X-Session-Id", tc.custom)
+			}
+			out := RequestHeaders(h)
+			tc.up.RewriteHeaders(out, Identity{})
+			if got := out.Get("X-OpenCode-Session"); got != tc.want {
+				t.Errorf("X-OpenCode-Session = %q, want %q", got, tc.want)
+			}
+			if out.Get("User-Agent") != "opencode/1.0" || out.Get("Authorization") != "" {
+				t.Errorf("unexpected proxied headers %v", HeaderNames(out))
+			}
+		})
+	}
+}
+
 func TestRequestHeadersStripBorrowerAuth(t *testing.T) {
 	in := http.Header{}
 	for k, v := range map[string]string{

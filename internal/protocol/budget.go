@@ -15,6 +15,9 @@ func UsesUSD(agent, mode string) bool {
 }
 
 func (r LeaseRequest) ValidateUSD() error {
+	if strings.EqualFold(strings.TrimSpace(r.Agent), AgentOpenCodeGo) || strings.EqualFold(strings.TrimSpace(r.Provider), apiproxy.OpenCodeGoProvider) {
+		return errors.New("OpenCode Go uses subscription quota and does not accept a USD budget")
+	}
 	if r.USDVersion != USDVersion {
 		return errors.New("USD enforcement requires updated lender and borrower versions")
 	}

@@ -102,33 +102,72 @@ func (a *app) pickRawSome(t client.Terminal, header string, options []string, di
 	}
 
 	hint := "↑/↓ or 1-9 move, Enter select, q cancel"
+	if len(clean) > 9 {
+		hint = "↑/↓/PgUp/PgDn move, Enter select, q cancel"
+	}
 	title := strings.TrimSuffix(sanitizeMenuText(header), ":")
 	if title == "" {
 		title = "Select"
 	}
 
-	cols, _ := t.Size()
+	cols, rows := t.Size()
 	maxWidth := int(cols)
 	if maxWidth <= 0 {
 		maxWidth = 80
 	}
+	maxRows := int(rows)
+	if maxRows <= 0 {
+		maxRows = 24
+	}
+	// Reserve 1 line for header; when scrolling is needed, reserve up to 2 lines
+	// for scroll indicators (above/below).
+	pageSize := len(display)
+	if len(display) > maxRows-2 {
+		pageSize = max(1, maxRows-4)
+	}
+	offset := 0
+	ensureVisible := func() {
+		if cursor < offset {
+			offset = cursor
+		}
+		if cursor >= offset+pageSize {
+			offset = cursor - pageSize + 1
+		}
+		maxOffset := max(0, len(display)-pageSize)
+		if offset > maxOffset {
+			offset = maxOffset
+		}
+		if offset < 0 {
+			offset = 0
+		}
+	}
+	ensureVisible()
 
 	rowsDrawn := 0
 	render := func() {
+		ensureVisible()
 		var b strings.Builder
 		if rowsDrawn > 0 {
 			fmt.Fprintf(&b, "\r\x1b[%dA\x1b[J", rowsDrawn)
 		}
-		headerLine := truncateMenuRunes(fmt.Sprintf("%s (%s)", title, hint), maxWidth-1)
+		headerLine := truncateMenuRunes(fmt.Sprintf("%s (%s)", title, hint), max(1, maxWidth-1))
 		fmt.Fprintf(&b, "\x1b[1m%s\x1b[0m\r\n", headerLine)
-		for i, opt := range display {
+		lines := 1
+		if offset > 0 {
+			fmt.Fprintf(&b, "    \x1b[2m▲ %d above\x1b[0m\r\n", offset)
+			lines++
+		}
+		end := min(len(display), offset+pageSize)
+		for i := offset; i < end; i++ {
+			opt := display[i]
 			prefix := fmt.Sprintf("%d) ", i+1)
 			if destructive && i == len(clean) {
 				prefix = "q) "
 			}
-			label := truncateMenuRunes(opt, maxWidth-len(prefix)-6)
+			label := truncateMenuRunes(opt, max(1, maxWidth-len(prefix)-6))
 			if isDisabled(disabled, i) {
 				fmt.Fprintf(&b, "    \x1b[2m%s%s\x1b[0m\r\n", prefix, label)
+				lines++
 				continue
 			}
 			if i == cursor {
@@ -136,9 +175,14 @@ func (a *app) pickRawSome(t client.Terminal, header string, options []string, di
 			} else {
 				fmt.Fprintf(&b, "    \x1b[2m%s\x1b[0m%s\r\n", prefix, label)
 			}
+			lines++
+		}
+		if below := len(display) - end; below > 0 {
+			fmt.Fprintf(&b, "    \x1b[2m▼ %d below\x1b[0m\r\n", below)
+			lines++
 		}
 		_, _ = io.WriteString(t, b.String())
-		rowsDrawn = len(display) + 1
+		rowsDrawn = lines
 	}
 	clearMenu := func(chosen string) {
 		if rowsDrawn > 0 {
@@ -146,6 +190,30 @@ func (a *app) pickRawSome(t client.Terminal, header string, options []string, di
 		}
 		if chosen != "" {
 			_, _ = fmt.Fprintf(t, "\x1b[2m%s ›\x1b[0m %s\r\n", title, chosen)
+		}
+	}
+
+	movePage := func(delta int) {
+		target := max(0, min(len(display)-1, cursor+delta))
+		if !isDisabled(disabled, target) {
+			cursor = target
+			return
+		}
+		step := 1
+		if delta < 0 {
+			step = -1
+		}
+		for i := target; i >= 0 && i < len(display); i += step {
+			if !isDisabled(disabled, i) {
+				cursor = i
+				return
+			}
+		}
+		for i := target - step; i >= 0 && i < len(display); i -= step {
+			if !isDisabled(disabled, i) {
+				cursor = i
+				return
+			}
 		}
 	}
 
@@ -180,8 +248,14 @@ func (a *app) pickRawSome(t client.Terminal, header string, options []string, di
 		case "down", "j", "J":
 			move(1)
 			render()
+		case "pgup":
+			movePage(-pageSize)
+			render()
+		case "pgdn":
+			movePage(pageSize)
+			render()
 		default:
-			if len(key) == 1 && key[0] >= '1' && key[0] <= '9' {
+			if len(clean) <= 9 && len(key) == 1 && key[0] >= '1' && key[0] <= '9' {
 				idx := int(key[0] - '1')
 				if idx < len(clean) && !isDisabled(disabled, idx) {
 					cursor = idx
@@ -193,7 +267,10 @@ func (a *app) pickRawSome(t client.Terminal, header string, options []string, di
 }
 
 func truncateMenuRunes(s string, maxRunes int) string {
-	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+	if maxRunes <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= maxRunes {
 		return s
 	}
 	if maxRunes == 1 {
@@ -285,6 +362,8 @@ func formatBorrowedOption(l client.BorrowedLease, tag bool) string {
 	var details []string
 	if l.Balance.Version != 0 {
 		details = append(details, client.USDStatus(l.Provider, l.Balance))
+	} else if l.IsProxy() && l.Provider == openCodeGo {
+		details = append(details, "OpenCode Go subscription")
 	}
 	if until := strings.TrimSpace(untilText(l.ExpiresAt)); until != "" {
 		details = append(details, until)
@@ -313,14 +392,28 @@ func formatLentOption(l service.LeaseSummary, tag bool) string {
 	if state != "" {
 		details = append(details, state)
 	}
+	if l.Proxy {
+		status := client.ProxyStatus{TokenUsage: l.TokenUsage, MaxTokens: l.MaxTokens, CapPct: l.FiveHourCapPct, WeeklyCapPct: l.WeeklyCapPct}
+		if status.GenerationBlocked() && (l.State == string(protocol.LeaseActive) || l.State == string(protocol.LeasePaused)) {
+			details = append(details, "generation blocked")
+		}
+		if l.TokenUsage.Incomplete > 0 {
+			// An unchanged estimate can hide account movement we could not attribute.
+			l.FiveHourKnown = l.FiveHourKnown && l.UsedFiveHourPct > 0
+			l.WeeklyKnown = l.WeeklyKnown && l.UsedWeeklyPct > 0
+		}
+	}
+	if progress := client.TokenProgress(l.TokenUsage, l.MaxTokens); l.Proxy && progress != "" {
+		details = append(details, progress)
+	}
 	if l.Proxy && (l.UsedFiveHourPct > 0 || l.UsedWeeklyPct > 0) {
 		details = append(details, "estimated usage")
 	}
 	if l.FiveHourCapPct > 0 || l.UsedFiveHourPct > 0 || l.FiveHourKnown || (l.Proxy && agent == "claude") {
-		details = append(details, client.LeaseWindowText("5h", l.UsedFiveHourPct, l.FiveHourCapPct, !l.Proxy || l.FiveHourKnown || l.UsedFiveHourPct > 0))
+		details = append(details, client.LeaseWindowText("5h", l.UsedFiveHourPct, l.FiveHourCapPct, !l.Proxy || l.FiveHourKnown || l.UsedFiveHourPct > 0, l.TokenUsage.Requests > 0))
 	}
 	if l.WeeklyCapPct > 0 || l.UsedWeeklyPct > 0 || l.WeeklyKnown {
-		details = append(details, client.LeaseWindowText("wk", l.UsedWeeklyPct, l.WeeklyCapPct, !l.Proxy || l.WeeklyKnown || l.UsedWeeklyPct > 0))
+		details = append(details, client.LeaseWindowText("wk", l.UsedWeeklyPct, l.WeeklyCapPct, !l.Proxy || l.WeeklyKnown || l.UsedWeeklyPct > 0, l.TokenUsage.Requests > 0))
 	}
 	if l.Balance.Version != 0 {
 		details = append(details, client.USDStatus(l.Provider, l.Balance), l.Balance.Source())
@@ -418,6 +511,9 @@ func (a *app) pickLeaseRequestFrom(req *protocol.LeaseRequest, agentSpecified bo
 	}
 
 	if protocol.UsesUSD(agent, req.Mode) {
+		if req.Mode == protocol.ModeProxy && agent == "opencode" && isOpenCodeZen(req.Provider) {
+			fmt.Fprintln(a.err, "OpenCode Console (Zen) requires at least $0.22 available per generation request.")
+		}
 		return a.pickUSD(req)
 	}
 	if agent == "agy" && req.RequestedModel == "" {

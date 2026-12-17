@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
+
+	"github.com/agent-lend/agent-lend/internal/apiproxy"
 )
 
 func TestDuration_JSON(t *testing.T) {
@@ -82,6 +85,8 @@ func TestLenderConfig_ValidateAndPersist(t *testing.T) {
 	}{
 		{"empty listen addr", func(c *LenderConfig) { c.ListenAddr = "" }},
 		{"negative reserve pct", func(c *LenderConfig) { c.ReservePct = -1 }},
+		{"zero reserve pct", func(c *LenderConfig) { c.ReservePct = 0 }},
+		{"100 reserve pct", func(c *LenderConfig) { c.ReservePct = 100 }},
 		{"over 100 reserve pct", func(c *LenderConfig) { c.ReservePct = 101 }},
 		{"zero sessions", func(c *LenderConfig) { c.MaxConcurrentSessions = 0 }},
 		{"max lease less than default", func(c *LenderConfig) { c.MaxLeaseDuration = DurationOf(time.Minute) }},
@@ -125,6 +130,46 @@ func TestBorrowerConfig_ValidateAndPersist(t *testing.T) {
 	bad.ConnectTimeout = DurationOf(0)
 	if err := bad.Validate(); err == nil {
 		t.Error("Validate() succeeded with zero ConnectTimeout, want error")
+	}
+}
+
+func TestLenderConfigOpenCodeGoOptIn(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "lender.json")
+	if err := os.WriteFile(path, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadLenderConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.OpenCodeGoEnabled {
+		t.Fatal("OpenCode Go is enabled without an explicit opt-in")
+	}
+	for _, provider := range cfg.AllowedOpenCodeProviders {
+		if provider == "opencode-go" {
+			t.Fatal("OpenCode Go appears in the default USD provider list")
+		}
+	}
+
+	cfg.OpenCodeGoEnabled = true
+	if err := SaveLenderConfig(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	persisted, err := LoadLenderConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !persisted.OpenCodeGoEnabled {
+		t.Fatal("OpenCode Go opt-in did not survive reload")
+	}
+	var wire map[string]json.RawMessage
+	if err := ReadJSON(path, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if string(wire["opencode_go_enabled"]) != "true" {
+		t.Errorf("opencode_go_enabled = %s, want true", wire["opencode_go_enabled"])
 	}
 }
 
@@ -174,6 +219,66 @@ func TestProviderDiscoveryRespectsExplicitRestrictions(t *testing.T) {
 			if err := SaveLenderConfig(path, cfg); err != nil {
 				t.Fatal(err)
 			}
+		}
+	}
+}
+
+func TestLenderConfigOpenCodeConsoleExplicitOptIn(t *testing.T) {
+	t.Parallel()
+	const console = "opencode"
+	if !slices.Contains(SupportedOpenCodeProviders(), apiproxy.OpenCodeConsoleProvider) {
+		t.Fatal("OpenCode Console is missing from supported provider capabilities")
+	}
+	if slices.Contains(DefaultLenderConfig().AllowedOpenCodeProviders, console) {
+		t.Fatal("OpenCode Console is enabled in default lender config")
+	}
+
+	path := filepath.Join(t.TempDir(), "lender.json")
+	if err := os.WriteFile(path, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		cfg, err := LoadLenderConfig(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(cfg.AllowedOpenCodeProviders, console) {
+			t.Fatalf("omitted allowlist included OpenCode Console: %v", cfg.AllowedOpenCodeProviders)
+		}
+		if err := SaveLenderConfig(path, cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Explicit membership is the only Console opt-in and must round-trip.
+	if err := os.WriteFile(path, []byte(`{"allowed_opencode_providers":["`+console+`"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadLenderConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(cfg.AllowedOpenCodeProviders, console) {
+		t.Fatalf("explicit Console opt-in was not loaded: %v", cfg.AllowedOpenCodeProviders)
+	}
+	if err := SaveLenderConfig(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if persisted, err := LoadLenderConfig(path); err != nil || !slices.Contains(persisted.AllowedOpenCodeProviders, console) {
+		t.Fatalf("persisted Console opt-in = %v, %v", persisted.AllowedOpenCodeProviders, err)
+	}
+
+	for _, id := range []string{"opencode", " OpenCode "} {
+		bad := DefaultLenderConfig()
+		bad.AllowedOpenCodeProviders = []string{console}
+		bad.OpenCodeProviderEndpoints = map[string]apiproxy.Endpoint{
+			id: {BaseURL: "https://example.org", Wire: apiproxy.WireOpenAI},
+		}
+		if err := bad.Validate(); err == nil {
+			t.Errorf("accepted Console endpoint override key %q", id)
+		}
+		if err := SaveLenderConfig(path, bad); err == nil {
+			t.Errorf("saved Console endpoint override key %q", id)
 		}
 	}
 }

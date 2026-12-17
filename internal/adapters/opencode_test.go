@@ -481,3 +481,21 @@ func TestOpenCodeStartTelemetry(t *testing.T) {
 		t.Fatal("a foreign spec must be rejected")
 	}
 }
+
+func TestOpenCodeProbeEnvironment(t *testing.T) {
+	oc := NewOpenCode()
+	oc.Binary = testBinary(t)
+	oc.lenderEnv = []string{"PATH=custom"}
+	oc.run = func(_ context.Context, req runRequest) ([]byte, error) {
+		if strings.Join(req.Env, ",") != "PATH=custom" {
+			t.Errorf("environment for %v = %q", req.Args, req.Env)
+		}
+		if req.Args[0] == "--version" {
+			return []byte("2.5.0"), nil
+		}
+		return []byte(testOpenCodeExport), nil
+	}
+	if res := oc.Detect(context.Background()); !res.AuthOK {
+		t.Fatalf("Detect = %+v", res)
+	}
+}
