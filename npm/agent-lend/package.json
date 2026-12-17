@@ -1,0 +1,51 @@
+{
+  "name": "agent-lend",
+  "version": "0.0.0-dev",
+  "description": "Lend and borrow AI coding agent quotas across machines with hard limits",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Mahmoud-Alshinawy/agent-lend.git"
+  },
+  "homepage": "https://github.com/Mahmoud-Alshinawy/agent-lend",
+  "bugs": {
+    "url": "https://github.com/Mahmoud-Alshinawy/agent-lend/issues"
+  },
+  "keywords": [
+    "ai",
+    "agent",
+    "claude",
+    "codex",
+    "opencode",
+    "gemini",
+    "cli",
+    "quota",
+    "proxy"
+  ],
+  "bin": {
+    "agent-lend": "bin/agent-lend.js"
+  },
+  "files": [
+    "bin/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "linux",
+    "darwin",
+    "win32"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ],
+  "optionalDependencies": {
+    "agent-lend-linux-x64": "0.0.0-dev",
+    "agent-lend-linux-arm64": "0.0.0-dev",
+    "agent-lend-darwin-x64": "0.0.0-dev",
+    "agent-lend-darwin-arm64": "0.0.0-dev",
+    "agent-lend-win32-x64": "0.0.0-dev",
+    "agent-lend-win32-arm64": "0.0.0-dev"
+  }
+}

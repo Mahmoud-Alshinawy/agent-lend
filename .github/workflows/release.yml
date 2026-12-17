@@ -55,3 +55,65 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload release archives for npm packaging
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-archives
+          path: |
+            dist/agent-lend_*.tar.gz
+            dist/agent-lend_*.zip
+            dist/checksums.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-npm:
+    needs: [release]
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          name: release-archives
+          path: dist
+
+      - name: Stage npm packages
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          NPM_SCOPE: ${{ vars.NPM_SCOPE }}
+        run: |
+          ARGS=(--version "$RELEASE_TAG" --dist dist --out dist/npm)
+          if [ -n "$NPM_SCOPE" ]; then
+            ARGS+=(--scope "$NPM_SCOPE")
+          fi
+          node npm/scripts/stage.mjs "${ARGS[@]}"
+
+      - name: Verify npm packages (dry run)
+        run: node npm/scripts/publish.mjs --dir dist/npm --dry-run
+
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_TRUSTED_PUBLISHING: ${{ vars.NPM_TRUSTED_PUBLISHING }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ] && [ "$NPM_TRUSTED_PUBLISHING" != "true" ]; then
+            echo "Skipping npm publish: configure secrets.NPM_TOKEN or repo variable NPM_TRUSTED_PUBLISHING=true to enable."
+            exit 0
+          fi
+          if [ -n "$NODE_AUTH_TOKEN" ]; then
+            printf '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\n' > ~/.npmrc
+          else
+            npm install -g npm@latest
+          fi
+          node npm/scripts/publish.mjs --dir dist/npm

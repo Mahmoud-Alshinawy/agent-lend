@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/platform"
@@ -119,6 +120,9 @@ func (in *Installer) domain() string { return "gui/" + strconv.Itoa(in.UID) }
 // Install writes and activates the auto-start entry and starts the daemon.
 // Running it again replaces the entry and restarts the daemon.
 func (in *Installer) Install(ctx context.Context) error {
+	if isEphemeralRunnerPath(in.Exe) {
+		return fmt.Errorf("cannot install auto-start from a temporary package-runner cache (%s); install globally with `npm install -g agent-lend` and re-run `agent-lend init`", in.Exe)
+	}
 	switch in.GOOS {
 	case "linux":
 		if err := writeFile(in.Path(), []byte(SystemdUnit(in.Exe))); err != nil {
@@ -245,4 +249,24 @@ func bytesTrim(b []byte) string {
 		s = s[:maxLen] + "..."
 	}
 	return s
+}
+
+// isEphemeralRunnerPath reports whether exe lives inside a transient JS
+// package-runner cache (npx, pnpm dlx, bunx, yarn dlx) that may be pruned.
+func isEphemeralRunnerPath(exe string) bool {
+	parts := strings.FieldsFunc(exe, func(r rune) bool { return r == '/' || r == '\\' })
+	for i, part := range parts {
+		lower := strings.ToLower(part)
+		switch {
+		case lower == "_npx":
+			return true
+		case strings.HasPrefix(lower, "bunx-"):
+			return true
+		case strings.HasPrefix(lower, "dlx-"):
+			return true
+		case lower == "dlx" && i > 0 && strings.Contains(strings.ToLower(parts[i-1]), "pnpm"):
+			return true
+		}
+	}
+	return false
 }

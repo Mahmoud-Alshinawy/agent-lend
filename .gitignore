@@ -18,3 +18,7 @@ coverage.html
 # OS / editor noise
 .DS_Store
 Thumbs.db
+
+# Release & npm staging artifacts
+/dist/
+node_modules/

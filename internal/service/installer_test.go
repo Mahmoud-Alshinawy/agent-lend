@@ -202,3 +202,42 @@ func TestInstaller_Unsupported(t *testing.T) {
 		t.Fatal("Install on plan9 succeeded")
 	}
 }
+
+func TestInstaller_RefusesEphemeralRunnerPaths(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		goos      string
+		exe       string
+		ephemeral bool
+	}{
+		{"npx linux", "linux", "/home/me/.npm/_npx/a1b2c3/node_modules/agent-lend-linux-x64/bin/agent-lend", true},
+		{"npx windows", "windows", `C:\Users\me\AppData\Local\npm-cache\_npx\abc123\node_modules\agent-lend-win32-x64\bin\agent-lendd.exe`, true},
+		{"pnpm dlx", "linux", "/home/me/.cache/pnpm/dlx/deadbeef/node_modules/agent-lend-linux-x64/bin/agent-lend", true},
+		{"bunx", "darwin", "/tmp/bunx-501-agent-lend@0.2.0/node_modules/agent-lend-darwin-arm64/bin/agent-lend", true},
+		{"yarn dlx", "linux", "/tmp/xfs-1234/dlx-5678/node_modules/agent-lend-linux-x64/bin/agent-lend", true},
+		{"npm global linux", "linux", "/usr/local/lib/node_modules/agent-lend/node_modules/agent-lend-linux-x64/bin/agent-lend", false},
+		{"npm global windows", "windows", `C:\Users\me\AppData\Roaming\npm\node_modules\agent-lend\node_modules\agent-lend-win32-x64\bin\agent-lendd.exe`, false},
+		{"local bin", "linux", "/home/me/.local/bin/agent-lend", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := isEphemeralRunnerPath(tc.exe); got != tc.ephemeral {
+				t.Fatalf("isEphemeralRunnerPath(%q) = %v, want %v", tc.exe, got, tc.ephemeral)
+			}
+			if tc.ephemeral {
+				r := &fakeRunner{}
+				in := newTestInstaller(t, tc.goos, r)
+				in.Exe = tc.exe
+				err := in.Install(context.Background())
+				if err == nil || !strings.Contains(err.Error(), "npm install -g agent-lend") {
+					t.Fatalf("Install(%q) = %v, want ephemeral runner error", tc.exe, err)
+				}
+				if len(r.commands()) != 0 {
+					t.Fatalf("Install ran commands on ephemeral path: %v", r.commands())
+				}
+			}
+		})
+	}
+}
