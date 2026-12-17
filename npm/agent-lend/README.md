@@ -1,23 +1,23 @@
 # agent-lend
 
-Lend and borrow AI coding agent quotas (Claude Code, Codex, OpenCode, Gemini) across machines with hard limits.
+Run a coding CLI on one device and route provider requests through a paired machine. Set time and usage limits, review requests on the lender, and end a lease from either device.
 
 ## Install
 
-```bash
+```sh
 npm install -g agent-lend
+agent-lend version
 ```
 
-Prebuilt native binaries are installed automatically for Linux (`x64`, `arm64`), macOS (`x64`, `arm64`), and Windows (`x64`, `arm64`) — no Go toolchain or `postinstall` script required.
+Requires Node.js 18 or newer. npm selects a prebuilt binary for Linux, macOS or Windows on x64 or ARM64. Use a global installation for the background service so its executable stays at a stable path.
 
-## Quick Start
+## Pair your devices
 
-- **Borrower:** `agent-lend join` then `agent-lend use`
-- **Lender:** `agent-lend init` then `agent-lend invite`
-- **History / resume:** `agent-lend history`
+1. On the lender, run `agent-lend init`, start the lender and run `agent-lend invite`.
+2. On the borrower, run the single-use join command from the lender. Keep the invite private.
+3. Run `agent-lend use` in your project and choose an available agent and budget.
+4. Check the request on the lender. Use `agent-lend watch` to monitor usage and `agent-lend stop` to end the lease.
 
-> **Note:** Install globally (`npm install -g agent-lend`) on machines where you run `agent-lend init` to enable the background lender daemon. On Windows, run `agent-lend stop` before upgrading via `npm install -g agent-lend@latest` so the running `agent-lendd.exe` binary can be replaced.
+The lender can see forwarded requests, including code and conversation history. Keeping credentials on the lender does not grant permission to share an account. Check your provider's terms before use.
 
-## Source & Releases
-
-https://github.com/Mahmoud-Alshinawy/agent-lend
+[Setup guide and screenshots](https://github.com/Mahmoud-Alshinawy/agent-lend#quick-start) · [Provider terms](https://github.com/Mahmoud-Alshinawy/agent-lend#provider-terms) · [Troubleshooting](https://github.com/Mahmoud-Alshinawy/agent-lend#troubleshooting)
