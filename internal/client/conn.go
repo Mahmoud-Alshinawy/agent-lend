@@ -33,6 +33,11 @@ const (
 // ErrClosed is returned by calls made after the connection has closed.
 var ErrClosed = errors.New("connection to lender closed")
 
+// ErrLenderUnreachable means no endpoint of the lender answered (it is
+// offline, asleep or firewalled). It is not returned when an endpoint
+// answered with the wrong identity.
+var ErrLenderUnreachable = errors.New("could not reach lender")
+
 // DialOptions tunes how a lender is reached.
 type DialOptions struct {
 	// LANTimeout bounds each LAN attempt (default 1.5s).
@@ -125,7 +130,10 @@ func Dial(ctx context.Context, ep Endpoints, opts DialOptions) (*Conn, error) {
 	if errors.Is(failures, crypto.ErrSPKIMismatch) {
 		hint = "identity check failed; verify the lender and address with agent-lend peers and select the correct --peer"
 	}
-	return nil, fmt.Errorf("could not reach lender: %w (%s)", failures, hint)
+	if errors.Is(failures, crypto.ErrSPKIMismatch) {
+		return nil, fmt.Errorf("could not reach lender: %w (%s)", failures, hint)
+	}
+	return nil, fmt.Errorf("%w: %w (%s)", ErrLenderUnreachable, failures, hint)
 }
 
 func dialOne(ctx context.Context, addr string, timeout time.Duration, tlsCfg *tls.Config,

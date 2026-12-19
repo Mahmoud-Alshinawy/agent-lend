@@ -504,32 +504,45 @@ func untilText(t *time.Time) string {
 }
 
 func releaseBorrowedLease(ctx context.Context, a *app, paths config.Paths, bcfg config.BorrowerConfig, book *client.LeaseBook, lease client.BorrowedLease, summary bool) error {
-	if err := releaseLeaseQuietly(ctx, a, paths, bcfg, book, lease, "released by borrower", summary); err != nil {
+	notified, err := releaseLeaseQuietly(ctx, a, paths, bcfg, book, lease, "released by borrower", summary)
+	if err != nil {
 		return err
+	}
+	if !notified {
+		fmt.Fprintf(a.out, "Released lease %s here. The lender is offline; its side ends when the lease expires.\n", sanitizeMenuText(lease.LeaseID))
+		return nil
 	}
 	fmt.Fprintf(a.out, "Released lease %s.\n", sanitizeMenuText(lease.LeaseID))
 	return nil
 }
 
 // releaseLeaseQuietly ends a borrowed lease on its lender and forgets it here.
-func releaseLeaseQuietly(ctx context.Context, a *app, paths config.Paths, bcfg config.BorrowerConfig, book *client.LeaseBook, lease client.BorrowedLease, reason string, summary bool) error {
+func releaseLeaseQuietly(ctx context.Context, a *app, paths config.Paths, bcfg config.BorrowerConfig, book *client.LeaseBook, lease client.BorrowedLease, reason string, summary bool) (notified bool, err error) {
+	forget := func() error {
+		if err := book.Remove(lease.LeaseID); err != nil {
+			return err
+		}
+		_ = client.NewHistoryBook(paths.DataDir).MarkLeaseEnded(lease.LeaseID, time.Now())
+		return nil
+	}
 	peer, err := client.FindLender(paths.PeersPath(), lease.PeerID, "")
 	if err != nil {
-		return err
+		return false, err
 	}
 	conn, err := client.Connect(ctx, peer, a.dialOptions(bcfg))
 	if err != nil {
-		return err
+		if errors.Is(err, client.ErrLenderUnreachable) {
+			// An offline lender must not trap a lease here. Its side ends
+			// on its own when the lease expires.
+			return false, forget()
+		}
+		return false, err
 	}
 	defer func() { _ = conn.Close() }()
 	if err := conn.ReleaseLease(ctx, lease.LeaseID, reason, summary); err != nil {
-		return err
+		return false, err
 	}
-	if err := book.Remove(lease.LeaseID); err != nil {
-		return err
-	}
-	_ = client.NewHistoryBook(paths.DataDir).MarkLeaseEnded(lease.LeaseID, time.Now())
-	return nil
+	return true, forget()
 }
 
 func cmdRelease(ctx context.Context, a *app, args []string) error {

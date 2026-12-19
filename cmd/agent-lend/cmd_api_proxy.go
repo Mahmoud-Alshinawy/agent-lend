@@ -341,6 +341,11 @@ func (a *app) serveProxyLease(ctx context.Context, conn *client.Conn, env sessio
 				err := conn.ReleaseLease(rctx, lease.LeaseID, reason, false)
 				cancel()
 				if err != nil {
+					if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, client.ErrClosed) {
+						// The lender stopped answering: forget the lease here
+						// anyway. Its side ends when the lease expires.
+						return ended(reason+" (lender offline)", true)
+					}
 					out.emit(map[string]string{"type": evError, "error": "release failed: " + err.Error()})
 					continue
 				}

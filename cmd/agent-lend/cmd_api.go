@@ -857,10 +857,11 @@ func apiRelease(ctx context.Context, a *app, args []string) error {
 	if !ok {
 		return fmt.Errorf("no borrowed lease %q", *id)
 	}
-	if err := releaseLeaseQuietly(ctx, a, paths, bcfg, book, lease, *reason, false); err != nil {
+	notified, err := releaseLeaseQuietly(ctx, a, paths, bcfg, book, lease, *reason, false)
+	if err != nil {
 		return err
 	}
-	return writeJSON(a.out, map[string]bool{"released": true})
+	return writeJSON(a.out, map[string]bool{"released": true, "lender_notified": notified})
 }
 
 func apiApprovalsWatch(ctx context.Context, a *app, stdin io.Reader, args []string) error {

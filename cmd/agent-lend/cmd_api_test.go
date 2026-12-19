@@ -424,8 +424,8 @@ func TestAPI_ConfigTrustRemoveAndInit(t *testing.T) {
 	if !removed["removed"] {
 		t.Fatal(removed)
 	}
-	if st, _ := config.LoadPeers(p.lender.paths.PeersPath()); !st.Peers[0].Revoked {
-		t.Error("borrower not revoked")
+	if st, _ := config.LoadPeers(p.lender.paths.PeersPath()); len(st.Peers) != 0 {
+		t.Errorf("borrower not removed: %+v", st.Peers)
 	}
 	p.borrower.apiJSON(t, &removed, "api", "peer", "remove", "--peer", p.lenderID)
 	if st, _ := config.LoadPeers(p.borrower.paths.PeersPath()); len(st.Peers) != 0 {
@@ -613,11 +613,41 @@ func TestAPI_ProxyServeLenderRevokeAndEOF(t *testing.T) {
 	}
 	var rel map[string]bool
 	p.borrower.apiJSON(t, &rel, "api", "release", "--lease", leaseID)
-	if !rel["released"] {
+	if !rel["released"] || !rel["lender_notified"] {
 		t.Fatal(rel)
 	}
 	if code := p.borrower.run(t, "", "api", "proxy-serve", "--resume", leaseID); code == exitOK || !strings.Contains(p.borrower.stdout.String(), `"error"`) {
 		t.Errorf("resume of a released lease: exit %d, %s", code, p.borrower.stdout.String())
+	}
+}
+
+// An offline lender must not trap a borrowed lease: release forgets it here
+// and says the lender was not told.
+func TestAPI_ReleaseWithLenderOffline(t *testing.T) {
+	t.Parallel()
+	p := newAPIPair(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serve := p.borrower.stream(t, ctx, "api", "proxy-serve", "--peer", p.lenderID, "--agent", "claude")
+	serve.expect("awaiting_approval")
+	leaseID := serve.expect("ready")["lease"].(map[string]any)["lease_id"].(string)
+	_ = serve.stdin.Close()
+	serve.expect("stopped")
+	if c := serve.exit(); c != exitOK {
+		t.Fatalf("EOF exit %d", c)
+	}
+	if err := p.daemon.Stop(); err != nil {
+		t.Fatal(err)
+	}
+
+	var rel map[string]bool
+	p.borrower.apiJSON(t, &rel, "api", "release", "--lease", leaseID)
+	if !rel["released"] || rel["lender_notified"] {
+		t.Fatalf("release = %v", rel)
+	}
+	if _, found, _ := client.NewLeaseBook(p.borrower.paths.DataDir).Find(leaseID); found {
+		t.Error("released lease still in the lease book")
 	}
 }
 

@@ -215,38 +215,40 @@ func cmdPeersRemove(ctx context.Context, a *app, args []string) error {
 }
 
 // removePeer revokes a borrower (through the daemon when it runs, so its
-// leases end now) or unpairs a lender and forgets its leases.
+// leases end now) and then deletes it, or unpairs a lender and forgets its
+// leases. A deleted borrower's token no longer matches any peer, so it
+// cannot sign in again; pairing anew needs a fresh invite.
 func removePeer(ctx context.Context, paths config.Paths, target config.Peer, reason string) error {
 	if target.Role == config.RoleBorrower {
-		_, callErr := service.Call(ctx, paths, service.ControlRequest{
-			Op:     service.OpRevokePeer,
-			PeerID: target.ID,
-			Reason: reason,
-		})
-		if callErr != nil {
-			if !errors.Is(callErr, service.ErrDaemonNotRunning) {
-				return callErr
-			}
-			// Reload right before mutating to avoid clobbering concurrent peer writes.
-			fresh, err := loadPeersOrEmpty(paths.PeersPath())
-			if err != nil {
-				return err
-			}
-			if cur, ok := fresh.GetByID(target.ID); ok {
-				target = cur
-			}
-			target.Revoked = true
-			target.AutoApprove = nil
-			if err := fresh.Upsert(target); err != nil {
-				return err
-			}
-			if err := config.SavePeers(paths.PeersPath(), fresh); err != nil {
-				return err
-			}
+		if err := revokeBorrower(ctx, paths, target, reason); err != nil {
+			return err
 		}
-		return nil
+		fresh, err := loadPeersOrEmpty(paths.PeersPath())
+		if err != nil {
+			return err
+		}
+		fresh.Remove(target.ID)
+		return config.SavePeers(paths.PeersPath(), fresh)
 	}
+	return unpairLender(paths, target)
+}
 
+// revokeBorrower asks a running daemon to end a borrower's leases and drop
+// its live connections. With no daemon running there is nothing live to end.
+func revokeBorrower(ctx context.Context, paths config.Paths, target config.Peer, reason string) error {
+	_, err := service.Call(ctx, paths, service.ControlRequest{
+		Op:     service.OpRevokePeer,
+		PeerID: target.ID,
+		Reason: reason,
+	})
+	if err != nil && !errors.Is(err, service.ErrDaemonNotRunning) {
+		return err
+	}
+	return nil
+}
+
+// unpairLender forgets a lender and the leases borrowed from it.
+func unpairLender(paths config.Paths, target config.Peer) error {
 	fresh, err := loadPeersOrEmpty(paths.PeersPath())
 	if err != nil {
 		return err
