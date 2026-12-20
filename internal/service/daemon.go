@@ -96,6 +96,7 @@ func StartDaemon(ctx context.Context, opts DaemonOptions) (*Daemon, error) {
 	if err := ld.Start(ctx); err != nil {
 		return nil, err
 	}
+	ld.WarmAgentCatalog()
 	ctl, err := startControlServer(paths, d.handleControl, d.streamControl)
 	if err != nil {
 		_ = ld.Stop()

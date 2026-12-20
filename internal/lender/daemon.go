@@ -254,6 +254,14 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 	return d, nil
 }
 
+// WarmAgentCatalog starts agent detection in the background so a borrower's
+// first agents.list (often right after pairing) is answered from cache
+// instead of waiting on a cold detection pass. Call it once the daemon is
+// configured and started.
+func (d *Daemon) WarmAgentCatalog() {
+	d.agentCatalog.warm()
+}
+
 // Start binds the TLS 1.3 listener and begins accepting borrower connections.
 func (d *Daemon) Start(ctx context.Context) error {
 	d.mu.Lock()
@@ -301,10 +309,6 @@ func (d *Daemon) Start(ctx context.Context) error {
 
 	go d.acceptLoop()
 	go d.timerLoop()
-	// Detect lendable agents now so a borrower's first agents.list (often
-	// right after pairing) is answered from cache instead of waiting on a
-	// cold detection pass.
-	d.agentCatalog.warm()
 
 	go func() {
 		select {
