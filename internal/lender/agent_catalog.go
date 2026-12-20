@@ -368,6 +368,18 @@ func (c *agentCatalog) get(ctx context.Context, refresh bool) ([]AgentDetection,
 	return c.dets, nil
 }
 
+// warm starts a detection pass in the background if none has run yet.
+func (c *agentCatalog) warm() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.dets == nil {
+		c.startLocked()
+	}
+}
+
 func (c *agentCatalog) startLocked() chan struct{} {
 	if c.running != nil {
 		return c.running

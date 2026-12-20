@@ -36,10 +36,13 @@ var ErrDaemonNotRunning = errors.New("lender daemon is not running (start it wit
 
 // Control operations.
 const (
-	OpPair       = "pair"
-	OpRevoke     = "revoke"
-	OpRevokePeer = "revoke_peer"
-	OpStatus     = "status"
+	OpPair = "pair"
+	// OpPairReverse returns a short-lived invite that a lender this machine
+	// joins redeems to pair back; it leaves the OpPair invite valid.
+	OpPairReverse = "pair_reverse"
+	OpRevoke      = "revoke"
+	OpRevokePeer  = "revoke_peer"
+	OpStatus      = "status"
 	// OpAgents re-detects the lendable agents and returns them (doctor).
 	OpAgents = "agents"
 	// OpWatchApprovals holds the connection open and streams NDJSON

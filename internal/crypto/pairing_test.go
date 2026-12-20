@@ -147,3 +147,51 @@ func TestPairingManager_ConcurrentSingleUse(t *testing.T) {
 		t.Fatalf("concurrent successes = %d, want exactly 1", got)
 	}
 }
+
+func TestPairingManager_ReverseCodeLeavesInviteValid(t *testing.T) {
+	t.Parallel()
+
+	mgr := NewPairingManager()
+	invite, _, err := mgr.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reverse, expires, err := mgr.GenerateReverse()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reverse == invite {
+		t.Fatal("reverse code equals the invite code")
+	}
+	if left := time.Until(expires); left > ReversePairingTTL || left <= 0 {
+		t.Fatalf("reverse code expires in %v", left)
+	}
+	if err := mgr.Verify("192.0.2.1", reverse); err != nil {
+		t.Fatalf("reverse code: %v", err)
+	}
+	if err := mgr.Verify("192.0.2.1", reverse); err == nil {
+		t.Fatal("reverse code worked twice")
+	}
+	if err := mgr.Verify("192.0.2.2", invite); err != nil {
+		t.Fatalf("invite after a reverse pairing: %v", err)
+	}
+}
+
+func TestPairingManager_ReverseCodeAloneAndBurn(t *testing.T) {
+	t.Parallel()
+
+	mgr := NewPairingManager(WithMaxPairingAttempts(2))
+	reverse, _, err := mgr.GenerateReverse()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Verify("192.0.2.1", "AAAA-AAAA"); !errors.Is(err, ErrPairingCodeInvalid) {
+		t.Fatalf("wrong code = %v", err)
+	}
+	if err := mgr.Verify("192.0.2.2", "AAAA-AAAB"); !errors.Is(err, ErrPairingCodeBurned) {
+		t.Fatalf("second wrong code = %v", err)
+	}
+	if err := mgr.Verify("192.0.2.3", reverse); !errors.Is(err, ErrNoActivePairingCode) {
+		t.Fatalf("burned reverse code = %v", err)
+	}
+}

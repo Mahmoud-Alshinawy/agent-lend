@@ -151,8 +151,8 @@ func (d *Daemon) handleControl(ctx context.Context, req ControlRequest) ControlR
 			return ControlResponse{Error: err.Error()}
 		}
 		return ControlResponse{}
-	case OpPair:
-		info, err := d.pairInfo(ctx)
+	case OpPair, OpPairReverse:
+		info, err := d.pairInfo(ctx, req.Op == OpPairReverse)
 		if err != nil {
 			return ControlResponse{Error: err.Error()}
 		}
@@ -189,8 +189,12 @@ func (d *Daemon) handleControl(ctx context.Context, req ControlRequest) ControlR
 	return ControlResponse{Error: fmt.Sprintf("unknown operation %q", req.Op)}
 }
 
-func (d *Daemon) pairInfo(ctx context.Context) (PairInfo, error) {
-	code, expires, err := d.GeneratePairingCode()
+func (d *Daemon) pairInfo(ctx context.Context, reverse bool) (PairInfo, error) {
+	generate := d.GeneratePairingCode
+	if reverse {
+		generate = d.GenerateReversePairingCode
+	}
+	code, expires, err := generate()
 	if err != nil {
 		return PairInfo{}, err
 	}

@@ -78,6 +78,19 @@ type PairRequest struct {
 	PeerName  string       `json:"peer_name"`
 	PeerSPKI  string       `json:"peer_spki,omitempty"`
 	Endpoints EndpointInfo `json:"endpoints,omitempty"`
+	// Reverse, when set, is an invite to the joiner's own lender daemon. The
+	// lender redeems it right away so both machines can borrow from each
+	// other after one pairing.
+	Reverse *ReverseInvite `json:"reverse,omitempty"`
+}
+
+// ReverseInvite is a joiner's single-use invite for its own lender daemon.
+type ReverseInvite struct {
+	Code      string `json:"code"`
+	Name      string `json:"name,omitempty"`
+	LAN       string `json:"lan,omitempty"`
+	Tailscale string `json:"tailscale,omitempty"`
+	SPKIPin   string `json:"spki_pin"`
 }
 
 // PairResponse returns pairing acceptance and the newly minted 256-bit bearer token.
@@ -88,6 +101,9 @@ type PairResponse struct {
 	PeerName  string       `json:"peer_name,omitempty"`
 	Token     string       `json:"token,omitempty"`
 	Endpoints EndpointInfo `json:"endpoints,omitempty"`
+	// ReversePaired reports that the lender also paired with the joiner's
+	// daemon through PairRequest.Reverse, so it can borrow back.
+	ReversePaired bool `json:"reverse_paired,omitempty"`
 }
 
 // AuthRequest authenticates a previously paired borrower over a new TLS session.

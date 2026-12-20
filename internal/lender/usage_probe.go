@@ -16,7 +16,9 @@ const (
 	claudeUsageUserAgent  = "claude-code/2.1.345"
 	usageProbeCooldown    = 60 * time.Second
 	usageProbeTimeout     = 4 * time.Second
-	maxUsageProbeBody     = 64 << 10
+	// catalogUsageWait caps how long agents.list waits on live usage probes.
+	catalogUsageWait  = 2 * time.Second
+	maxUsageProbeBody = 64 << 10
 )
 
 // ObserveExternal records a fresh lender account usage reading obtained out of
@@ -215,6 +217,12 @@ func (d *Daemon) refreshCatalogUsage(ctx context.Context, list []AgentAvailabili
 	if d == nil || d.proxy == nil || !d.proxy.liveProbes || d.quota == nil {
 		return
 	}
+	// Probes outlive this request: a borrower should get the agent list
+	// quickly, and a slow provider reading lands in the next list instead.
+	base := context.Background()
+	if d.agentCatalog != nil && d.agentCatalog.base != nil {
+		base = d.agentCatalog.base
+	}
 	var wg sync.WaitGroup
 	for _, a := range list {
 		if !a.Available {
@@ -231,8 +239,19 @@ func (d *Daemon) refreshCatalogUsage(ctx context.Context, list []AgentAvailabili
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			d.proxy.probeAccountUsage(ctx, agent)
+			d.proxy.probeAccountUsage(base, agent)
 		}()
 	}
-	wg.Wait()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	wait := time.NewTimer(catalogUsageWait)
+	defer wait.Stop()
+	select {
+	case <-done:
+	case <-wait.C:
+	case <-ctx.Done():
+	}
 }

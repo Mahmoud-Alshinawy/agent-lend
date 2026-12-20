@@ -651,6 +651,88 @@ func TestAPI_ReleaseWithLenderOffline(t *testing.T) {
 	}
 }
 
+// One invite pairs both ways when the joiner lends too: the inviter redeems
+// the joiner's reverse invite and can borrow from it without a second invite.
+func TestAPI_JoinPairsBothWays(t *testing.T) {
+	t.Parallel()
+	inviter, joiner := newHarness(t), newHarness(t)
+	inviterDaemon := startAPILender(t, inviter, approveAll{})
+	startAPILender(t, joiner, approveAll{})
+
+	// The joiner's own invite, sent before it joins, must survive the reverse pairing.
+	var own struct {
+		InviteToken string `json:"invite_token"`
+	}
+	joiner.apiJSON(t, &own, "api", "invite")
+
+	var inv struct {
+		InviteToken string `json:"invite_token"`
+	}
+	inviter.apiJSON(t, &inv, "api", "invite")
+	var joined struct {
+		Peer   map[string]any `json:"peer"`
+		Mutual bool           `json:"mutual"`
+	}
+	joiner.apiJSONInput(t, inv.InviteToken+"\n", &joined, "api", "join", "--invite", "-", "--host", inviterDaemon.Addr())
+	if !joined.Mutual || joined.Peer["role"] != "lender" {
+		t.Fatalf("join = %+v", joined)
+	}
+
+	roles := func(h *harness) map[config.PeerRole]int {
+		st, err := config.LoadPeers(h.paths.PeersPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := map[config.PeerRole]int{}
+		for _, p := range st.Peers {
+			n[p.Role]++
+		}
+		return n
+	}
+	if got := roles(inviter); got[config.RoleBorrower] != 1 || got[config.RoleLender] != 1 {
+		t.Errorf("inviter peers = %v, want one borrower and one lender", got)
+	}
+	if got := roles(joiner); got[config.RoleBorrower] != 1 || got[config.RoleLender] != 1 {
+		t.Errorf("joiner peers = %v, want one borrower and one lender", got)
+	}
+	// Both records for the other machine carry one name, so it shows as a
+	// single friend rather than two.
+	for _, h := range []*harness{inviter, joiner} {
+		st, err := config.LoadPeers(h.paths.PeersPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := map[string]bool{}
+		for _, p := range st.Peers {
+			names[p.Name] = true
+		}
+		if len(names) != 1 {
+			t.Errorf("peer names = %v, want one name for both roles", names)
+		}
+	}
+
+	// The inviter can now reach the joiner as a lender.
+	var probe struct {
+		Peers []struct {
+			Online bool `json:"online"`
+		} `json:"peers"`
+	}
+	inviter.apiJSON(t, &probe, "api", "peers", "probe")
+	if len(probe.Peers) != 1 || !probe.Peers[0].Online {
+		t.Errorf("inviter probe = %+v", probe)
+	}
+
+	// The joiner's earlier invite still works for someone else.
+	third := newHarness(t)
+	var third_ struct {
+		Peer map[string]any `json:"peer"`
+	}
+	third.apiJSONInput(t, own.InviteToken+"\n", &third_, "api", "join", "--invite", "-")
+	if third_.Peer["role"] != "lender" {
+		t.Errorf("third join = %+v", third_)
+	}
+}
+
 func TestAPI_ServiceStartStop(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)

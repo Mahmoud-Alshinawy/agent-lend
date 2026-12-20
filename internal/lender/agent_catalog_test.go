@@ -504,3 +504,25 @@ func TestCatalogDoesNotRunDisabledAgents(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentCatalog_WarmServesFirstRequestFromCache(t *testing.T) {
+	var calls atomic.Int32
+	c := newAgentCatalog(context.Background(), func(context.Context) []AgentDetection {
+		calls.Add(1)
+		return []AgentDetection{{}}
+	})
+	c.warm()
+	c.warm() // a second warm while detecting or after must not re-run detection
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := c.get(ctx, false); err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	c.warm()
+	if _, err := c.get(ctx, false); err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("detection ran %d times, want 1", n)
+	}
+}

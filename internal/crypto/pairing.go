@@ -76,6 +76,12 @@ type PairingManager struct {
 	expiresAt   time.Time
 	failedTotal int
 
+	// reverseCode is a second, short-lived code handed to a lender this
+	// machine is joining, so it can pair back. It lives apart from
+	// activeCode so it never cancels an invite the user already sent.
+	reverseCode    string
+	reverseExpires time.Time
+
 	limiters map[string]*ipLimiterEntry
 }
 
@@ -114,6 +120,26 @@ func (m *PairingManager) Generate() (code string, expiresAt time.Time, err error
 	return raw[:4] + "-" + raw[4:], m.expiresAt, nil
 }
 
+// ReversePairingTTL bounds a reverse code: the lender redeems it during the
+// join that carried it, or never.
+const ReversePairingTTL = time.Minute
+
+// GenerateReverse creates a single-use reverse code (see reverseCode) that
+// expires after ReversePairingTTL. It leaves the active invite code alone.
+func (m *PairingManager) GenerateReverse() (code string, expiresAt time.Time, err error) {
+	raw, err := generateCrockfordCode(pairingCodeLength)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.reverseCode = raw
+	m.reverseExpires = m.now().Add(ReversePairingTTL)
+	return raw[:4] + "-" + raw[4:], m.reverseExpires, nil
+}
+
 // Revoke invalidates any active pairing code.
 func (m *PairingManager) Revoke() {
 	m.mu.Lock()
@@ -135,16 +161,25 @@ func (m *PairingManager) Verify(remoteIP, candidate string) error {
 		return ErrRateLimited
 	}
 
-	if m.activeCode == "" {
-		return ErrNoActivePairingCode
+	reverseLive := m.reverseCode != "" && now.Before(m.reverseExpires)
+	if !reverseLive {
+		m.reverseCode, m.reverseExpires = "", time.Time{}
 	}
-	if !now.Before(m.expiresAt) {
+	primaryLive := m.activeCode != "" && now.Before(m.expiresAt)
+	if !primaryLive && !reverseLive {
+		if m.activeCode == "" {
+			return ErrNoActivePairingCode
+		}
 		m.clearActiveLocked()
 		return ErrPairingCodeExpired
 	}
 
 	norm := normalizePairingCode(candidate)
-	if len(norm) == len(m.activeCode) && subtle.ConstantTimeCompare([]byte(norm), []byte(m.activeCode)) == 1 {
+	if reverseLive && codesEqual(norm, m.reverseCode) {
+		m.reverseCode, m.reverseExpires = "", time.Time{}
+		return nil
+	}
+	if primaryLive && codesEqual(norm, m.activeCode) {
 		m.clearActiveLocked()
 		return nil
 	}
@@ -152,9 +187,14 @@ func (m *PairingManager) Verify(remoteIP, candidate string) error {
 	m.failedTotal++
 	if m.failedTotal >= m.maxAttempts {
 		m.clearActiveLocked()
+		m.reverseCode, m.reverseExpires = "", time.Time{}
 		return ErrPairingCodeBurned
 	}
 	return ErrPairingCodeInvalid
+}
+
+func codesEqual(candidate, code string) bool {
+	return len(candidate) == len(code) && subtle.ConstantTimeCompare([]byte(candidate), []byte(code)) == 1
 }
 
 func (m *PairingManager) clearActiveLocked() {

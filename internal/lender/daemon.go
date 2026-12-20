@@ -301,6 +301,10 @@ func (d *Daemon) Start(ctx context.Context) error {
 
 	go d.acceptLoop()
 	go d.timerLoop()
+	// Detect lendable agents now so a borrower's first agents.list (often
+	// right after pairing) is answered from cache instead of waiting on a
+	// cold detection pass.
+	d.agentCatalog.warm()
 
 	go func() {
 		select {
@@ -335,6 +339,12 @@ func (d *Daemon) Quota() *QuotaEngine {
 // GeneratePairingCode generates a fresh single-use pairing code for a borrower to redeem.
 func (d *Daemon) GeneratePairingCode() (string, time.Time, error) {
 	return d.pairing.Generate()
+}
+
+// GenerateReversePairingCode generates a short-lived code for a lender this
+// machine is joining to pair back with, without replacing the active invite.
+func (d *Daemon) GenerateReversePairingCode() (string, time.Time, error) {
+	return d.pairing.GenerateReverse()
 }
 
 // RevokeLease permanently revokes leaseID, immediately cutting off MCP tools, tearing down

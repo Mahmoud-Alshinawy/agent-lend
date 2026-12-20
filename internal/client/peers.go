@@ -18,26 +18,43 @@ import (
 // handshakeTimeout bounds the pair or auth exchange after connecting.
 const handshakeTimeout = 15 * time.Second
 
+// reversePairTimeout is the extra time a joiner waits while the lender pairs
+// back with it (see JoinMutual). It exceeds the lender's own budget.
+const reversePairTimeout = 20 * time.Second
+
 // Join pairs with a lender using a single-use code and returns the lender
 // record to store in peers.json. alias overrides the lender's advertised
 // name; myName is how this borrower appears in the lender's approval dialogs.
 func Join(ctx context.Context, ep Endpoints, code, myName, alias string, opts DialOptions) (config.Peer, error) {
+	peer, _, err := JoinMutual(ctx, ep, code, myName, alias, nil, opts)
+	return peer, err
+}
+
+// JoinMutual is Join that also hands the lender reverse, an invite to this
+// machine's own daemon. reversePaired reports whether the lender redeemed it,
+// so each machine can now borrow from the other.
+func JoinMutual(ctx context.Context, ep Endpoints, code, myName, alias string, reverse *protocol.ReverseInvite, opts DialOptions) (peer config.Peer, reversePaired bool, err error) {
 	pin, err := crypto.NormalizeSPKIFingerprint(ep.SPKIPin)
 	if err != nil {
-		return config.Peer{}, err
+		return config.Peer{}, false, err
 	}
 	ep.SPKIPin = pin
 	c, err := Dial(ctx, ep, opts)
 	if err != nil {
-		return config.Peer{}, err
+		return config.Peer{}, false, err
 	}
 	defer func() { _ = c.Close() }()
 
-	pairCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	timeout := handshakeTimeout
+	if reverse != nil {
+		// The lender dials back and pairs with this machine before answering.
+		timeout += reversePairTimeout
+	}
+	pairCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	resp, err := c.Pair(pairCtx, strings.TrimSpace(code), myName)
+	resp, err := c.Pair(pairCtx, strings.TrimSpace(code), myName, reverse)
 	if err != nil {
-		return config.Peer{}, err
+		return config.Peer{}, false, err
 	}
 	name := strings.TrimSpace(stripControls(alias))
 	if name == "" {
@@ -54,7 +71,7 @@ func Join(ctx context.Context, ep Endpoints, code, myName, alias string, opts Di
 		SPKIPin:   pin,
 		Token:     resp.Token,
 		AddedAt:   time.Now().UTC(),
-	}, nil
+	}, resp.ReversePaired, nil
 }
 
 // Connect dials a paired lender and authenticates with the stored token.

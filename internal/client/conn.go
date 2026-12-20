@@ -304,8 +304,8 @@ func (c *Conn) call(ctx context.Context, t protocol.MessageType, payload any) (p
 
 // Pair redeems a single-use pairing code. It must be the first request on a
 // fresh connection. The returned token is the borrower's bearer credential.
-func (c *Conn) Pair(ctx context.Context, code, myName string) (protocol.PairResponse, error) {
-	env, err := c.call(ctx, protocol.MsgPairRequest, protocol.PairRequest{Code: code, PeerName: myName})
+func (c *Conn) Pair(ctx context.Context, code, myName string, reverse *protocol.ReverseInvite) (protocol.PairResponse, error) {
+	env, err := c.call(ctx, protocol.MsgPairRequest, protocol.PairRequest{Code: code, PeerName: myName, Reverse: reverse})
 	if err != nil {
 		return protocol.PairResponse{}, err
 	}

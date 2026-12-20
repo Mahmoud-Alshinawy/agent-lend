@@ -32,7 +32,10 @@ import (
 // {"error":"..."} with a non-zero exit status, and never prompts.
 
 const (
-	apiProbeTimeout   = 5 * time.Second
+	apiProbeTimeout = 5 * time.Second
+	// apiAgentsTimeout bounds agents.list once connected; a lender's first
+	// list after starting runs agent detection, which can take a while.
+	apiAgentsTimeout  = 25 * time.Second
 	apiDaemonWait     = 10 * time.Second
 	apiStatusProbeTTL = 2 * time.Second
 )
@@ -277,12 +280,15 @@ func (a *app) daemonInfo(ctx context.Context, paths config.Paths) apiDaemonInfo 
 }
 
 type apiProbeResult struct {
-	PeerID    string                   `json:"peer_id"`
-	Name      string                   `json:"name"`
-	Online    bool                     `json:"online"`
-	LatencyMS int64                    `json:"latency_ms"`
-	Error     string                   `json:"error"`
-	Agents    []protocol.LendableAgent `json:"agents"`
+	PeerID    string `json:"peer_id"`
+	Name      string `json:"name"`
+	Online    bool   `json:"online"`
+	LatencyMS int64  `json:"latency_ms"`
+	Error     string `json:"error"`
+	// AgentsError is set when the lender answered but its agent list
+	// failed, so an empty Agents does not mean "nothing to lend".
+	AgentsError bool                     `json:"agents_error,omitempty"`
+	Agents      []protocol.LendableAgent `json:"agents"`
 }
 
 func apiPeersProbe(ctx context.Context, a *app, args []string) error {
@@ -331,10 +337,10 @@ func apiPeersProbe(ctx context.Context, a *app, args []string) error {
 
 func probeLender(ctx context.Context, p config.Peer, opts client.DialOptions) apiProbeResult {
 	res := apiProbeResult{PeerID: p.ID, Name: p.Name, Agents: []protocol.LendableAgent{}}
-	ctx, cancel := context.WithTimeout(ctx, apiProbeTimeout)
-	defer cancel()
+	dialCtx, cancelDial := context.WithTimeout(ctx, apiProbeTimeout)
+	defer cancelDial()
 	start := time.Now()
-	conn, err := client.Connect(ctx, p, opts)
+	conn, err := client.Connect(dialCtx, p, opts)
 	if err != nil {
 		res.Error = err.Error()
 		return res
@@ -342,9 +348,14 @@ func probeLender(ctx context.Context, p config.Peer, opts client.DialOptions) ap
 	defer func() { _ = conn.Close() }()
 	res.Online = true
 	res.LatencyMS = time.Since(start).Milliseconds()
-	agents, err := conn.LendableAgents(ctx)
+	listCtx, cancelList := context.WithTimeout(ctx, apiAgentsTimeout)
+	defer cancelList()
+	agents, err := conn.LendableAgents(listCtx)
 	if err != nil {
-		res.Error = err.Error()
+		// Reachable but the list failed: say so instead of looking like a
+		// lender with nothing to lend.
+		res.Error = "could not load agents: " + err.Error()
+		res.AgentsError = true
 		return res
 	}
 	if agents != nil {
@@ -431,11 +442,11 @@ func apiJoin(ctx context.Context, a *app, stdin io.Reader, args []string) error 
 	case ep.SPKIPin == "":
 		return usagef("join needs --invite or --pin")
 	}
-	peer, err := a.joinLender(ctx, ep, pairCode, *alias, *as)
+	peer, mutual, err := a.joinLender(ctx, ep, pairCode, *alias, *as)
 	if err != nil {
 		return err
 	}
-	return writeJSON(a.out, map[string]any{"peer": sanitizePeer(peer)})
+	return writeJSON(a.out, map[string]any{"peer": sanitizePeer(peer), "mutual": mutual})
 }
 
 func apiPeerTrust(a *app, args []string) error {

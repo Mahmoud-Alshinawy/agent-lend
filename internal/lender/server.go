@@ -14,7 +14,9 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
 	"github.com/agent-lend/agent-lend/internal/apiproxy"
+	"github.com/agent-lend/agent-lend/internal/client"
 	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/crypto"
 	"github.com/agent-lend/agent-lend/internal/platform"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 	"github.com/hashicorp/yamux"
@@ -219,12 +221,68 @@ func (d *Daemon) handlePairRequest(remoteAddr string, codec *protocol.ControlCod
 		return
 	}
 
+	reversePaired := false
+	if req.Reverse != nil {
+		reversePaired = d.pairBack(*req.Reverse)
+	}
+
 	_ = codec.WriteMessage(protocol.MsgPairResponse, env.ID, protocol.PairResponse{
-		Accepted: true,
-		PeerID:   peer.ID,
-		PeerName: d.cfg.DisplayName,
-		Token:    plaintext,
+		Accepted:      true,
+		PeerID:        peer.ID,
+		PeerName:      d.cfg.DisplayName,
+		Token:         plaintext,
+		ReversePaired: reversePaired,
 	})
+}
+
+// reversePairBudget bounds pairBack; the joiner waits a little longer.
+const reversePairBudget = 15 * time.Second
+
+// pairBack redeems a joiner's invite to its own daemon, so this machine can
+// borrow from the friend that just paired with it. It reports whether this
+// machine now has that friend as a lender. Failures only cost the reverse
+// direction: the friend can still send a separate invite.
+func (d *Daemon) pairBack(inv protocol.ReverseInvite) bool {
+	pin, err := crypto.NormalizeSPKIFingerprint(inv.SPKIPin)
+	if err != nil || strings.TrimSpace(inv.Code) == "" || (inv.LAN == "" && inv.Tailscale == "") {
+		return false
+	}
+	if d.hasLenderPin(pin) {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), reversePairBudget)
+	defer cancel()
+	ep := client.Endpoints{LAN: inv.LAN, Tailscale: inv.Tailscale, SPKIPin: pin}
+	lenderPeer, err := client.Join(ctx, ep, inv.Code, d.cfg.DisplayName, inv.Name, client.DialOptions{})
+	if err != nil {
+		d.logf("pairing back with %q failed: %v", inv.Name, err)
+		return false
+	}
+	if err := d.upsertPeer(func(*config.PeerStore) (config.Peer, bool) { return lenderPeer, true }); err != nil {
+		d.logf("saving %q as a lender failed: %v", inv.Name, err)
+		return false
+	}
+	return true
+}
+
+// hasLenderPin reports whether an active lender with this certificate pin is
+// already paired.
+func (d *Daemon) hasLenderPin(pin string) bool {
+	d.peersMu.RLock()
+	defer d.peersMu.RUnlock()
+	store := d.peers
+	if fresh, err := config.LoadPeers(d.paths.PeersPath()); err == nil {
+		store = fresh
+	}
+	for _, p := range store.Peers {
+		if p.Role != config.RoleLender || p.Revoked {
+			continue
+		}
+		if got, err := crypto.NormalizeSPKIFingerprint(p.SPKIPin); err == nil && got == pin {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *Daemon) handleAuthRequest(codec *protocol.ControlCodec, env protocol.Envelope) (config.Peer, bool) {

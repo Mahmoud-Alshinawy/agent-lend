@@ -106,38 +106,54 @@ func cmdJoin(ctx context.Context, a *app, args []string) error {
 	if *alias == "" {
 		*alias = payload.Name
 	}
-	peer, err := a.joinLender(ctx, client.Endpoints{LAN: *lan, Tailscale: *ts, SPKIPin: *pin}, payload.Code, *alias, *as)
+	peer, mutual, err := a.joinLender(ctx, client.Endpoints{LAN: *lan, Tailscale: *ts, SPKIPin: *pin}, payload.Code, *alias, *as)
 	if err != nil {
 		return err
+	}
+	if mutual {
+		fmt.Fprintf(a.out, "Paired with %s both ways: each of you can now borrow from the other. Start a session with `agent-lend use`.\n", peer.Name)
+		return nil
 	}
 	fmt.Fprintf(a.out, "Paired with %s. Start a session with `agent-lend use`.\n", peer.Name)
 	return nil
 }
 
 // joinLender redeems a pairing code, saves the lender and initializes
-// borrower.json so new borrowers never have to run `init`.
-func (a *app) joinLender(ctx context.Context, ep client.Endpoints, code, alias, as string) (config.Peer, error) {
+// borrower.json so new borrowers never have to run `init`. When this machine
+// lends too, the lender is handed an invite back, so one pairing lets both
+// machines borrow from each other; mutual reports whether that worked.
+func (a *app) joinLender(ctx context.Context, ep client.Endpoints, code, alias, as string) (peer config.Peer, mutual bool, err error) {
 	paths, err := a.resolvePaths()
 	if err != nil {
-		return config.Peer{}, err
+		return config.Peer{}, false, err
 	}
 	bcfg, err := loadBorrower(paths)
 	if err != nil {
-		return config.Peer{}, err
+		return config.Peer{}, false, err
 	}
 	myName := firstNonEmpty(as, bcfg.DisplayName)
 	if myName == "" {
 		myName, _ = os.Hostname()
 	}
-	peer, err := client.Join(ctx, ep, code, myName, alias, a.dialOptions(bcfg))
+	reverse := reverseInvite(ctx, paths, myName)
+	if reverse != nil {
+		// Use one name for both directions so the other machine shows this
+		// one as a single friend, not a borrower and a lender with
+		// different names.
+		if as != "" {
+			reverse.Name = as
+		}
+		myName = reverse.Name
+	}
+	peer, mutual, err = client.JoinMutual(ctx, ep, code, myName, alias, reverse, a.dialOptions(bcfg))
 	if err != nil {
 		if reason, ok := strings.CutPrefix(err.Error(), "pairing rejected: "); ok {
-			return config.Peer{}, fmt.Errorf("the lender refused this invite (%s); each invite works once, so ask the lender for a new one", reason)
+			return config.Peer{}, false, fmt.Errorf("the lender refused this invite (%s); each invite works once, so ask the lender for a new one", reason)
 		}
-		return config.Peer{}, err
+		return config.Peer{}, false, err
 	}
 	if err := client.SaveLender(paths.PeersPath(), peer); err != nil {
-		return config.Peer{}, err
+		return config.Peer{}, false, err
 	}
 	changed := false
 	if bcfg.DisplayName == "" && myName != "" {
@@ -153,10 +169,29 @@ func (a *app) joinLender(ctx context.Context, ep client.Endpoints, code, alias, 
 	}
 	if changed {
 		if err := config.SaveBorrowerConfig(paths.BorrowerConfigPath(), bcfg); err != nil {
-			return config.Peer{}, err
+			return config.Peer{}, false, err
 		}
 	}
-	return peer, nil
+	return peer, mutual, nil
+}
+
+// reverseInvite asks this machine's running lender daemon for a fresh
+// invite to hand the lender being joined. It returns nil when this machine
+// does not lend (no daemon, or no address a friend could dial).
+func reverseInvite(ctx context.Context, paths config.Paths, myName string) *protocol.ReverseInvite {
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	resp, err := service.Call(cctx, paths, service.ControlRequest{Op: service.OpPairReverse})
+	if err != nil || resp.Pair == nil || (resp.Pair.LAN == "" && resp.Pair.Tailscale == "") {
+		return nil
+	}
+	return &protocol.ReverseInvite{
+		Code:      resp.Pair.Code,
+		Name:      firstNonEmpty(resp.Pair.Name, myName),
+		LAN:       resp.Pair.LAN,
+		Tailscale: resp.Pair.Tailscale,
+		SPKIPin:   resp.Pair.SPKIPin,
+	}
 }
 
 func (a *app) dialOptions(b config.BorrowerConfig) client.DialOptions {
