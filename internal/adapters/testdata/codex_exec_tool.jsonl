@@ -1,7 +1,0 @@
-{"type":"thread.started","thread_id":"01a26677-2ca8-7202-bce4-0e6833892869"}
-{"type":"turn.started"}
-{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"I’ll read `README.md` with the remote file tool."}}
-{"type":"item.started","item":{"id":"item_1","type":"mcp_tool_call","server":"remote","tool":"read_file","arguments":{"path":"README.md"},"result":null,"error":null,"status":"in_progress"}}
-{"type":"item.completed","item":{"id":"item_1","type":"mcp_tool_call","server":"remote","tool":"read_file","arguments":{"path":"README.md"},"result":{"content":[{"type":"text","text":"hello from README"}],"structured_content":null},"error":null,"status":"completed"}}
-{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"hello from README"}}
-{"type":"turn.completed","usage":{"input_tokens":20982,"cached_input_tokens":10368,"cache_write_input_tokens":0,"output_tokens":48,"reasoning_output_tokens":0}}
