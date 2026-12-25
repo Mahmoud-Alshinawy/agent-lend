@@ -296,7 +296,23 @@ func (c *Conn) call(ctx context.Context, t protocol.MessageType, payload any) (p
 		return protocol.Envelope{}, err
 	}
 	if err := c.codec.WriteMessage(t, id, payload); err != nil {
+		// A lender that answers and hangs up at once (pairing does) can end
+		// the session before the write returns. The answer still counts:
+		// dropping it would report a pairing that worked as failed.
+		select {
+		case <-c.done:
+		case <-time.After(time.Second):
+		case <-ctx.Done():
+		}
 		c.forget(id)
+		select {
+		case env, ok := <-ch:
+			if ok {
+				ch <- env
+				return c.await(ctx, id, ch)
+			}
+		default:
+		}
 		return protocol.Envelope{}, err
 	}
 	return c.await(ctx, id, ch)
@@ -331,6 +347,9 @@ func (c *Conn) Authenticate(ctx context.Context, peerID, token string) (string, 
 		return "", err
 	}
 	if !resp.Authenticated {
+		if resp.Code == protocol.AuthCodeUnpaired {
+			return "", ErrUnpaired
+		}
 		return "", fmt.Errorf("authentication rejected: %s", resp.Reason)
 	}
 	return resp.LenderName, nil

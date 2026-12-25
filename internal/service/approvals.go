@@ -29,6 +29,9 @@ const (
 	ApprovalEventSubscribed = "subscribed"
 	ApprovalEventPending    = "pending"
 	ApprovalEventResolved   = "resolved"
+	// ApprovalEventPeersChanged says a friend paired with or removed this
+	// machine, so a UI should reload its peer list.
+	ApprovalEventPeersChanged = "peers_changed"
 )
 
 // InAppApprovalBackend names the approver backend that answered in-app.
@@ -112,6 +115,12 @@ type brokerPlatform struct {
 
 func (p brokerPlatform) RequestApproval(ctx context.Context, req platform.ApprovalRequest) (platform.ApprovalResult, error) {
 	return p.broker.RequestApproval(ctx, req)
+}
+
+func (b *approvalBroker) peersChanged() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.broadcastLocked(PendingApprovalEvent{Type: ApprovalEventPeersChanged})
 }
 
 // watcherCount reports how many in-app watchers are connected.

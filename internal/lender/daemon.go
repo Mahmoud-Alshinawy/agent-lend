@@ -99,6 +99,11 @@ type Daemon struct {
 	configPath    string
 	agentCatalog  *agentCatalog
 	catalogCancel context.CancelFunc
+
+	// Peer sync (peersync.go).
+	onPeersChanged func()
+	syncPeers      chan struct{}
+	pairBackMu     sync.Mutex
 }
 
 // NewDaemon initializes a lender Daemon from opts.
@@ -249,6 +254,7 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 	d.proxy = newAPIProxy(d, opts.ProxyTransport)
 	catalogCtx, catalogCancel := context.WithCancel(context.Background())
 	d.catalogCancel = catalogCancel
+	d.syncPeers = make(chan struct{}, 1)
 	d.agentCatalog = newAgentCatalog(catalogCtx, d.detectAgents)
 
 	return d, nil
@@ -363,6 +369,12 @@ func (d *Daemon) RevokeLease(leaseID, reason string) (LeaseRecord, error) {
 // RevokePeer marks peerID as revoked in peers.json, revokes all of its active
 // or paused leases, and disconnects any live sessions from that peer.
 func (d *Daemon) RevokePeer(peerID, reason string) error {
+	return d.revokePeer(peerID, reason, nil)
+}
+
+// revokePeer is RevokePeer, leaving the connection keep open so the borrower
+// that asked for it can still read the reply.
+func (d *Daemon) revokePeer(peerID, reason string, keep *peerConn) error {
 	if strings.TrimSpace(peerID) == "" {
 		return errors.New("peer id must not be empty")
 	}
@@ -397,7 +409,9 @@ func (d *Daemon) RevokePeer(peerID, reason string) error {
 	conns := append([]*peerConn(nil), d.peerClients[peerID]...)
 	d.mu.Unlock()
 	for _, pc := range conns {
-		pc.Close()
+		if pc != keep {
+			pc.Close()
+		}
 	}
 	return nil
 }

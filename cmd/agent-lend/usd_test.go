@@ -132,6 +132,7 @@ case "$OPENCODE_CONFIG_CONTENT" in *127.0.0.1*deepseek*|*deepseek*127.0.0.1*) ex
 	}
 	other := peer
 	other.ID, other.Name = "other", peer.ID
+	other.SPKIPin = "sha256:" + strings.Repeat("0", 64)
 	if err := client.SaveLender(path, other); err != nil {
 		t.Fatal(err)
 	}

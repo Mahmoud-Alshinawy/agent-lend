@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/agent-lend/agent-lend/internal/client"
 	"github.com/agent-lend/agent-lend/internal/config"
@@ -203,34 +204,55 @@ func cmdPeersRemove(ctx context.Context, a *app, args []string) error {
 		target = active[idx]
 	}
 
-	if err := removePeer(ctx, paths, target, *reason); err != nil {
+	bcfg, err := loadBorrower(paths)
+	if err != nil {
+		return err
+	}
+	notified, err := removePeer(ctx, paths, target, *reason, a.dialOptions(bcfg))
+	if err != nil {
 		return err
 	}
 	if target.Role == config.RoleBorrower {
 		fmt.Fprintf(a.out, "Removed borrower %s (access revoked).\n", sanitizeMenuText(target.Name))
 	} else {
 		fmt.Fprintf(a.out, "Unpaired lender %s.\n", sanitizeMenuText(target.Name))
+		if !notified {
+			fmt.Fprintln(a.out, "It could not be told yet; agent-lend will keep trying while the lender service runs here.")
+		}
 	}
 	return nil
 }
 
-// removePeer revokes a borrower (through the daemon when it runs, so its
-// leases end now) and then deletes it, or unpairs a lender and forgets its
-// leases. A deleted borrower's token no longer matches any peer, so it
-// cannot sign in again; pairing anew needs a fresh invite.
-func removePeer(ctx context.Context, paths config.Paths, target config.Peer, reason string) error {
+// removeNotifyTimeout bounds telling a lender it was removed; a lender that
+// does not answer in time is told later by the daemon.
+const removeNotifyTimeout = 6 * time.Second
+
+// removePeer ends one direction of a pairing on both machines. A borrower is
+// revoked (through the daemon when it runs, so its leases end now) and
+// deleted; its machine drops us when it next checks in. A lender is
+// forgotten here and told to forget this machine, now or once reachable;
+// notified reports which.
+func removePeer(ctx context.Context, paths config.Paths, target config.Peer, reason string, opts client.DialOptions) (notified bool, err error) {
 	if target.Role == config.RoleBorrower {
 		if err := revokeBorrower(ctx, paths, target, reason); err != nil {
-			return err
+			return false, err
 		}
 		fresh, err := loadPeersOrEmpty(paths.PeersPath())
 		if err != nil {
-			return err
+			return false, err
 		}
 		fresh.Remove(target.ID)
-		return config.SavePeers(paths.PeersPath(), fresh)
+		return false, config.SavePeers(paths.PeersPath(), fresh)
 	}
-	return unpairLender(paths, target)
+	if err := client.ForgetLender(paths, target.ID); err != nil {
+		return false, err
+	}
+	nctx, cancel := context.WithTimeout(ctx, removeNotifyTimeout)
+	defer cancel()
+	if client.NotifyUnpaired(nctx, target, opts) == nil {
+		return true, nil
+	}
+	return false, client.QueueUnpair(paths, target)
 }
 
 // revokeBorrower asks a running daemon to end a borrower's leases and drop
@@ -243,31 +265,6 @@ func revokeBorrower(ctx context.Context, paths config.Paths, target config.Peer,
 	})
 	if err != nil && !errors.Is(err, service.ErrDaemonNotRunning) {
 		return err
-	}
-	return nil
-}
-
-// unpairLender forgets a lender and the leases borrowed from it.
-func unpairLender(paths config.Paths, target config.Peer) error {
-	fresh, err := loadPeersOrEmpty(paths.PeersPath())
-	if err != nil {
-		return err
-	}
-	fresh.Remove(target.ID)
-	if err := config.SavePeers(paths.PeersPath(), fresh); err != nil {
-		return err
-	}
-	if bcfg, err := loadBorrower(paths); err == nil && strings.EqualFold(bcfg.DefaultPeer, target.Name) {
-		bcfg.DefaultPeer = ""
-		_ = config.SaveBorrowerConfig(paths.BorrowerConfigPath(), bcfg)
-	}
-	book := client.NewLeaseBook(paths.DataDir)
-	if leases, err := book.List(); err == nil {
-		for _, l := range leases {
-			if l.PeerID == target.ID {
-				_ = book.Remove(l.LeaseID)
-			}
-		}
 	}
 	return nil
 }

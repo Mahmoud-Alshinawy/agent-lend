@@ -104,6 +104,9 @@ type PairResponse struct {
 	// ReversePaired reports that the lender also paired with the joiner's
 	// daemon through PairRequest.Reverse, so it can borrow back.
 	ReversePaired bool `json:"reverse_paired,omitempty"`
+	// ReverseError says why pairing back failed. Lenders that predate
+	// PairRequest.Reverse send neither field.
+	ReverseError string `json:"reverse_error,omitempty"`
 }
 
 // AuthRequest authenticates a previously paired borrower over a new TLS session.
@@ -116,7 +119,9 @@ type AuthRequest struct {
 type AuthResponse struct {
 	Authenticated bool   `json:"authenticated"`
 	Reason        string `json:"reason,omitempty"`
-	LenderName    string `json:"lender_name,omitempty"`
+	// Code is AuthCodeUnpaired when the pairing no longer exists.
+	Code       string `json:"code,omitempty"`
+	LenderName string `json:"lender_name,omitempty"`
 }
 
 // LeaseRequest requests a quota lease from the lender.

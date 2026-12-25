@@ -123,6 +123,12 @@ func (p Paths) PeersPath() string {
 	return filepath.Join(p.ConfigDir, "peers.json")
 }
 
+// PendingUnpairPath returns the path to pending_unpair.json: lenders removed
+// here that have not been told yet. Like peers.json it holds bearer tokens.
+func (p Paths) PendingUnpairPath() string {
+	return filepath.Join(p.ConfigDir, "pending_unpair.json")
+}
+
 // LeasesPath returns the path to leases.json.
 func (p Paths) LeasesPath() string {
 	return filepath.Join(p.DataDir, "leases.json")

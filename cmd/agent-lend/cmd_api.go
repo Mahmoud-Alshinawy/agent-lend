@@ -90,7 +90,7 @@ func runAPI(ctx context.Context, a *app, stdin io.Reader, args []string) error {
 	case "join":
 		return apiJoin(ctx, a, stdin, rest)
 	case "peer":
-		op, r, err := two("trust|remove")
+		op, r, err := two("trust|remove|pair-back")
 		if err != nil {
 			return err
 		}
@@ -99,6 +99,8 @@ func runAPI(ctx context.Context, a *app, stdin io.Reader, args []string) error {
 			return apiPeerTrust(a, r)
 		case "remove":
 			return apiPeerRemove(ctx, a, r)
+		case "pair-back":
+			return apiPeerPairBack(ctx, a, r)
 		}
 		return usagef("unknown api peer subcommand %q", op)
 	case "config":
@@ -280,9 +282,12 @@ func (a *app) daemonInfo(ctx context.Context, paths config.Paths) apiDaemonInfo 
 }
 
 type apiProbeResult struct {
-	PeerID    string `json:"peer_id"`
-	Name      string `json:"name"`
-	Online    bool   `json:"online"`
+	PeerID string `json:"peer_id"`
+	Name   string `json:"name"`
+	Online bool   `json:"online"`
+	// Removed is set when the lender unpaired this machine; its record has
+	// been dropped here too.
+	Removed   bool   `json:"removed,omitempty"`
 	LatencyMS int64  `json:"latency_ms"`
 	Error     string `json:"error"`
 	// AgentsError is set when the lender answered but its agent list
@@ -332,6 +337,13 @@ func apiPeersProbe(ctx context.Context, a *app, args []string) error {
 		}()
 	}
 	wg.Wait()
+	for _, r := range results {
+		if r.Removed {
+			if err := client.ForgetLender(paths, r.PeerID); err != nil {
+				return err
+			}
+		}
+	}
 	return writeJSON(a.out, map[string]any{"peers": results})
 }
 
@@ -343,6 +355,7 @@ func probeLender(ctx context.Context, p config.Peer, opts client.DialOptions) ap
 	conn, err := client.Connect(dialCtx, p, opts)
 	if err != nil {
 		res.Error = err.Error()
+		res.Removed = errors.Is(err, client.ErrUnpaired)
 		return res
 	}
 	defer func() { _ = conn.Close() }()
@@ -442,11 +455,67 @@ func apiJoin(ctx context.Context, a *app, stdin io.Reader, args []string) error 
 	case ep.SPKIPin == "":
 		return usagef("join needs --invite or --pin")
 	}
-	peer, mutual, err := a.joinLender(ctx, ep, pairCode, *alias, *as)
+	peer, reverseErr, err := a.joinLender(ctx, ep, pairCode, *alias, *as)
 	if err != nil {
 		return err
 	}
-	return writeJSON(a.out, map[string]any{"peer": sanitizePeer(peer), "mutual": mutual})
+	return writeJSON(a.out, pairResult(peer, reverseErr))
+}
+
+// pairResult reports a pairing and, when only one direction works, why:
+// mutual_code is not_lending, friend_outdated or failed.
+func pairResult(peer config.Peer, reverseErr error) map[string]any {
+	out := map[string]any{"peer": sanitizePeer(peer), "mutual": reverseErr == nil}
+	if reverseErr != nil {
+		code := "failed"
+		switch {
+		case errors.Is(reverseErr, errNotLending):
+			code = "not_lending"
+		case errors.Is(reverseErr, client.ErrUnsupported):
+			code = "friend_outdated"
+		}
+		out["mutual_code"], out["mutual_error"] = code, reverseErr.Error()
+	}
+	return out
+}
+
+// apiPeerPairBack finishes a pairing that only lets this machine borrow, by
+// handing the lender an invite to this machine's own daemon.
+func apiPeerPairBack(ctx context.Context, a *app, args []string) error {
+	fs := a.flags("api peer pair-back", "")
+	id := fs.String("peer", "", "lender peer ID")
+	if err := parseNoArgs(fs, args); err != nil {
+		return err
+	}
+	if *id == "" {
+		return usagef("--peer is required")
+	}
+	paths, err := a.resolvePaths()
+	if err != nil {
+		return err
+	}
+	bcfg, err := loadBorrower(paths)
+	if err != nil {
+		return err
+	}
+	peer, err := client.FindLenderByID(paths.PeersPath(), *id)
+	if err != nil {
+		return err
+	}
+	myName := bcfg.DisplayName
+	if myName == "" {
+		myName, _ = os.Hostname()
+	}
+	inv := reverseInvite(ctx, paths, myName)
+	if inv == nil {
+		return writeJSON(a.out, pairResult(peer, errNotLending))
+	}
+	conn, err := client.Connect(ctx, peer, a.dialOptions(bcfg))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	return writeJSON(a.out, pairResult(peer, conn.PairReverse(ctx, *inv)))
 }
 
 func apiPeerTrust(a *app, args []string) error {
@@ -520,10 +589,15 @@ func apiPeerRemove(ctx context.Context, a *app, args []string) error {
 	if !ok {
 		return fmt.Errorf("no paired peer with ID %q", *id)
 	}
-	if err := removePeer(ctx, paths, target, *reason); err != nil {
+	bcfg, err := loadBorrower(paths)
+	if err != nil {
 		return err
 	}
-	return writeJSON(a.out, map[string]bool{"removed": true})
+	notified, err := removePeer(ctx, paths, target, *reason, a.dialOptions(bcfg))
+	if err != nil {
+		return err
+	}
+	return writeJSON(a.out, map[string]bool{"removed": true, "friend_notified": notified})
 }
 
 func apiConfigSet(a *app, args []string) error {

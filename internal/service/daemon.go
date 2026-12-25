@@ -93,6 +93,8 @@ func StartDaemon(ctx context.Context, opts DaemonOptions) (*Daemon, error) {
 	}
 	d := &Daemon{foreground: opts.Foreground, Daemon: ld, cfg: cfg, paths: paths, detect: detect, broker: broker, shutdown: make(chan struct{})}
 
+	ld.SetPeersChangedHandler(broker.peersChanged)
+
 	if err := ld.Start(ctx); err != nil {
 		return nil, err
 	}
@@ -103,6 +105,7 @@ func StartDaemon(ctx context.Context, opts DaemonOptions) (*Daemon, error) {
 		return nil, err
 	}
 	d.control = ctl
+	ld.StartPeerSync()
 	return d, nil
 }
 

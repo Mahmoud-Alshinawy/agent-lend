@@ -10,7 +10,7 @@ import (
 )
 
 func lenderPeer(id, name string) config.Peer {
-	return config.Peer{ID: id, Name: name, Role: config.RoleLender, Token: "tok-" + id, SPKIPin: "sha256:00", AddedAt: time.Now()}
+	return config.Peer{ID: id, Name: name, Role: config.RoleLender, Token: "tok-" + id, SPKIPin: "sha256:00" + id, AddedAt: time.Now()}
 }
 
 func TestSaveLender_ReplacesSameName(t *testing.T) {

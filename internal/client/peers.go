@@ -31,17 +31,18 @@ func Join(ctx context.Context, ep Endpoints, code, myName, alias string, opts Di
 }
 
 // JoinMutual is Join that also hands the lender reverse, an invite to this
-// machine's own daemon. reversePaired reports whether the lender redeemed it,
-// so each machine can now borrow from the other.
-func JoinMutual(ctx context.Context, ep Endpoints, code, myName, alias string, reverse *protocol.ReverseInvite, opts DialOptions) (peer config.Peer, reversePaired bool, err error) {
+// machine's own daemon, so each machine can borrow from the other.
+// reverseErr says why that half failed: ErrUnsupported for a lender that
+// predates it. It is nil when reverse is nil or was redeemed.
+func JoinMutual(ctx context.Context, ep Endpoints, code, myName, alias string, reverse *protocol.ReverseInvite, opts DialOptions) (peer config.Peer, reverseErr, err error) {
 	pin, err := crypto.NormalizeSPKIFingerprint(ep.SPKIPin)
 	if err != nil {
-		return config.Peer{}, false, err
+		return config.Peer{}, nil, err
 	}
 	ep.SPKIPin = pin
 	c, err := Dial(ctx, ep, opts)
 	if err != nil {
-		return config.Peer{}, false, err
+		return config.Peer{}, nil, err
 	}
 	defer func() { _ = c.Close() }()
 
@@ -54,7 +55,7 @@ func JoinMutual(ctx context.Context, ep Endpoints, code, myName, alias string, r
 	defer cancel()
 	resp, err := c.Pair(pairCtx, strings.TrimSpace(code), myName, reverse)
 	if err != nil {
-		return config.Peer{}, false, err
+		return config.Peer{}, nil, err
 	}
 	name := strings.TrimSpace(stripControls(alias))
 	if name == "" {
@@ -62,6 +63,12 @@ func JoinMutual(ctx context.Context, ep Endpoints, code, myName, alias string, r
 	}
 	if name == "" {
 		name = "lender"
+	}
+	if reverse != nil && !resp.ReversePaired {
+		reverseErr = ErrUnsupported
+		if msg := cleanField(resp.ReverseError); msg != "" {
+			reverseErr = errors.New(msg)
+		}
 	}
 	return config.Peer{
 		ID:        resp.PeerID,
@@ -71,7 +78,7 @@ func JoinMutual(ctx context.Context, ep Endpoints, code, myName, alias string, r
 		SPKIPin:   pin,
 		Token:     resp.Token,
 		AddedAt:   time.Now().UTC(),
-	}, resp.ReversePaired, nil
+	}, reverseErr, nil
 }
 
 // Connect dials a paired lender and authenticates with the stored token.
@@ -92,15 +99,16 @@ func Connect(ctx context.Context, p config.Peer, opts DialOptions) (*Conn, error
 	return c, nil
 }
 
-// SaveLender stores a lender record, replacing any older lender with the
-// same name so names stay unambiguous.
+// SaveLender stores a lender record, replacing any older record of the same
+// machine and any lender with the same name, so names stay unambiguous.
 func SaveLender(path string, p config.Peer) error {
 	store, err := loadPeers(path)
 	if err != nil {
 		return err
 	}
 	for _, old := range append([]config.Peer(nil), store.Peers...) {
-		if old.Role == config.RoleLender && strings.EqualFold(old.Name, p.Name) && old.ID != p.ID {
+		same := strings.EqualFold(old.Name, p.Name) || (p.SPKIPin != "" && old.SPKIPin == p.SPKIPin)
+		if old.Role == config.RoleLender && same && old.ID != p.ID {
 			store.Remove(old.ID)
 		}
 	}

@@ -221,9 +221,14 @@ func (d *Daemon) handlePairRequest(remoteAddr string, codec *protocol.ControlCod
 		return
 	}
 
-	reversePaired := false
+	defer d.peersChanged()
+	reversePaired, reverseError := false, ""
 	if req.Reverse != nil {
-		reversePaired = d.pairBack(*req.Reverse)
+		if err := d.pairBack(*req.Reverse); err != nil {
+			reverseError = err.Error()
+		} else {
+			reversePaired = true
+		}
 	}
 
 	_ = codec.WriteMessage(protocol.MsgPairResponse, env.ID, protocol.PairResponse{
@@ -232,6 +237,7 @@ func (d *Daemon) handlePairRequest(remoteAddr string, codec *protocol.ControlCod
 		PeerName:      d.cfg.DisplayName,
 		Token:         plaintext,
 		ReversePaired: reversePaired,
+		ReverseError:  reverseError,
 	})
 }
 
@@ -239,50 +245,39 @@ func (d *Daemon) handlePairRequest(remoteAddr string, codec *protocol.ControlCod
 const reversePairBudget = 15 * time.Second
 
 // pairBack redeems a joiner's invite to its own daemon, so this machine can
-// borrow from the friend that just paired with it. It reports whether this
-// machine now has that friend as a lender. Failures only cost the reverse
-// direction: the friend can still send a separate invite.
-func (d *Daemon) pairBack(inv protocol.ReverseInvite) bool {
+// borrow from the friend that just paired with it. A nil error means this
+// machine now has that friend as a working lender. The error is shown on the
+// friend's machine; failing only costs the reverse direction.
+func (d *Daemon) pairBack(inv protocol.ReverseInvite) error {
 	pin, err := crypto.NormalizeSPKIFingerprint(inv.SPKIPin)
 	if err != nil || strings.TrimSpace(inv.Code) == "" || (inv.LAN == "" && inv.Tailscale == "") {
-		return false
-	}
-	if d.hasLenderPin(pin) {
-		return true
+		return errors.New("the invite back was incomplete")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), reversePairBudget)
 	defer cancel()
+	// A fresh pairing always replaces an existing record: the friend may
+	// have removed this machine since, which would leave a dead token.
 	ep := client.Endpoints{LAN: inv.LAN, Tailscale: inv.Tailscale, SPKIPin: pin}
 	lenderPeer, err := client.Join(ctx, ep, inv.Code, d.cfg.DisplayName, inv.Name, client.DialOptions{})
 	if err != nil {
 		d.logf("pairing back with %q failed: %v", inv.Name, err)
-		return false
+		if errors.Is(err, client.ErrLenderUnreachable) || errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("%s could not connect back to this device; check that its firewall allows agent-lend", d.cfg.DisplayName)
+		}
+		return fmt.Errorf("%s could not pair back: %v", d.cfg.DisplayName, err)
 	}
-	if err := d.upsertPeer(func(*config.PeerStore) (config.Peer, bool) { return lenderPeer, true }); err != nil {
+	d.peersMu.Lock()
+	err = client.SaveLender(d.paths.PeersPath(), lenderPeer)
+	if fresh, lerr := config.LoadPeers(d.paths.PeersPath()); lerr == nil {
+		d.peers = fresh
+	}
+	d.peersMu.Unlock()
+	if err != nil {
 		d.logf("saving %q as a lender failed: %v", inv.Name, err)
-		return false
+		return fmt.Errorf("%s could not save this device", d.cfg.DisplayName)
 	}
-	return true
-}
-
-// hasLenderPin reports whether an active lender with this certificate pin is
-// already paired.
-func (d *Daemon) hasLenderPin(pin string) bool {
-	d.peersMu.RLock()
-	defer d.peersMu.RUnlock()
-	store := d.peers
-	if fresh, err := config.LoadPeers(d.paths.PeersPath()); err == nil {
-		store = fresh
-	}
-	for _, p := range store.Peers {
-		if p.Role != config.RoleLender || p.Revoked {
-			continue
-		}
-		if got, err := crypto.NormalizeSPKIFingerprint(p.SPKIPin); err == nil && got == pin {
-			return true
-		}
-	}
-	return false
+	d.peersChanged()
+	return nil
 }
 
 func (d *Daemon) handleAuthRequest(codec *protocol.ControlCodec, env protocol.Envelope) (config.Peer, bool) {
@@ -300,6 +295,7 @@ func (d *Daemon) handleAuthRequest(codec *protocol.ControlCodec, env protocol.En
 		_ = codec.WriteMessage(protocol.MsgAuthResponse, env.ID, protocol.AuthResponse{
 			Authenticated: false,
 			Reason:        "invalid or revoked bearer token",
+			Code:          d.authFailureCode(req.PeerID),
 		})
 		return config.Peer{}, false
 	}
@@ -312,6 +308,24 @@ func (d *Daemon) handleAuthRequest(codec *protocol.ControlCodec, env protocol.En
 		return config.Peer{}, false
 	}
 	return peer, true
+}
+
+// authFailureCode tells a rejected borrower that its pairing is over, but
+// only when peers.json was read and has no active record of it.
+func (d *Daemon) authFailureCode(peerID string) string {
+	if peerID == "" {
+		return ""
+	}
+	d.peersMu.RLock()
+	defer d.peersMu.RUnlock()
+	store, err := config.LoadPeers(d.paths.PeersPath())
+	if err != nil {
+		return ""
+	}
+	if p, ok := store.GetByID(peerID); ok && !p.Revoked {
+		return ""
+	}
+	return protocol.AuthCodeUnpaired
 }
 
 func (pc *peerConn) controlLoop() {
@@ -360,6 +374,15 @@ func (pc *peerConn) controlLoop() {
 			pc.handleLeaseStatus(env)
 		case protocol.MsgSessionClose:
 			pc.handleSessionClose(env)
+		case protocol.MsgPeerUnpair:
+			pc.handleUnpair(env)
+		case protocol.MsgPairReverse:
+			// Dials the friend back; don't block heartbeats behind it.
+			pc.daemon.wg.Add(1)
+			go func(e protocol.Envelope) {
+				defer pc.daemon.wg.Done()
+				pc.handlePairReverse(e)
+			}(env)
 		case protocol.MsgAgentsList:
 			// Detection can take seconds on the first request; don't block
 			// heartbeats behind it.

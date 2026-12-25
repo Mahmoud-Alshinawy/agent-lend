@@ -293,7 +293,7 @@ Yes. API requests bill the lender, and some subscriptions allow paid overages. C
 <details>
 <summary>Can I revoke access immediately?</summary>
 
-Yes. In `agent-lend watch`, select the lease and press **r**. This stops new requests. It can’t reverse charges or recall data already sent. To unpair a device, run `agent-lend peers remove <name>`.
+Yes. In `agent-lend watch`, select the lease and press **r**. This stops new requests. It can’t reverse charges or recall data already sent. To unpair a device, run `agent-lend peers remove <name>`. The other device drops you too, or catches up once it is back online.
 
 </details>
 
