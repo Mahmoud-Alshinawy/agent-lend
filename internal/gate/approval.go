@@ -78,8 +78,10 @@ func (g *Gate) CheckCommand(ctx context.Context, toolName string, req CommandReq
 	}
 
 	// Never offer "Always Allow Prefix" for trampoline commands.
+	// Windows shell strings always prompt, so a remembered prefix would do nothing.
 	allowAlwaysLabel := ""
-	if suggestedPrefix != "" && !isBlockedTrampoline(strings.Fields(suggestedPrefix)[0]) {
+	windowsShell := g.goos == "windows" && len(req.Argv) == 0
+	if !windowsShell && suggestedPrefix != "" && !isBlockedTrampoline(strings.Fields(suggestedPrefix)[0]) {
 		allowAlwaysLabel = alwaysAllowPrefixLabel
 	}
 

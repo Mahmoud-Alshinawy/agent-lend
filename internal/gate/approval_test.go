@@ -91,6 +91,7 @@ func TestCheckCommandModes(t *testing.T) {
 		env := newTestEnv(t)
 		fa := &fakeApprover{outcome: platform.ApprovedOnce}
 		g := newTestGate(t, env.config(ModeAsk, fa))
+		g.goos = "linux"
 		rp, err := g.CheckCommand(ctx, "run_command", CommandRequest{Command: "go test ./..."})
 		if err != nil {
 			t.Fatal(err)
@@ -114,6 +115,7 @@ func TestCheckCommandModes(t *testing.T) {
 		env := newTestEnv(t)
 		fa := &fakeApprover{outcome: platform.ApprovedAlways}
 		g := newTestGate(t, env.config(ModeAsk, fa))
+		g.goos = "linux"
 		if _, err := g.CheckCommand(ctx, "run_command", CommandRequest{Command: "go test ./..."}); err != nil {
 			t.Fatal(err)
 		}
@@ -126,6 +128,21 @@ func TestCheckCommandModes(t *testing.T) {
 		}
 		if len(fa.calls()) != 2 {
 			t.Fatalf("prompts = %d, want 2", len(fa.calls()))
+		}
+	})
+
+	t.Run("Windows shell strings never offer always allow", func(t *testing.T) {
+		env := newTestEnv(t)
+		fa := &fakeApprover{outcome: platform.ApprovedOnce}
+		g := newTestGate(t, env.config(ModeAsk, fa))
+		g.goos = "windows"
+		for _, req := range []CommandRequest{{Command: "go version"}, {Argv: []string{"go", "version"}}} {
+			if _, err := g.CheckCommand(ctx, "run_command", req); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if reqs := fa.calls(); reqs[0].AllowAlwaysLabel != "" || reqs[1].AllowAlwaysLabel == "" {
+			t.Errorf("labels = %q, %q, want only argv to offer it", reqs[0].AllowAlwaysLabel, reqs[1].AllowAlwaysLabel)
 		}
 	})
 
@@ -150,6 +167,7 @@ func TestCheckCommandModes(t *testing.T) {
 		cfg := env.config(ModeAllowlist, fa)
 		cfg.AllowedPrefixes = []string{"git status"}
 		g := newTestGate(t, cfg)
+		g.goos = "linux"
 		if _, err := g.CheckCommand(ctx, "run_command", CommandRequest{Command: "git status"}); err != nil {
 			t.Fatal(err)
 		}

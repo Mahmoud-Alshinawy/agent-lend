@@ -3,6 +3,7 @@ package gate
 import (
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
@@ -576,8 +577,13 @@ func validateArgPath(arg, cwd string, validatePath func(target, cwd string) erro
 		}
 	}
 	for _, c := range candidates {
+		// Go package patterns such as ./... would read as a name ending in a dot,
+		// which Windows strips, so check the folder they start from.
+		if dir, ok := strings.CutSuffix(filepath.ToSlash(c), "/..."); ok && dir != "" && runtime.GOOS == "windows" {
+			c = dir
+		}
 		if validatePath == nil {
-			if filepath.IsAbs(c) || strings.Contains(c, "..") {
+			if filepath.IsAbs(c) || isRootedWithoutVolume(c) || strings.Contains(c, "..") {
 				return fmt.Errorf("path argument %q requires interactive approval", c)
 			}
 			continue

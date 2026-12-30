@@ -108,7 +108,7 @@ func TestAnalyzeUnixShellAllowlist(t *testing.T) {
 		{"cat ../.ssh/id_ed25519", false},
 		{"cat " + filepath.Join(env.home, ".s\\sh", "id_ed25519"), false},
 		{"cat " + filepath.Join(env.home, ".{ssh,x}", "id_ed25519"), false},
-		{"cat " + filepath.Join(env.home, ".ss*", "id_ed25519"), false},
+		{"cat " + filepath.ToSlash(filepath.Join(env.home, ".ss*", "id_ed25519")), false},
 		{"cat keys/id_ed25519", false},
 		{"cat k*/id_ed25519", false},
 		{"cat $'\\x2e'ssh", false},

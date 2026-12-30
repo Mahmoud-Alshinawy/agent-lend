@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -170,6 +171,9 @@ func (p *fsPolicy) resolve(target, baseDir string) (ResolvedPath, error) {
 	var candidate string
 	if filepath.IsAbs(target) {
 		candidate = filepath.Clean(target)
+	} else if isRootedWithoutVolume(target) {
+		// Windows opens \path and /path from the root of the current drive.
+		candidate = filepath.Clean(filepath.VolumeName(baseDir) + target)
 	} else {
 		candidate = filepath.Clean(filepath.Join(baseDir, target))
 	}
@@ -325,6 +329,12 @@ func resolveSymlinksPartial(path string) (string, error) {
 		}
 		clean = filepath.Clean(filepath.Join(append([]string{target}, tail[1:]...)...))
 	}
+}
+
+// isRootedWithoutVolume reports a path that Windows opens from the root of a
+// drive even though filepath.IsAbs calls it relative.
+func isRootedWithoutVolume(path string) bool {
+	return runtime.GOOS == "windows" && path != "" && os.IsPathSeparator(path[0]) && !filepath.IsAbs(path)
 }
 
 // isAmbiguousWindowsPath reports paths that Windows would map onto a different name:
