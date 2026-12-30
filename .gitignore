@@ -1,6 +1,9 @@
-# Documentation (keep only README.md)
+# Documentation (keep only the files listed here)
 *.md
 !README.md
+!ARCHITECTURE.md
+!CONTRIBUTING.md
+!GLOSSARY.md
 
 # Go build & test artifacts
 /agent-lend

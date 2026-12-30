@@ -337,6 +337,8 @@ Removing the package does not erase configuration, pairing records or provider c
 
 ## Contributing
 
+New to the code? Start with [CONTRIBUTING.md](CONTRIBUTING.md).
+
 For a reproducible bug, [open an issue](https://github.com/Mahmoud-Alshinawy/agent-lend/issues/new) with your OS, architecture, `agent-lend version`, steps, expected behavior and actual result. Mention whether you were lending or borrowing. Remove invites, tokens, device names, addresses and private project details first.
 
 <details>
