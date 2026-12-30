@@ -109,11 +109,14 @@ func StartDaemon(ctx context.Context, opts DaemonOptions) (*Daemon, error) {
 	return d, nil
 }
 
-// Stop shuts down the control channel, then the daemon.
+// Stop shuts down the lender server, then the control channel. Whoever waits
+// for the control channel to go quiet before starting another daemon can then
+// rely on the port being free.
 func (d *Daemon) Stop() error {
 	d.broker.Close()
+	err := d.Server.Stop()
 	_ = d.control.Close()
-	return d.Server.Stop()
+	return err
 }
 
 // RunDaemon runs the daemon until ctx is cancelled.

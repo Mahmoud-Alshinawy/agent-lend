@@ -31,18 +31,20 @@ func listenControl(paths config.Paths) (net.Listener, string, func(), error) {
 		sock = filepath.Join(tmp, "control.sock")
 	}
 
-	_ = os.Remove(sock) // stale socket from a crashed daemon
+	_ = os.Remove(sock) // left by a daemon that stopped or crashed
 
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("listen %s: %w", sock, err)
 	}
+	// By default Close deletes the path, which may be a newer daemon's socket.
+	ln.(*net.UnixListener).SetUnlinkOnClose(false)
 	if err := os.Chmod(sock, 0o600); err != nil {
 		_ = ln.Close()
 		return nil, "", nil, err
 	}
+	// Only the temporary folder is this daemon's alone.
 	cleanup := func() {
-		_ = os.Remove(sock)
 		if cleanupDir != "" {
 			_ = os.RemoveAll(cleanupDir)
 		}

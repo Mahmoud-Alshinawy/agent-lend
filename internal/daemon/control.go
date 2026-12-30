@@ -192,13 +192,15 @@ func startControlServer(paths config.Paths, handle controlHandler, stream ...con
 	return s, nil
 }
 
+// Close stops answering and waits for requests in progress. It leaves
+// control.json and control.sock behind: as soon as the listener closes, a new
+// daemon may have replaced them. Leftovers are harmless, as after a crash.
 func (s *controlServer) Close() error {
 	var err error
 	s.once.Do(func() {
 		err = s.ln.Close()
 		s.wg.Wait()
 		s.cleanup()
-		_ = os.Remove(s.info)
 	})
 	return err
 }
