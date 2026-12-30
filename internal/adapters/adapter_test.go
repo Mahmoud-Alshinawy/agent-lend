@@ -316,6 +316,25 @@ func TestLinkOrCopyWindowsFallback(t *testing.T) {
 	}
 }
 
+func TestPathInside_LinkedRoot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+	root := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(t.TempDir(), root); err != nil {
+		t.Fatal(err)
+	}
+	if !pathInside(filepath.Join(root, "not", "made", "yet.db"), root) {
+		t.Error("a missing folder under a linked root counts as outside")
+	}
+	if err := os.Symlink(filepath.Join(t.TempDir(), "gone"), filepath.Join(root, "broken")); err != nil {
+		t.Fatal(err)
+	}
+	if pathInside(filepath.Join(root, "broken", "x.db"), root) {
+		t.Error("a broken link counts as inside")
+	}
+}
+
 func TestPathInside(t *testing.T) {
 	root := t.TempDir()
 	tests := []struct {
