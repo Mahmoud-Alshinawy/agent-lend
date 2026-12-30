@@ -87,7 +87,7 @@ To run one test:
 go test ./internal/lender -run TestName -v
 ```
 
-The release workflow runs these checks when a version tag is pushed. The Windows tests run on relevant pushes to `main`. No workflow runs on pull requests, so your local results matter.
+The release workflow runs these checks when a version tag is pushed. A selected set of Windows tests also runs on relevant pushes and pull requests. The Linux tests do not run there, so your local results matter.
 
 Tests against real agent CLIs are off by default. They use your logins, and may use quota:
 
