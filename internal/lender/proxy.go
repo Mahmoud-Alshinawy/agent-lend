@@ -38,7 +38,7 @@ const (
 // lease's fixed upstream with the lender's credentials.
 type apiProxy struct {
 	billers   map[proxypolicy.USDKey]proxypolicy.USDBiller
-	d         *Daemon
+	d         *Server
 	creds     *credStore
 	client    *http.Client
 	slotWait  time.Duration
@@ -80,7 +80,7 @@ type proxyCall struct {
 	cancel context.CancelFunc
 }
 
-func newAPIProxy(d *Daemon, rt http.RoundTripper) *apiProxy {
+func newAPIProxy(d *Server, rt http.RoundTripper) *apiProxy {
 	live := rt == nil
 	if rt == nil {
 		rt = &http.Transport{
@@ -690,7 +690,7 @@ func (p *apiProxy) pushUsage(leaseID string) {
 }
 
 // proxyLeaseStatus is leaseStatus with the lease agent's own 5h window.
-func (d *Daemon) proxyLeaseStatus(rec LeaseRecord) protocol.LeaseStatus {
+func (d *Server) proxyLeaseStatus(rec LeaseRecord) protocol.LeaseStatus {
 	st := d.leaseStatus(rec)
 	st.Mode = rec.Mode
 	if rec.Balance.Version != 0 {

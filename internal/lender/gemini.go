@@ -53,7 +53,7 @@ func withGemini(list []AgentAvailability, paths config.Paths, cfg config.LenderC
 	return list
 }
 
-func (d *Daemon) geminiLease(req protocol.LeaseRequest) error {
+func (d *Server) geminiLease(req protocol.LeaseRequest) error {
 	if req.Provider != "gemini" || !geminiAvailable(d.paths, d.cfg) {
 		return errors.New("Gemini Developer API lending unavailable or Flash Lite not permitted")
 	}

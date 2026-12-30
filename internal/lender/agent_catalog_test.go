@@ -244,7 +244,7 @@ func TestDaemon_AgentsListAndLiveLendingPolicy(t *testing.T) {
 	if err := config.SaveLenderConfig(paths.LenderConfigPath(), cfg); err != nil {
 		t.Fatal(err)
 	}
-	d, err := NewDaemon(DaemonOptions{
+	d, err := NewServer(ServerOptions{
 		Config:        cfg,
 		Paths:         paths,
 		ConfigPath:    paths.LenderConfigPath(),
@@ -365,7 +365,7 @@ func TestDaemon_RefusesClaudeWithoutBinaryBeforeApproval(t *testing.T) {
 	cfg.ClaudeBinary = filepath.Join(tmp, "no-such-claude")
 	plat := &fakePlatform{baseDir: filepath.Join(tmp, "eph")}
 	reg, _ := adapters.NewRegistry()
-	d, err := NewDaemon(DaemonOptions{
+	d, err := NewServer(ServerOptions{
 		Config:        cfg,
 		Paths:         config.Paths{ConfigDir: filepath.Join(tmp, "cfg"), DataDir: filepath.Join(tmp, "data")},
 		Platform:      plat,

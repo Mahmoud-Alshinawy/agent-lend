@@ -59,7 +59,7 @@ func newWorld(t *testing.T, script claudeScript) *world {
 	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{
 		Paths:  w.lenderPaths,
 		Config: &cfg,
-		Lender: lender.DaemonOptions{
+		Lender: lender.ServerOptions{
 			Platform: w.plat,
 			LauncherOpts: []lender.LauncherOption{
 				lender.WithProcessRunner(w.runner),

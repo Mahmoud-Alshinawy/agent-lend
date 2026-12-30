@@ -45,7 +45,7 @@ func TestDaemon_PeerSavesKeepEntriesWrittenByOtherProcesses(t *testing.T) {
 	paths := config.Paths{ConfigDir: filepath.Join(tmp, "cfg"), DataDir: filepath.Join(tmp, "data")}
 	cfg := config.DefaultLenderConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
-	d, err := NewDaemon(DaemonOptions{
+	d, err := NewServer(ServerOptions{
 		Config:   cfg,
 		Paths:    paths,
 		Platform: &fakePlatform{baseDir: filepath.Join(tmp, "eph"), outcome: platform.ApprovedOnce},

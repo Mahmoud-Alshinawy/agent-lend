@@ -237,7 +237,7 @@ func TestUse_RefusesUnlendableAgentsBeforeApproval(t *testing.T) {
 	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{
 		Paths:  lenderSide.paths,
 		Config: &cfg,
-		Lender: lender.DaemonOptions{Platform: approver, Adapters: reg},
+		Lender: lender.ServerOptions{Platform: approver, Adapters: reg},
 	})
 	if err != nil {
 		t.Fatal(err)

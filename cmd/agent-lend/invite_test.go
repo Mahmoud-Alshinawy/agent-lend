@@ -136,7 +136,7 @@ func startTestLender(t *testing.T, h *harness) *daemon.Daemon {
 	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{
 		Paths:  h.paths,
 		Config: &cfg,
-		Lender: lender.DaemonOptions{Platform: approveAll{}},
+		Lender: lender.ServerOptions{Platform: approveAll{}},
 	})
 	if err != nil {
 		t.Fatal(err)

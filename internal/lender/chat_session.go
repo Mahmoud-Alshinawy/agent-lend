@@ -30,7 +30,7 @@ var interruptGrace = 5 * time.Second
 // chatSession is one borrower conversation on a lease. Each turn runs its
 // own headless Claude process; the conversation continues with --resume.
 type chatSession struct {
-	d           *Daemon
+	d           *Server
 	pc          *peerConn
 	id          string
 	leaseID     string
@@ -80,7 +80,7 @@ type chatTurn struct {
 	stdinMu     sync.Mutex
 }
 
-func newChatSession(d *Daemon, pc *peerConn, open protocol.SessionOpen, lease LeaseRecord, ws *LeaseWorkspace, releaseSlot func()) *chatSession {
+func newChatSession(d *Server, pc *peerConn, open protocol.SessionOpen, lease LeaseRecord, ws *LeaseWorkspace, releaseSlot func()) *chatSession {
 	return &chatSession{
 		d:           d,
 		pc:          pc,
@@ -669,7 +669,7 @@ func (s *chatSession) sendHandoff(reason string, withSummary bool) {
 
 // summarize asks Haiku for a handoff summary. Its usage counts against the
 // lease that ended. On failure the handoff carries the transcript alone.
-func (d *Daemon) summarize(leaseID, sessionID, transcript string) string {
+func (d *Server) summarize(leaseID, sessionID, transcript string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), summaryTimeout)
 	defer cancel()
 	out, err := d.launcher.RunOneShot(ctx, summaryPrompt(transcript))

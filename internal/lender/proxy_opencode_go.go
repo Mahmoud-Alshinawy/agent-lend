@@ -71,7 +71,7 @@ func openCodeGoProblem(cfg config.LenderConfig, det adapters.DetectResult) strin
 	}
 }
 
-func (d *Daemon) validateOpenCodeGoLease(ctx context.Context, cfg config.LenderConfig, req protocol.LeaseRequest) error {
+func (d *Server) validateOpenCodeGoLease(ctx context.Context, cfg config.LenderConfig, req protocol.LeaseRequest) error {
 	switch {
 	case !cfg.OpenCodeGoEnabled:
 		return errors.New(reasonOpenCodeGoOff)

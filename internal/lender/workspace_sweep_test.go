@@ -14,12 +14,12 @@ import (
 	"github.com/agent-lend/agent-lend/internal/platform"
 )
 
-func newWorkspaceTestDaemon(t *testing.T, base string) *Daemon {
+func newWorkspaceTestDaemon(t *testing.T, base string) *Server {
 	t.Helper()
 	tmp := t.TempDir()
 	cfg := config.DefaultLenderConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
-	d, err := NewDaemon(DaemonOptions{
+	d, err := NewServer(ServerOptions{
 		Config:        cfg,
 		Paths:         config.Paths{ConfigDir: filepath.Join(tmp, "cfg"), DataDir: filepath.Join(tmp, "data")},
 		Platform:      &fakePlatform{baseDir: base, outcome: platform.ApprovedOnce},
@@ -27,7 +27,7 @@ func newWorkspaceTestDaemon(t *testing.T, base string) *Daemon {
 		TimerInterval: 50 * time.Millisecond,
 	})
 	if err != nil {
-		t.Fatalf("NewDaemon: %v", err)
+		t.Fatalf("NewServer: %v", err)
 	}
 	return d
 }
@@ -43,7 +43,7 @@ func TestDaemon_StopKeepsActiveWorkspaceWithoutCredentials(t *testing.T) {
 	base := filepath.Join(t.TempDir(), "eph")
 	cfg := config.DefaultLenderConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
-	d, err := NewDaemon(DaemonOptions{
+	d, err := NewServer(ServerOptions{
 		Config:        cfg,
 		Paths:         config.Paths{ConfigDir: filepath.Join(tmp, "cfg"), DataDir: filepath.Join(tmp, "data")},
 		Platform:      &fakePlatform{baseDir: base, outcome: platform.ApprovedOnce},
@@ -51,7 +51,7 @@ func TestDaemon_StopKeepsActiveWorkspaceWithoutCredentials(t *testing.T) {
 		TimerInterval: 50 * time.Millisecond,
 	})
 	if err != nil {
-		t.Fatalf("NewDaemon: %v", err)
+		t.Fatalf("NewServer: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

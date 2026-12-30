@@ -361,7 +361,7 @@ func TestAdapterSession_EndToEndMultiTurnResumeAndHandoff(t *testing.T) {
 	cfg.DisplayName = "lender-codex"
 	plat := &fakePlatform{baseDir: tmp + "/eph"}
 
-	d, err := NewDaemon(DaemonOptions{
+	d, err := NewServer(ServerOptions{
 		Config:        cfg,
 		Paths:         config.Paths{ConfigDir: tmp + "/cfg", DataDir: tmp + "/data"},
 		Platform:      plat,

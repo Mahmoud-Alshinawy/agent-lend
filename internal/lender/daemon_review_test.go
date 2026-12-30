@@ -47,7 +47,7 @@ func TestDaemonStart_DoesNotDeadlockWithPersistedActiveAndExpiredLeases(t *testi
 
 	cfg := config.DefaultLenderConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
-	d, err := NewDaemon(DaemonOptions{
+	d, err := NewServer(ServerOptions{
 		Config:   cfg,
 		Paths:    paths,
 		Platform: &fakePlatform{baseDir: filepath.Join(tmp, "eph"), outcome: platform.ApprovedOnce},
@@ -64,10 +64,10 @@ func TestDaemonStart_DoesNotDeadlockWithPersistedActiveAndExpiredLeases(t *testi
 	select {
 	case err := <-started:
 		if err != nil {
-			t.Fatalf("Daemon.Start failed: %v", err)
+			t.Fatalf("Server.Start failed: %v", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("Daemon.Start deadlocked with persisted active/expired leases")
+		t.Fatal("Server.Start deadlocked with persisted active/expired leases")
 	}
 	defer func() {
 		_ = d.Stop()

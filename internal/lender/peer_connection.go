@@ -22,7 +22,7 @@ import (
 const maxConcurrentApprovals = 4
 
 type peerConn struct {
-	daemon      *Daemon
+	daemon      *Server
 	rawConn     net.Conn
 	mux         *yamux.Session
 	codec       *protocol.ControlCodec
@@ -73,7 +73,7 @@ func (pc *peerConn) Close() {
 	})
 }
 
-func (d *Daemon) acceptLoop() {
+func (d *Server) acceptLoop() {
 	defer d.wg.Done()
 	for {
 		conn, err := d.listener.Accept()
@@ -105,7 +105,7 @@ func (d *Daemon) acceptLoop() {
 	}
 }
 
-func (d *Daemon) handleConn(conn net.Conn) {
+func (d *Server) handleConn(conn net.Conn) {
 	unauthReleased := false
 	releaseUnauth := func() {
 		if !unauthReleased {
@@ -192,7 +192,7 @@ func (d *Daemon) handleConn(conn net.Conn) {
 	}
 }
 
-func (d *Daemon) handlePairRequest(remoteAddr string, codec *protocol.ControlCodec, env protocol.Envelope) {
+func (d *Server) handlePairRequest(remoteAddr string, codec *protocol.ControlCodec, env protocol.Envelope) {
 	req, err := protocol.DecodePayload[protocol.PairRequest](env)
 	if err != nil {
 		_ = codec.WriteMessage(protocol.MsgPairResponse, env.ID, protocol.PairResponse{
@@ -245,7 +245,7 @@ const reversePairBudget = 15 * time.Second
 // borrow from the friend that just paired with it. A nil error means this
 // machine now has that friend as a working lender. The error is shown on the
 // friend's machine; failing only costs the reverse direction.
-func (d *Daemon) pairBack(inv protocol.ReverseInvite) error {
+func (d *Server) pairBack(inv protocol.ReverseInvite) error {
 	pin, err := trust.NormalizeSPKIFingerprint(inv.SPKIPin)
 	if err != nil || strings.TrimSpace(inv.Code) == "" || (inv.LAN == "" && inv.Tailscale == "") {
 		return errors.New("the invite back was incomplete")
@@ -277,7 +277,7 @@ func (d *Daemon) pairBack(inv protocol.ReverseInvite) error {
 	return nil
 }
 
-func (d *Daemon) handleAuthRequest(codec *protocol.ControlCodec, env protocol.Envelope) (config.Peer, bool) {
+func (d *Server) handleAuthRequest(codec *protocol.ControlCodec, env protocol.Envelope) (config.Peer, bool) {
 	req, err := protocol.DecodePayload[protocol.AuthRequest](env)
 	if err != nil {
 		_ = codec.WriteMessage(protocol.MsgAuthResponse, env.ID, protocol.AuthResponse{
@@ -309,7 +309,7 @@ func (d *Daemon) handleAuthRequest(codec *protocol.ControlCodec, env protocol.En
 
 // authFailureCode tells a rejected borrower that its pairing is over, but
 // only when peers.json was read and has no active record of it.
-func (d *Daemon) authFailureCode(peerID string) string {
+func (d *Server) authFailureCode(peerID string) string {
 	if peerID == "" {
 		return ""
 	}

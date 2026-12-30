@@ -237,7 +237,7 @@ func TestNativeAPIKeyBorrowAndResume(t *testing.T) {
 	cfg.ClaudeBinary = filepath.Join(bin, "lender-claude-absent")
 	cfg.AllowedOpenCodeProviders = []string{"anthropic", "openai"}
 	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{
-		Paths: l.paths, Config: &cfg, Lender: lender.DaemonOptions{
+		Paths: l.paths, Config: &cfg, Lender: lender.ServerOptions{
 			Platform: approveAll{}, Adapters: reg,
 			LauncherOpts: []lender.LauncherOption{lender.WithCredentialsDir(t.TempDir())},
 		},

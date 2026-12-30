@@ -78,7 +78,7 @@ func startAPILender(t *testing.T, h *harness, native platform.Platform) *daemon.
 	// No Config override: the daemon follows lender.json like a real one.
 	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{
 		Paths: h.paths,
-		Lender: lender.DaemonOptions{
+		Lender: lender.ServerOptions{
 			Platform:       native,
 			LauncherOpts:   []lender.LauncherOption{lender.WithProcessRunner(noProcesses{}), lender.WithCredentialsDir(credDir)},
 			TimerInterval:  time.Hour,
@@ -756,7 +756,7 @@ func TestAPI_ServiceStartStop(t *testing.T) {
 				Run: func(context.Context, string, ...string) ([]byte, error) { return nil, nil }}, nil
 		}
 		a.spawnDaemon = func(paths config.Paths) error {
-			d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{Paths: paths, Lender: lender.DaemonOptions{Platform: approveAll{}, TimerInterval: time.Hour}})
+			d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{Paths: paths, Lender: lender.ServerOptions{Platform: approveAll{}, TimerInterval: time.Hour}})
 			if err != nil {
 				return err
 			}

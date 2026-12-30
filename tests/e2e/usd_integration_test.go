@@ -81,7 +81,7 @@ esac
 	up := &mockDeepSeek{t: t}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	d, err := daemon.StartDaemon(ctx, daemon.DaemonOptions{Paths: w.lenderPaths, Config: &cfg, Lender: lender.DaemonOptions{Platform: w.plat, Adapters: reg, ProxyTransport: up}})
+	d, err := daemon.StartDaemon(ctx, daemon.DaemonOptions{Paths: w.lenderPaths, Config: &cfg, Lender: lender.ServerOptions{Platform: w.plat, Adapters: reg, ProxyTransport: up}})
 	if err != nil {
 		t.Fatal(err)
 	}

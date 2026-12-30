@@ -192,7 +192,7 @@ exit 0
 	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{
 		Paths:  l.paths,
 		Config: &cfg,
-		Lender: lender.DaemonOptions{
+		Lender: lender.ServerOptions{
 			Platform:     approver,
 			LauncherOpts: []lender.LauncherOption{lender.WithCredentialsDir(credsDir)},
 		},

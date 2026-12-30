@@ -111,7 +111,7 @@ func TestSharesUsageSummaryDefaultAndPolicyReload(t *testing.T) {
 	if err := config.SaveLenderConfig(path, cfg); err != nil {
 		t.Fatal(err)
 	}
-	d := &Daemon{cfg: cfg, configPath: path}
+	d := &Server{cfg: cfg, configPath: path}
 	if !d.policyConfig().SharesUsageSummary() {
 		t.Error("default policy should share usage")
 	}

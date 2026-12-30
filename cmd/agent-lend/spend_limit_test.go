@@ -95,7 +95,7 @@ case "$OPENCODE_CONFIG_CONTENT" in *127.0.0.1*deepseek*|*deepseek*127.0.0.1*) ex
 	cfg.AllowedOpenCodeProviders = []string{"deepseek"}
 	cfg.AutoApproveTrusted = true
 	approver := &countingApprover{}
-	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{Paths: l.paths, Config: &cfg, Lender: lender.DaemonOptions{Platform: approver, Adapters: reg}})
+	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{Paths: l.paths, Config: &cfg, Lender: lender.ServerOptions{Platform: approver, Adapters: reg}})
 	if err != nil {
 		t.Fatal(err)
 	}

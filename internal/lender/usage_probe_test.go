@@ -81,7 +81,7 @@ func TestProbeAccountUsageRecordsClaudeAndCodex(t *testing.T) {
 		t.Fatalf("NewQuotaEngine: %v", err)
 	}
 	q.now = func() time.Time { return now }
-	d := &Daemon{quota: q}
+	d := &Server{quota: q}
 	c := newCredStore(dir, "claude", "codex", "opencode", "seed", nil)
 	c.now = func() time.Time { return now }
 	c.run = func(_ context.Context, rc refreshCmd) ([]byte, error) {

@@ -232,7 +232,7 @@ func TestPairJoinStatusRevoke(t *testing.T) {
 	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{
 		Paths:  lenderSide.paths,
 		Config: &cfg,
-		Lender: lender.DaemonOptions{Platform: approveAll{}},
+		Lender: lender.ServerOptions{Platform: approveAll{}},
 	})
 	if err != nil {
 		t.Fatal(err)

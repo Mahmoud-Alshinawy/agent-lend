@@ -212,7 +212,7 @@ func TestChooseLeaseModel(t *testing.T) {
 
 // startModelDaemon runs a lender whose agy reports the fixture groups, and
 // returns an authenticated control codec.
-func startModelDaemon(t *testing.T, reservePct int) (*Daemon, *protocol.ControlCodec) {
+func startModelDaemon(t *testing.T, reservePct int) (*Server, *protocol.ControlCodec) {
 	t.Helper()
 	groups, _, _, _ := fixtureGroups()
 	agy := &fakeLister{fakeProber: fakeProber{stubAdapter: stubAdapter{name: "agy", experimental: true, usable: true,
@@ -226,7 +226,7 @@ func startModelDaemon(t *testing.T, reservePct int) (*Daemon, *protocol.ControlC
 	cfg.ListenAddr = "127.0.0.1:0"
 	cfg.AllowExperimentalAgents = true
 	cfg.ReservePct = reservePct
-	d, err := NewDaemon(DaemonOptions{
+	d, err := NewServer(ServerOptions{
 		Config:        cfg,
 		Paths:         config.Paths{ConfigDir: tmp + "/cfg", DataDir: tmp + "/data"},
 		Platform:      &fakePlatform{baseDir: tmp + "/eph"},

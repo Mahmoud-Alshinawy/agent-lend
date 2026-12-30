@@ -47,7 +47,7 @@ func startApprovalDaemon(t *testing.T) (*Daemon, config.Paths, *nativeApprover) 
 	cfg := config.DefaultLenderConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
 	native := newNativeApprover()
-	d, err := StartDaemon(context.Background(), DaemonOptions{Paths: paths, Config: &cfg, Lender: lender.DaemonOptions{Platform: native, TimerInterval: time.Hour}})
+	d, err := StartDaemon(context.Background(), DaemonOptions{Paths: paths, Config: &cfg, Lender: lender.ServerOptions{Platform: native, TimerInterval: time.Hour}})
 	if err != nil {
 		t.Fatal(err)
 	}

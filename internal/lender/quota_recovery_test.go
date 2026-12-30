@@ -82,7 +82,7 @@ func TestRecoveryEndedLease(t *testing.T) {
 					t.Error("restored old week")
 				}
 				recoveryLease(t, e, id, agent)
-				p := &apiProxy{d: &Daemon{quota: e}}
+				p := &apiProxy{d: &Server{quota: e}}
 				if r, blocked := p.admit(id); !blocked || r.status != 429 {
 					t.Errorf("%s admitted after restart", id)
 				}

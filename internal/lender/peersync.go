@@ -20,9 +20,9 @@ const (
 
 // SetPeersChangedHandler registers fn to run after this daemon adds or drops
 // a peer on its own. Call it before Start.
-func (d *Daemon) SetPeersChangedHandler(fn func()) { d.onPeersChanged = fn }
+func (d *Server) SetPeersChangedHandler(fn func()) { d.onPeersChanged = fn }
 
-func (d *Daemon) peersChanged() {
+func (d *Server) peersChanged() {
 	if d.onPeersChanged != nil {
 		d.onPeersChanged()
 	}
@@ -30,7 +30,7 @@ func (d *Daemon) peersChanged() {
 
 // StartPeerSync keeps removals in step with the machines this one is paired
 // with: it delivers queued unpair notices and drops lenders that removed us.
-func (d *Daemon) StartPeerSync() {
+func (d *Server) StartPeerSync() {
 	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
@@ -59,7 +59,7 @@ func (d *Daemon) StartPeerSync() {
 	}()
 }
 
-func (d *Daemon) requestPeerSync() {
+func (d *Server) requestPeerSync() {
 	select {
 	case d.syncPeers <- struct{}{}:
 	default:
@@ -67,7 +67,7 @@ func (d *Daemon) requestPeerSync() {
 }
 
 // SyncPeers runs one pass of StartPeerSync.
-func (d *Daemon) SyncPeers(ctx context.Context) {
+func (d *Server) SyncPeers(ctx context.Context) {
 	opts := borrower.DialOptions{Timeout: peerSyncDialTimeout}
 	if err := borrower.FlushUnpairs(ctx, d.paths, opts); err != nil {
 		d.logf("sending unpair notices failed: %v", err)
@@ -91,7 +91,7 @@ func (d *Daemon) SyncPeers(ctx context.Context) {
 	}
 }
 
-func (d *Daemon) forgetLender(p config.Peer) {
+func (d *Server) forgetLender(p config.Peer) {
 	d.peersMu.Lock()
 	err := borrower.ForgetLender(d.paths, p.ID)
 	if fresh, lerr := config.LoadPeers(d.paths.PeersPath()); lerr == nil {
@@ -107,7 +107,7 @@ func (d *Daemon) forgetLender(p config.Peer) {
 }
 
 // removeBorrower deletes an already revoked borrower record.
-func (d *Daemon) removeBorrower(id string) error {
+func (d *Server) removeBorrower(id string) error {
 	d.peersMu.Lock()
 	defer d.peersMu.Unlock()
 	fresh, err := config.LoadPeers(d.paths.PeersPath())

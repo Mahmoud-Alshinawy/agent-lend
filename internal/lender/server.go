@@ -29,8 +29,8 @@ const (
 	defaultTimerInterval    = 5 * time.Second
 )
 
-// DaemonOptions configures a lender Daemon.
-type DaemonOptions struct {
+// ServerOptions configures a lender Server.
+type ServerOptions struct {
 	Config           config.LenderConfig
 	Paths            config.Paths
 	Platform         platform.Platform
@@ -57,8 +57,8 @@ type DaemonOptions struct {
 	ConfigPath string
 }
 
-// Daemon is the lender-side TLS 1.3 + Yamux server and Claude Code lease execution engine.
-type Daemon struct {
+// Server is the lender-side TLS 1.3 + Yamux server and Claude Code lease execution engine.
+type Server struct {
 	cfg              config.LenderConfig
 	paths            config.Paths
 	plat             platform.Platform
@@ -106,8 +106,8 @@ type Daemon struct {
 	pairBackMu     sync.Mutex
 }
 
-// NewDaemon initializes a lender Daemon from opts.
-func NewDaemon(opts DaemonOptions) (*Daemon, error) {
+// NewServer initializes a lender Server from opts.
+func NewServer(opts ServerOptions) (*Server, error) {
 	cfg := opts.Config
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = config.DefaultListenAddr
@@ -207,7 +207,7 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 	if reg == nil {
 		reg = buildAdapterRegistry(cfg)
 	}
-	d := &Daemon{
+	d := &Server{
 		cfg:              cfg,
 		paths:            paths,
 		plat:             plat,
@@ -264,12 +264,12 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 // first agents.list (often right after pairing) is answered from cache
 // instead of waiting on a cold detection pass. Call it once the daemon is
 // configured and started.
-func (d *Daemon) WarmAgentCatalog() {
+func (d *Server) WarmAgentCatalog() {
 	d.agentCatalog.warm()
 }
 
 // Start binds the TLS 1.3 listener and begins accepting borrower connections.
-func (d *Daemon) Start(ctx context.Context) error {
+func (d *Server) Start(ctx context.Context) error {
 	d.mu.Lock()
 	if d.started || d.starting {
 		d.mu.Unlock()
@@ -327,7 +327,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 }
 
 // Addr returns the bound listener address, or empty string if not started.
-func (d *Daemon) Addr() string {
+func (d *Server) Addr() string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.listener == nil {
@@ -337,29 +337,29 @@ func (d *Daemon) Addr() string {
 }
 
 // SPKIPin returns the server TLS certificate's canonical SPKI fingerprint.
-func (d *Daemon) SPKIPin() string {
+func (d *Server) SPKIPin() string {
 	return d.spkiPin
 }
 
 // Quota returns the daemon's QuotaEngine.
-func (d *Daemon) Quota() *QuotaEngine {
+func (d *Server) Quota() *QuotaEngine {
 	return d.quota
 }
 
 // GeneratePairingCode generates a fresh single-use pairing code for a borrower to redeem.
-func (d *Daemon) GeneratePairingCode() (string, time.Time, error) {
+func (d *Server) GeneratePairingCode() (string, time.Time, error) {
 	return d.pairing.Generate()
 }
 
 // GenerateReversePairingCode generates a short-lived code for a lender this
 // machine is joining to pair back with, without replacing the active invite.
-func (d *Daemon) GenerateReversePairingCode() (string, time.Time, error) {
+func (d *Server) GenerateReversePairingCode() (string, time.Time, error) {
 	return d.pairing.GenerateReverse()
 }
 
 // RevokeLease permanently revokes leaseID, immediately cutting off MCP tools, tearing down
 // active sessions, notifying connected borrowers, and wiping the ephemeral lease directory.
-func (d *Daemon) RevokeLease(leaseID, reason string) (LeaseRecord, error) {
+func (d *Server) RevokeLease(leaseID, reason string) (LeaseRecord, error) {
 	if reason == "" {
 		reason = "revoked by lender"
 	}
@@ -368,13 +368,13 @@ func (d *Daemon) RevokeLease(leaseID, reason string) (LeaseRecord, error) {
 
 // RevokePeer marks peerID as revoked in peers.json, revokes all of its active
 // or paused leases, and disconnects any live sessions from that peer.
-func (d *Daemon) RevokePeer(peerID, reason string) error {
+func (d *Server) RevokePeer(peerID, reason string) error {
 	return d.revokePeer(peerID, reason, nil)
 }
 
 // revokePeer is RevokePeer, leaving the connection keep open so the borrower
 // that asked for it can still read the reply.
-func (d *Daemon) revokePeer(peerID, reason string, keep *peerConn) error {
+func (d *Server) revokePeer(peerID, reason string, keep *peerConn) error {
 	if strings.TrimSpace(peerID) == "" {
 		return errors.New("peer id must not be empty")
 	}
@@ -420,7 +420,7 @@ func (d *Daemon) revokePeer(peerID, reason string, keep *peerConn) error {
 // when available so CLI changes like `peers trust` or `peers remove` take effect
 // immediately). When peers.json exists and fails to load (e.g. corrupt JSON),
 // this fails closed rather than falling back to stale in-memory state.
-func (d *Daemon) lookupLivePeer(peerID string) (config.Peer, bool) {
+func (d *Server) lookupLivePeer(peerID string) (config.Peer, bool) {
 	d.peersMu.RLock()
 	defer d.peersMu.RUnlock()
 	if d.paths.PeersPath() != "" {
@@ -436,7 +436,7 @@ func (d *Daemon) lookupLivePeer(peerID string) (config.Peer, bool) {
 	return d.peers.GetByID(peerID)
 }
 
-func (d *Daemon) isPeerActive(peerID string) bool {
+func (d *Server) isPeerActive(peerID string) bool {
 	p, ok := d.lookupLivePeer(peerID)
 	return ok && !p.Revoked
 }
@@ -445,7 +445,7 @@ func (d *Daemon) isPeerActive(peerID string) bool {
 // handoff: their conversations are kept. Workspaces of leases that are
 // still running stay (without their credentials link) so a restarted daemon
 // can resume them; every other workspace is wiped.
-func (d *Daemon) Stop() error {
+func (d *Server) Stop() error {
 	d.mu.Lock()
 	if d.stopped {
 		d.mu.Unlock()
@@ -515,7 +515,7 @@ func (d *Daemon) Stop() error {
 
 // leaseResumable reports whether a lease is still running and not past its
 // end time, so its workspace is worth keeping across a restart.
-func (d *Daemon) leaseResumable(leaseID string, now time.Time) bool {
+func (d *Server) leaseResumable(leaseID string, now time.Time) bool {
 	rec, ok := d.quota.GetLease(leaseID)
 	if !ok || rec.IsTerminal() {
 		return false
@@ -527,7 +527,7 @@ func (d *Daemon) leaseResumable(leaseID string, now time.Time) bool {
 // running: it marks them as this daemon's and links the credentials again.
 // The sweep that follows wipes the rest. Conversations of leases that ended
 // while the daemon was down are forgotten.
-func (d *Daemon) adoptWorkspaces(bases []string, now time.Time) {
+func (d *Server) adoptWorkspaces(bases []string, now time.Time) {
 	for _, rec := range d.quota.ListLeases() {
 		if !d.leaseResumable(rec.ID, now) {
 			_ = d.conversations.DropLease(rec.ID)
@@ -573,13 +573,13 @@ func findLeaseWorkspace(bases []string, leaseID string) (string, bool) {
 	return "", false
 }
 
-func (d *Daemon) logf(format string, args ...any) {
+func (d *Server) logf(format string, args ...any) {
 	if d.logger != nil {
 		d.logger.Printf(format, args...)
 	}
 }
 
-func (d *Daemon) timerLoop() {
+func (d *Server) timerLoop() {
 	defer d.wg.Done()
 	ticker := time.NewTicker(d.timerInterval)
 	defer ticker.Stop()
@@ -593,7 +593,7 @@ func (d *Daemon) timerLoop() {
 	}
 }
 
-func (d *Daemon) handleQuotaTransition(tr QuotaTransition) {
+func (d *Server) handleQuotaTransition(tr QuotaTransition) {
 	switch tr.NewState {
 	case protocol.LeasePaused:
 		// A pause keeps sessions and conversations: tool calls fail at once,
@@ -673,7 +673,7 @@ func (d *Daemon) handleQuotaTransition(tr QuotaTransition) {
 // turn, so doing that on the calling goroutine would wait on itself. The cutoff gate is
 // tripped before this, so tool calls are already refused. Once the daemon is
 // stopping, Stop tears every session down itself.
-func (d *Daemon) goTeardown(fn func()) {
+func (d *Server) goTeardown(fn func()) {
 	d.mu.Lock()
 	if d.stopped {
 		d.mu.Unlock()
@@ -687,13 +687,13 @@ func (d *Daemon) goTeardown(fn func()) {
 	}()
 }
 
-func (d *Daemon) isStopped() bool {
+func (d *Server) isStopped() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.stopped
 }
 
-func (d *Daemon) getOrCreateLeaseGate(leaseID string) *CutoffGate {
+func (d *Server) getOrCreateLeaseGate(leaseID string) *CutoffGate {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if g, ok := d.leaseGates[leaseID]; ok {
@@ -704,7 +704,7 @@ func (d *Daemon) getOrCreateLeaseGate(leaseID string) *CutoffGate {
 	return g
 }
 
-func (d *Daemon) tripLeaseGate(leaseID, reason string) {
+func (d *Server) tripLeaseGate(leaseID, reason string) {
 	d.mu.Lock()
 	g := d.leaseGates[leaseID]
 	d.mu.Unlock()
@@ -713,13 +713,13 @@ func (d *Daemon) tripLeaseGate(leaseID, reason string) {
 	}
 }
 
-func (d *Daemon) resetLeaseGate(leaseID string) {
+func (d *Server) resetLeaseGate(leaseID string) {
 	d.mu.Lock()
 	d.leaseGates[leaseID] = NewCutoffGate()
 	d.mu.Unlock()
 }
 
-func (d *Daemon) getOrCreateLeaseWorkspace(lease LeaseRecord) (*LeaseWorkspace, error) {
+func (d *Server) getOrCreateLeaseWorkspace(lease LeaseRecord) (*LeaseWorkspace, error) {
 	if cur, ok := d.quota.GetLease(lease.ID); !ok || cur.IsTerminal() {
 		return nil, errors.New("lease has ended")
 	}
@@ -757,7 +757,7 @@ func (d *Daemon) getOrCreateLeaseWorkspace(lease LeaseRecord) (*LeaseWorkspace, 
 	return ws, nil
 }
 
-func (d *Daemon) cleanupLeaseWorkspace(leaseID string) {
+func (d *Server) cleanupLeaseWorkspace(leaseID string) {
 	d.mu.Lock()
 	ws := d.workspaces[leaseID]
 	delete(d.workspaces, leaseID)
@@ -768,7 +768,7 @@ func (d *Daemon) cleanupLeaseWorkspace(leaseID string) {
 	}
 }
 
-func (d *Daemon) leaseSessions(leaseID string) []*chatSession {
+func (d *Server) leaseSessions(leaseID string) []*chatSession {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	var out []*chatSession
@@ -780,13 +780,13 @@ func (d *Daemon) leaseSessions(leaseID string) []*chatSession {
 	return out
 }
 
-func (d *Daemon) lookupSession(id string) *chatSession {
+func (d *Server) lookupSession(id string) *chatSession {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.sessions[id]
 }
 
-func (d *Daemon) unregisterSession(s *chatSession) {
+func (d *Server) unregisterSession(s *chatSession) {
 	d.mu.Lock()
 	if d.sessions[s.id] == s {
 		delete(d.sessions, s.id)
@@ -801,13 +801,13 @@ func (d *Daemon) unregisterSession(s *chatSession) {
 	}
 }
 
-func (d *Daemon) setReleaseSummary(leaseID string, want bool) {
+func (d *Server) setReleaseSummary(leaseID string, want bool) {
 	d.mu.Lock()
 	d.releaseSummary[leaseID] = want
 	d.mu.Unlock()
 }
 
-func (d *Daemon) takeReleaseSummary(leaseID string) bool {
+func (d *Server) takeReleaseSummary(leaseID string) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	want := d.releaseSummary[leaseID]
@@ -817,7 +817,7 @@ func (d *Daemon) takeReleaseSummary(leaseID string) bool {
 
 // currentUsage returns the latest usage reading, probing the account when
 // none is fresh. A failed probe leaves usage unknown.
-func (d *Daemon) currentUsage(cancel <-chan struct{}) UsageReading {
+func (d *Server) currentUsage(cancel <-chan struct{}) UsageReading {
 	if r := d.quota.Reading(freshReadingAge); r.FiveHour != nil {
 		return r
 	}
@@ -846,7 +846,7 @@ func (d *Daemon) currentUsage(cancel <-chan struct{}) UsageReading {
 }
 
 // leaseStatus describes a lease for the borrower's /status.
-func (d *Daemon) leaseStatus(rec LeaseRecord) protocol.LeaseStatus {
+func (d *Server) leaseStatus(rec LeaseRecord) protocol.LeaseStatus {
 	snap := d.quota.Snapshot()
 	st := protocol.LeaseStatus{
 		TokenUsage:          rec.TokenUsage,
@@ -893,7 +893,7 @@ func (d *Daemon) leaseStatus(rec LeaseRecord) protocol.LeaseStatus {
 	return st
 }
 
-func (d *Daemon) notifyPeer(peerID string, msgType protocol.MessageType, payload any) {
+func (d *Server) notifyPeer(peerID string, msgType protocol.MessageType, payload any) {
 	d.mu.Lock()
 	list := append([]*peerConn(nil), d.peerClients[peerID]...)
 	d.mu.Unlock()
@@ -902,13 +902,13 @@ func (d *Daemon) notifyPeer(peerID string, msgType protocol.MessageType, payload
 	}
 }
 
-func (d *Daemon) registerPeerConn(peerID string, pc *peerConn) {
+func (d *Server) registerPeerConn(peerID string, pc *peerConn) {
 	d.mu.Lock()
 	d.peerClients[peerID] = append(d.peerClients[peerID], pc)
 	d.mu.Unlock()
 }
 
-func (d *Daemon) unregisterPeerConn(peerID string, pc *peerConn) {
+func (d *Server) unregisterPeerConn(peerID string, pc *peerConn) {
 	d.mu.Lock()
 	list := d.peerClients[peerID]
 	for i, cur := range list {
@@ -926,7 +926,7 @@ func (d *Daemon) unregisterPeerConn(peerID string, pc *peerConn) {
 // verifyPeerToken derives the authenticated peer strictly from the bearer token hash
 // in PeerStore (never trusting client-claimed names). Reloads peers.json when
 // available so out-of-band CLI revocations take effect immediately.
-func (d *Daemon) verifyPeerToken(req protocol.AuthRequest) (config.Peer, bool) {
+func (d *Server) verifyPeerToken(req protocol.AuthRequest) (config.Peer, bool) {
 	if req.Token == "" {
 		return config.Peer{}, false
 	}
@@ -957,7 +957,7 @@ func (d *Daemon) verifyPeerToken(req protocol.AuthRequest) (config.Peer, bool) {
 	return config.Peer{}, false
 }
 
-func (d *Daemon) addPairedPeer(name, spki string, endpoints protocol.EndpointInfo) (peer config.Peer, plaintextToken string, err error) {
+func (d *Server) addPairedPeer(name, spki string, endpoints protocol.EndpointInfo) (peer config.Peer, plaintextToken string, err error) {
 	token, hash, err := trust.GenerateToken()
 	if err != nil {
 		return config.Peer{}, "", err
@@ -989,7 +989,7 @@ func (d *Daemon) addPairedPeer(name, spki string, endpoints protocol.EndpointInf
 	return p, token, nil
 }
 
-func (d *Daemon) touchPeerLastSeen(peerID string) {
+func (d *Server) touchPeerLastSeen(peerID string) {
 	_ = d.upsertPeer(func(fresh *config.PeerStore) (config.Peer, bool) {
 		p, ok := fresh.GetByID(peerID)
 		if !ok || p.Revoked {
@@ -1004,7 +1004,7 @@ func (d *Daemon) touchPeerLastSeen(peerID string) {
 // fresh copy, saves it and adopts it as d.peers. Reloading first keeps
 // entries other processes wrote meanwhile, such as lenders added by
 // `agent-lend join` on a machine that both lends and borrows.
-func (d *Daemon) upsertPeer(pick func(fresh *config.PeerStore) (config.Peer, bool)) error {
+func (d *Server) upsertPeer(pick func(fresh *config.PeerStore) (config.Peer, bool)) error {
 	d.peersMu.Lock()
 	defer d.peersMu.Unlock()
 	fresh, err := config.LoadPeers(d.paths.PeersPath())

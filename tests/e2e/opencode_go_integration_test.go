@@ -128,7 +128,7 @@ esac
 			}
 			up := &openCodeGoUpstream{t: t, start: time.Now().UTC()}
 			d, err := daemon.StartDaemon(t.Context(), daemon.DaemonOptions{Paths: w.lenderPaths, Config: &cfg,
-				Lender: lender.DaemonOptions{Platform: w.plat, Adapters: reg, ProxyTransport: up},
+				Lender: lender.ServerOptions{Platform: w.plat, Adapters: reg, ProxyTransport: up},
 			})
 			if err != nil {
 				t.Fatal(err)

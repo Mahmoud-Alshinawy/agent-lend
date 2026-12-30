@@ -58,7 +58,7 @@ func TestDaemon_PairAuthLeaseOpenAndRevoke(t *testing.T) {
 	cfg.ListenAddr = "127.0.0.1:0"
 	cfg.DisplayName = "lender-box"
 
-	d, err := NewDaemon(DaemonOptions{
+	d, err := NewServer(ServerOptions{
 		Config:        cfg,
 		Paths:         paths,
 		Platform:      plat,
@@ -66,7 +66,7 @@ func TestDaemon_PairAuthLeaseOpenAndRevoke(t *testing.T) {
 		TimerInterval: 50 * time.Millisecond,
 	})
 	if err != nil {
-		t.Fatalf("NewDaemon: %v", err)
+		t.Fatalf("NewServer: %v", err)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

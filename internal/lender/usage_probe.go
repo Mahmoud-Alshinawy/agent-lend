@@ -36,7 +36,7 @@ func (e *QuotaEngine) ObserveExternal(agent string, windows proxypolicy.Windows)
 // refreshAccountUsage returns the freshest known usage reading for agent,
 // probing the provider once per cooldown when either 5h or weekly usage is
 // still missing or stale.
-func (d *Daemon) refreshAccountUsage(ctx context.Context, agent string) UsageReading {
+func (d *Server) refreshAccountUsage(ctx context.Context, agent string) UsageReading {
 	if d == nil || d.quota == nil {
 		return UsageReading{}
 	}
@@ -213,7 +213,7 @@ func (p *apiProxy) probeOpenCodeGoUsage(ctx context.Context) proxypolicy.Windows
 	return u.windows()
 }
 
-func (d *Daemon) refreshCatalogUsage(ctx context.Context, list []AgentAvailability) {
+func (d *Server) refreshCatalogUsage(ctx context.Context, list []AgentAvailability) {
 	if d == nil || d.proxy == nil || !d.proxy.liveProbes || d.quota == nil {
 		return
 	}

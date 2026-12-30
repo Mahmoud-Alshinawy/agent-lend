@@ -26,7 +26,7 @@ type DaemonOptions struct {
 	Config *config.LenderConfig
 	// Lender passes through test hooks (Platform, LauncherOpts, QuotaOpts,
 	// TimerInterval). Its Config and Paths fields are ignored.
-	Lender lender.DaemonOptions
+	Lender lender.ServerOptions
 	// DetectEndpoints finds this host's LAN and Tailscale addresses for
 	// pairing invites (defaults to protocol.DetectEndpoints).
 	DetectEndpoints func(context.Context) protocol.DetectedEndpoints
@@ -35,7 +35,7 @@ type DaemonOptions struct {
 // Daemon is a running lender daemon plus its local control channel.
 type Daemon struct {
 	foreground bool
-	*lender.Daemon
+	*lender.Server
 	cfg     config.LenderConfig
 	paths   config.Paths
 	control *controlServer
@@ -83,7 +83,7 @@ func StartDaemon(ctx context.Context, opts DaemonOptions) (*Daemon, error) {
 		// Started from lender.json: follow later `config set` policy changes.
 		lopts.ConfigPath = paths.LenderConfigPath()
 	}
-	ld, err := lender.NewDaemon(lopts)
+	ld, err := lender.NewServer(lopts)
 	if err != nil {
 		return nil, err
 	}
@@ -91,7 +91,7 @@ func StartDaemon(ctx context.Context, opts DaemonOptions) (*Daemon, error) {
 	if detect == nil {
 		detect = protocol.DetectEndpoints
 	}
-	d := &Daemon{foreground: opts.Foreground, Daemon: ld, cfg: cfg, paths: paths, detect: detect, broker: broker, shutdown: make(chan struct{})}
+	d := &Daemon{foreground: opts.Foreground, Server: ld, cfg: cfg, paths: paths, detect: detect, broker: broker, shutdown: make(chan struct{})}
 
 	ld.SetPeersChangedHandler(broker.peersChanged)
 
@@ -113,7 +113,7 @@ func StartDaemon(ctx context.Context, opts DaemonOptions) (*Daemon, error) {
 func (d *Daemon) Stop() error {
 	d.broker.Close()
 	_ = d.control.Close()
-	return d.Daemon.Stop()
+	return d.Server.Stop()
 }
 
 // RunDaemon runs the daemon until ctx is cancelled.

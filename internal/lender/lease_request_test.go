@@ -69,7 +69,7 @@ func TestDaemon_AsyncApprovalDoesNotBlockHeartbeatAndCancelsOnStop(t *testing.T)
 	cfg.ListenAddr = "127.0.0.1:0"
 	cfg.ApprovalTimeout = config.DurationOf(30 * time.Second)
 
-	d, err := NewDaemon(DaemonOptions{
+	d, err := NewServer(ServerOptions{
 		Config:   cfg,
 		Paths:    paths,
 		Platform: plat,
@@ -78,7 +78,7 @@ func TestDaemon_AsyncApprovalDoesNotBlockHeartbeatAndCancelsOnStop(t *testing.T)
 		LauncherOpts: []LauncherOption{WithProcessRunner(newFakeClaude()), WithLaunchStagger(0)},
 	})
 	if err != nil {
-		t.Fatalf("NewDaemon: %v", err)
+		t.Fatalf("NewServer: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -111,7 +111,7 @@ func TestDaemon_AsyncApprovalDoesNotBlockHeartbeatAndCancelsOnStop(t *testing.T)
 		t.Fatalf("expected immediate heartbeat.ack while approval pending, got (%+v, %v)", hbEnv, err)
 	}
 
-	// Daemon.Stop() MUST cancel the pending approval dialog and return promptly (not wait 30s).
+	// Server.Stop() MUST cancel the pending approval dialog and return promptly (not wait 30s).
 	stopDone := make(chan error, 1)
 	go func() { stopDone <- d.Stop() }()
 	select {
@@ -120,7 +120,7 @@ func TestDaemon_AsyncApprovalDoesNotBlockHeartbeatAndCancelsOnStop(t *testing.T)
 			t.Fatalf("Stop: %v", err)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatalf("Daemon.Stop() hung waiting for approval dialog")
+		t.Fatalf("Server.Stop() hung waiting for approval dialog")
 	}
 }
 
@@ -138,7 +138,7 @@ func TestDaemon_PerPeerAutoApproveAndRevokePeer(t *testing.T) {
 	cfg.ListenAddr = "127.0.0.1:0"
 	cfg.AutoApproveTrusted = false
 
-	d, err := NewDaemon(DaemonOptions{
+	d, err := NewServer(ServerOptions{
 		Config:   cfg,
 		Paths:    paths,
 		Platform: plat,
@@ -147,7 +147,7 @@ func TestDaemon_PerPeerAutoApproveAndRevokePeer(t *testing.T) {
 		LauncherOpts: []LauncherOption{WithProcessRunner(newFakeClaude()), WithLaunchStagger(0)},
 	})
 	if err != nil {
-		t.Fatalf("NewDaemon: %v", err)
+		t.Fatalf("NewServer: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

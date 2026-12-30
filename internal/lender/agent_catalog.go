@@ -255,7 +255,7 @@ func nonEmpty(s, fallback string) string {
 	return s
 }
 
-func (d *Daemon) detectAgents(ctx context.Context) []AgentDetection {
+func (d *Server) detectAgents(ctx context.Context) []AgentDetection {
 	cfg := d.policyConfig()
 	return detectAgents(ctx, d.adapters, d.launcher, d.proxy.creds, cfg)
 }
@@ -403,7 +403,7 @@ func (c *agentCatalog) startLocked() chan struct{} {
 
 // LendableAgents reports which agents this lender can lend right now under
 // its current config. refresh forces fresh detection (doctor uses it).
-func (d *Daemon) LendableAgents(ctx context.Context, refresh bool) ([]AgentAvailability, error) {
+func (d *Server) LendableAgents(ctx context.Context, refresh bool) ([]AgentAvailability, error) {
 	dets, err := d.agentCatalog.get(ctx, refresh)
 	if err != nil {
 		return nil, err
@@ -507,7 +507,7 @@ func DetectLendableAgents(ctx context.Context, cfg config.LenderConfig) []AgentA
 // (allow_experimental_agents, allowed_opencode_providers) re-read from
 // lender.json, so `agent-lend config set` applies without a restart. If the
 // file becomes unreadable, disable OpenCode requests until repaired.
-func (d *Daemon) policyConfig() config.LenderConfig {
+func (d *Server) policyConfig() config.LenderConfig {
 	cfg := d.cfg
 	if d.configPath == "" {
 		return cfg

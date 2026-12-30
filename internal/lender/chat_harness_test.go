@@ -89,7 +89,7 @@ type harnessOpts struct {
 // connection and, unless noLease, an approved lease.
 type chatHarness struct {
 	t       *testing.T
-	d       *Daemon
+	d       *Server
 	fc      *fakeClaude
 	plat    *fakePlatform
 	clock   *testClock
@@ -142,7 +142,7 @@ func newChatHarness(t *testing.T, o harnessOpts) *chatHarness {
 	if o.cfg != nil {
 		o.cfg(&cfg)
 	}
-	d, err := NewDaemon(DaemonOptions{
+	d, err := NewServer(ServerOptions{
 		Adapters: o.adapters,
 		Config:   cfg,
 		Paths:    h.paths,
@@ -156,7 +156,7 @@ func newChatHarness(t *testing.T, o harnessOpts) *chatHarness {
 		Logger:        log.New(h.logs, "", 0),
 	})
 	if err != nil {
-		t.Fatalf("NewDaemon: %v", err)
+		t.Fatalf("NewServer: %v", err)
 	}
 	h.d = d
 	if err := d.Start(context.Background()); err != nil {

@@ -45,7 +45,7 @@ func TestGeminiCatalogAndApproval(t *testing.T) {
 	if err := paths.SaveGeminiKey([]byte("test-fake-key-1234567890")); err != nil {
 		t.Fatal(err)
 	}
-	d := &Daemon{paths: paths, cfg: cfg}
+	d := &Server{paths: paths, cfg: cfg}
 	r := protocol.LeaseRequest{Agent: "agy", Provider: "gemini", Mode: protocol.ModeProxy, RequestedModel: proxypolicy.GeminiLite, Budget: proxypolicy.Dollar, MaxUSD: 1, USDVersion: protocol.USDVersion}
 	if !manualUSD("agy", r) || d.geminiLease(r) != nil || protocol.UsesUSD("agy", protocol.ModeChat) {
 		t.Fatal("incorrect financial policy")

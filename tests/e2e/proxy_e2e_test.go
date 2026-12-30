@@ -88,7 +88,7 @@ func proxyWorld(t *testing.T, up http.RoundTripper, registry *adapters.Registry)
 		d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{
 			Paths:  w.lenderPaths,
 			Config: &cfg,
-			Lender: lender.DaemonOptions{
+			Lender: lender.ServerOptions{
 				Platform: w.plat,
 				LauncherOpts: []lender.LauncherOption{
 					lender.WithProcessRunner(w.runner),

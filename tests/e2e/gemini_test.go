@@ -82,7 +82,7 @@ func geminiWorld(t *testing.T) (*world, *geminiTransport, config.Peer) {
 	cfg.AllowExperimentalAgents = false
 	cfg.AllowedModels = []string{proxypolicy.GeminiLite, proxypolicy.GeminiFlash}
 	up := &geminiTransport{t: t}
-	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{Paths: w.lenderPaths, Config: &cfg, Lender: lender.DaemonOptions{Platform: w.plat, Adapters: noAdapters, ProxyTransport: up, LauncherOpts: []lender.LauncherOption{lender.WithProcessRunner(w.runner)}}})
+	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{Paths: w.lenderPaths, Config: &cfg, Lender: lender.ServerOptions{Platform: w.plat, Adapters: noAdapters, ProxyTransport: up, LauncherOpts: []lender.LauncherOption{lender.WithProcessRunner(w.runner)}}})
 	if err != nil {
 		t.Fatal(err)
 	}
