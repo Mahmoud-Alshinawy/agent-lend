@@ -104,7 +104,7 @@ func TestCodexPrepareLockdown(t *testing.T) {
 	}
 	for _, p := range []string{spec.EphemeralDir, codexHome, spec.Dir} {
 		info, err := os.Stat(p)
-		if err != nil || info.Mode().Perm() != 0o700 {
+		if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o700) {
 			t.Fatalf("%s mode = %v, %v", p, info.Mode(), err)
 		}
 	}
@@ -115,7 +115,7 @@ func TestCodexPrepareLockdown(t *testing.T) {
 	}
 	config := string(cfg)
 	for _, want := range []string{
-		`model_catalog_json = "` + filepath.Join(codexHome, "catalog.json") + `"`,
+		"model_catalog_json = " + tomlString(filepath.Join(codexHome, "catalog.json")),
 		`sandbox_mode = "read-only"`,
 		`approval_policy = "never"`,
 		`web_search = "disabled"`,

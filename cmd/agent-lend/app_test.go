@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -142,7 +143,7 @@ func TestConfig_SetGet(t *testing.T) {
 		}
 	}
 	info, err := os.Stat(h.paths.LenderConfigPath())
-	if err != nil || info.Mode().Perm() != 0o600 {
+	if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o600) {
 		t.Errorf("lender.json: %v %v", info, err)
 	}
 }

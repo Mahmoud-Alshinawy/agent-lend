@@ -4,33 +4,7 @@ on:
   workflow_call:
   push:
     branches: ['**']
-    paths:
-      - 'internal/adapters/**'
-      - 'internal/platform/**'
-      - 'internal/lender/**'
-      - 'internal/proxypolicy/**'
-      - 'internal/daemon/**'
-      - 'internal/borrower/**'
-      - 'internal/protocol/**'
-      - 'cmd/agent-lend/**'
-      - 'cmd/agent-lendd/**'
-      - 'go.mod'
-      - 'go.sum'
-      - '.github/workflows/windows.yml'
   pull_request:
-    paths:
-      - 'internal/adapters/**'
-      - 'internal/platform/**'
-      - 'internal/lender/**'
-      - 'internal/proxypolicy/**'
-      - 'internal/daemon/**'
-      - 'internal/borrower/**'
-      - 'internal/protocol/**'
-      - 'cmd/agent-lend/**'
-      - 'cmd/agent-lendd/**'
-      - 'go.mod'
-      - 'go.sum'
-      - '.github/workflows/windows.yml'
 
 permissions:
   contents: read
@@ -48,5 +22,5 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Check console input, discovery, background probes, pairing and terminal cleanup
-        run: go test -count=1 -v -run '^(TestWindowsPicker.*|TestWindowsApproval.*|TestPackTaskDialog.*|TestCodexProxyWindowPicker|TestControlAgentDeadline|TestPicker.*|TestBackgroundCommand.*|TestWindowsRestart.*|TestWindowsInstall.*|TestPreferRoute|TestDialErrorsStayDistinct|TestBorrowedTerminalHandoff|TestNativeConsoleHandoff|TestAgentPath.*|TestAgentHelper.*|TestAgentExtensions|TestContinuationPeerReplacement|TestProxySummaryAvailability|TestOpenCodeProbeEnvironment|TestRecovery.*|TestQuotaDurableBorrowerSplit|TestQuotaImpossibleLegacyTotals|TestTokenLeaseRestart|TestTokenRequestBound|TestCleanupPreservesShellCursor|TestNativeUsePicksBeforeDial|TestControl_CloseKeepsSuccessor|TestDaemon_StopFreesPortBeforeControl|TestShutdownRequestStopsDaemon)$' ./internal/adapters ./internal/platform ./internal/daemon ./internal/protocol ./internal/borrower ./internal/lender ./cmd/agent-lend ./cmd/agent-lendd
+      - name: Run every test
+        run: go test -count=1 -v ./...

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -329,6 +330,10 @@ func TestAdapterSession_EndToEndMultiTurnResumeAndHandoff(t *testing.T) {
 	}
 	fakeCodexBin := filepath.Join(codexHome, "fake-codex")
 	fakeScript := "#!/bin/sh\ncase \"$*\" in *enabled=true*) echo '[{\"type\":\"additional_tools\",\"tools\":[{\"type\":\"namespace\",\"name\":\"functions\",\"tools\":[{\"name\":\"request_user_input\"}]}]}]';; *) echo '[]';; esac\n"
+	if runtime.GOOS == "windows" {
+		fakeCodexBin += ".cmd"
+		fakeScript = "@echo off\r\necho %* | findstr enabled=true >nul\r\nif errorlevel 1 (echo []) else (echo [{\"type\":\"additional_tools\",\"tools\":[{\"type\":\"namespace\",\"name\":\"functions\",\"tools\":[{\"name\":\"request_user_input\"}]}]}])\r\n"
+	}
 	if err := os.WriteFile(fakeCodexBin, []byte(fakeScript), 0o755); err != nil {
 		t.Fatal(err)
 	}

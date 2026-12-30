@@ -87,7 +87,7 @@ To run one test:
 go test ./internal/lender -run TestName -v
 ```
 
-The release workflow runs these checks when a version tag is pushed. A selected set of Windows tests also runs on relevant pushes and pull requests. The Linux tests do not run there, so your local results matter.
+The release workflow runs these checks when a version tag is pushed. The whole suite also runs on Windows for every push and pull request. It does not run on Linux there, so your local results matter.
 
 Tests against real agent CLIs are off by default. They use your logins, and may use quota:
 
@@ -95,7 +95,7 @@ Tests against real agent CLIs are off by default. They use your logins, and may 
 AGENT_LEND_AGENT_TESTS=1 go test -run Live -v ./internal/adapters/
 ```
 
-If you rename a test, or add one that Windows should run, update the list in `.github/workflows/windows.yml`.
+Tests must pass on both Linux and Windows.
 
 ## Name files
 

@@ -194,4 +194,4 @@ If the data path is too long for a Unix socket, `control.sock` goes in the temp 
 
 **Names used outside Go.** Binary names, service names, environment variables, `_mcp-bridge` and `_agy-hook` are used by installed services, running agents or packages.
 
-**Windows tests.** `.github/workflows/windows.yml` lists tests by name and packages by path. A renamed test silently stops running there, and a moved package needs its path updated in both the trigger list and the test command.
+**Windows tests.** `.github/workflows/windows.yml` runs the whole test suite. Windows ignores Unix file modes, so tests check private folders with `config.DirIsPrivate`.

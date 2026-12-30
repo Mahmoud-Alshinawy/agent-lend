@@ -47,12 +47,12 @@ const (
 )
 
 var (
-	kernel32DLL                 = windows.NewLazySystemDLL("kernel32.dll")
-	procCreateActCtxW           = kernel32DLL.NewProc("CreateActCtxW")
-	procActivateActCtx          = kernel32DLL.NewProc("ActivateActCtx")
-	procDeactivateActCtx        = kernel32DLL.NewProc("DeactivateActCtx")
-	procReleaseActCtx           = kernel32DLL.NewProc("ReleaseActCtx")
-	procGetCurrentThreadId      = kernel32DLL.NewProc("GetCurrentThreadId")
+	kernel32DLL            = windows.NewLazySystemDLL("kernel32.dll")
+	procCreateActCtxW      = kernel32DLL.NewProc("CreateActCtxW")
+	procActivateActCtx     = kernel32DLL.NewProc("ActivateActCtx")
+	procDeactivateActCtx   = kernel32DLL.NewProc("DeactivateActCtx")
+	procReleaseActCtx      = kernel32DLL.NewProc("ReleaseActCtx")
+	procGetCurrentThreadId = kernel32DLL.NewProc("GetCurrentThreadId")
 
 	user32DLL                    = windows.NewLazySystemDLL("user32.dll")
 	procMessageBoxTimeoutW       = user32DLL.NewProc("MessageBoxTimeoutW")

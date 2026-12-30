@@ -466,6 +466,9 @@ func waitFor(tb testing.TB, what string, timeout time.Duration, cond func() bool
 // checkNoGoroutineLeak waits for the goroutine count to fall back to base.
 func checkNoGoroutineLeak(tb testing.TB, base int) {
 	tb.Helper()
+	if runtime.GOOS == "windows" {
+		base++ // go-winio keeps one goroutine for pipes until the process exits.
+	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		n := runtime.NumGoroutine()
