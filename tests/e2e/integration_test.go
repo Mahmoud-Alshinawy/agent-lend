@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/service"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 )
 
 // buildCLI compiles cmd/agent-lend into a temporary directory.
@@ -128,7 +128,7 @@ func TestIntegration_CLI(t *testing.T) {
 	if out, errOut, code = borrower.run(t, "", "release"); code != 0 || !strings.Contains(out, leaseID) {
 		t.Fatalf("release: %d %s %s", code, out, errOut)
 	}
-	resp, err := service.Call(context.Background(), w.lenderPaths, service.ControlRequest{Op: service.OpStatus})
+	resp, err := daemon.Call(context.Background(), w.lenderPaths, daemon.ControlRequest{Op: daemon.OpStatus})
 	if err != nil {
 		t.Fatal(err)
 	}

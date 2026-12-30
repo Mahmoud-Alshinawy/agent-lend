@@ -19,9 +19,9 @@ import (
 	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
-	"github.com/agent-lend/agent-lend/internal/service"
 )
 
 const goLenderKey = "fake-go-lender-key"
@@ -127,7 +127,7 @@ esac
 				t.Fatal(err)
 			}
 			up := &openCodeGoUpstream{t: t, start: time.Now().UTC()}
-			d, err := service.StartDaemon(t.Context(), service.DaemonOptions{Paths: w.lenderPaths, Config: &cfg,
+			d, err := daemon.StartDaemon(t.Context(), daemon.DaemonOptions{Paths: w.lenderPaths, Config: &cfg,
 				Lender: lender.DaemonOptions{Platform: w.plat, Adapters: reg, ProxyTransport: up},
 			})
 			if err != nil {

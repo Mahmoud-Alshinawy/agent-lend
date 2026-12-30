@@ -11,9 +11,9 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
-	"github.com/agent-lend/agent-lend/internal/service"
 )
 
 func TestClaudeSessionMode(t *testing.T) {
@@ -189,7 +189,7 @@ exit 0
 	cfg.ClaudeBinary = filepath.Join(bin, "claude")
 	cfg.AutoApproveTrusted = false
 	approver := &countingApprover{}
-	d, err := service.StartDaemon(context.Background(), service.DaemonOptions{
+	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{
 		Paths:  l.paths,
 		Config: &cfg,
 		Lender: lender.DaemonOptions{

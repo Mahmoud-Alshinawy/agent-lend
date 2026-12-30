@@ -6,7 +6,7 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/agent-lend/agent-lend/internal/service"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 )
 
 const inviteTokenPrefix = "alend1:"
@@ -32,7 +32,7 @@ var errBadInvite = errors.New("that isn't a valid agent-lend invite; copy the wh
 
 // encodeInviteToken packs the lender's connection details and the pairing
 // code into one copy-pasteable string.
-func encodeInviteToken(p *service.PairInfo) string {
+func encodeInviteToken(p *daemon.PairInfo) string {
 	if p == nil {
 		return ""
 	}
@@ -51,7 +51,7 @@ func encodeInviteToken(p *service.PairInfo) string {
 
 // inviteCommand is the one line a lender shares. Without a detected address
 // the borrower has to add one, so the line says where.
-func inviteCommand(p *service.PairInfo) (cmd string, hasAddress bool) {
+func inviteCommand(p *daemon.PairInfo) (cmd string, hasAddress bool) {
 	cmd = "agent-lend join " + encodeInviteToken(p)
 	if p.LAN == "" && p.Tailscale == "" {
 		return cmd + " --lan <lender-host:port>", false

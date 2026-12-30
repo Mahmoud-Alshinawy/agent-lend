@@ -14,8 +14,8 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/platform"
-	"github.com/agent-lend/agent-lend/internal/service"
 )
 
 // Set at build time with -ldflags "-X main.version=...".
@@ -45,9 +45,9 @@ type app struct {
 	terminal  func() borrower.Terminal
 	dial      borrower.DialOptions
 	approver  platform.Approver
-	installer func() (*service.Installer, error)
+	installer func() (*daemon.Installer, error)
 	// daemon adjusts daemon options before start (tests inject mocks).
-	daemon func(*service.DaemonOptions)
+	daemon func(*daemon.DaemonOptions)
 	// spawnDaemon starts a background daemon for `api service start`
 	// (default: a detached `agent-lend daemon` process).
 	spawnDaemon func(config.Paths) error
@@ -61,7 +61,7 @@ func newApp(s streams) *app {
 		streams:   s,
 		paths:     config.ResolvePaths,
 		terminal:  func() borrower.Terminal { return borrower.StdTerminal() },
-		installer: service.NewInstaller,
+		installer: daemon.NewInstaller,
 	}
 }
 

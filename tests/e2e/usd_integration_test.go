@@ -19,9 +19,9 @@ import (
 	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
-	"github.com/agent-lend/agent-lend/internal/service"
 )
 
 type mockDeepSeek struct {
@@ -81,7 +81,7 @@ esac
 	up := &mockDeepSeek{t: t}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	d, err := service.StartDaemon(ctx, service.DaemonOptions{Paths: w.lenderPaths, Config: &cfg, Lender: lender.DaemonOptions{Platform: w.plat, Adapters: reg, ProxyTransport: up}})
+	d, err := daemon.StartDaemon(ctx, daemon.DaemonOptions{Paths: w.lenderPaths, Config: &cfg, Lender: lender.DaemonOptions{Platform: w.plat, Adapters: reg, ProxyTransport: up}})
 	if err != nil {
 		t.Fatal(err)
 	}

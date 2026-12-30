@@ -12,9 +12,9 @@ import (
 	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
-	"github.com/agent-lend/agent-lend/internal/service"
 )
 
 func TestBorrowSourcePicker(t *testing.T) {
@@ -236,7 +236,7 @@ func TestNativeAPIKeyBorrowAndResume(t *testing.T) {
 	cfg.ListenAddr = "127.0.0.1:0"
 	cfg.ClaudeBinary = filepath.Join(bin, "lender-claude-absent")
 	cfg.AllowedOpenCodeProviders = []string{"anthropic", "openai"}
-	d, err := service.StartDaemon(context.Background(), service.DaemonOptions{
+	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{
 		Paths: l.paths, Config: &cfg, Lender: lender.DaemonOptions{
 			Platform: approveAll{}, Adapters: reg,
 			LauncherOpts: []lender.LauncherOption{lender.WithCredentialsDir(t.TempDir())},

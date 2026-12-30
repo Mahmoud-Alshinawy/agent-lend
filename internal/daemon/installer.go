@@ -1,8 +1,8 @@
-// Package service runs the lender daemon in the background: it installs
+// Package daemon runs the lender daemon in the background: it installs
 // per-user auto-start entries (systemd --user, a LaunchAgent, or a Task
 // Scheduler logon task, none needing admin rights), hosts the daemon with a
 // local control channel for the CLI, and diagnoses the environment.
-package service
+package daemon
 
 import (
 	"context"

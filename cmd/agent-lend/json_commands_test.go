@@ -17,10 +17,10 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/platform"
 	"github.com/agent-lend/agent-lend/internal/protocol"
-	"github.com/agent-lend/agent-lend/internal/service"
 )
 
 // noProcesses is a substitute lender process runner: Claude counts as
@@ -50,12 +50,12 @@ func (fakeAnthropic) RoundTrip(r *http.Request) (*http.Response, error) {
 // apiPair is a lender (with a running daemon) and a paired borrower.
 type apiPair struct {
 	lender, borrower *harness
-	daemon           *service.Daemon
+	daemon           *daemon.Daemon
 	lenderID         string // the lender, as the borrower knows it
 	borrowerID       string // the borrower, as the lender knows it
 }
 
-func startAPILender(t *testing.T, h *harness, native platform.Platform) *service.Daemon {
+func startAPILender(t *testing.T, h *harness, native platform.Platform) *daemon.Daemon {
 	t.Helper()
 	if err := h.paths.EnsureDirs(); err != nil {
 		t.Fatal(err)
@@ -76,7 +76,7 @@ func startAPILender(t *testing.T, h *harness, native platform.Platform) *service
 		t.Fatal(err)
 	}
 	// No Config override: the daemon follows lender.json like a real one.
-	d, err := service.StartDaemon(context.Background(), service.DaemonOptions{
+	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{
 		Paths: h.paths,
 		Lender: lender.DaemonOptions{
 			Platform:       native,
@@ -99,9 +99,9 @@ func newAPIPair(t *testing.T) *apiPair {
 	p.daemon = startAPILender(t, p.lender, approveAll{})
 
 	var inv struct {
-		Pair        service.PairInfo `json:"pair"`
-		Command     string           `json:"command"`
-		InviteToken string           `json:"invite_token"`
+		Pair        daemon.PairInfo `json:"pair"`
+		Command     string          `json:"command"`
+		InviteToken string          `json:"invite_token"`
 	}
 	p.lender.apiJSON(t, &inv, "api", "invite")
 	if !strings.HasPrefix(inv.InviteToken, "alend1:") || !strings.Contains(inv.Command, inv.InviteToken) || inv.Pair.Code == "" || inv.Pair.SPKIPin == "" {
@@ -550,8 +550,8 @@ func TestAPI_InAppApprovalAndProxyServeLifecycle(t *testing.T) {
 	if _, found, _ := borrower.NewLeaseBook(p.borrower.paths.DataDir).Find(leaseID); found {
 		t.Error("released lease still in the lease book")
 	}
-	var status service.ControlResponse
-	if status, _ = service.Call(ctx, p.lender.paths, service.ControlRequest{Op: service.OpStatus}); status.Status == nil {
+	var status daemon.ControlResponse
+	if status, _ = daemon.Call(ctx, p.lender.paths, daemon.ControlRequest{Op: daemon.OpStatus}); status.Status == nil {
 		t.Fatal("no lender status")
 	}
 	for _, l := range status.Status.Leases {
@@ -579,7 +579,7 @@ func TestAPI_ProxyServeLenderRevokeAndEOF(t *testing.T) {
 	leaseID := serve.expect("ready")["lease"].(map[string]any)["lease_id"].(string)
 
 	var revoked struct {
-		Lease service.LeaseSummary `json:"lease"`
+		Lease daemon.LeaseSummary `json:"lease"`
 	}
 	p.lender.apiJSON(t, &revoked, "api", "revoke", "--lease", leaseID, "--reason", "need it back")
 	if revoked.Lease.ID != leaseID || revoked.Lease.State != "revoked" {
@@ -751,12 +751,12 @@ func TestAPI_ServiceStartStop(t *testing.T) {
 		h.stderr.Reset()
 		a := newApp(streams{in: strings.NewReader(""), out: &h.stdout, err: &h.stderr})
 		a.paths = func() (config.Paths, error) { return h.paths, nil }
-		a.installer = func() (*service.Installer, error) {
-			return &service.Installer{GOOS: "linux", Home: filepath.Dir(h.paths.ConfigDir), Exe: "/usr/local/bin/agent-lend",
+		a.installer = func() (*daemon.Installer, error) {
+			return &daemon.Installer{GOOS: "linux", Home: filepath.Dir(h.paths.ConfigDir), Exe: "/usr/local/bin/agent-lend",
 				Run: func(context.Context, string, ...string) ([]byte, error) { return nil, nil }}, nil
 		}
 		a.spawnDaemon = func(paths config.Paths) error {
-			d, err := service.StartDaemon(context.Background(), service.DaemonOptions{Paths: paths, Lender: lender.DaemonOptions{Platform: approveAll{}, TimerInterval: time.Hour}})
+			d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{Paths: paths, Lender: lender.DaemonOptions{Platform: approveAll{}, TimerInterval: time.Hour}})
 			if err != nil {
 				return err
 			}

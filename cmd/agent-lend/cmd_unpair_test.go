@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/config"
-	"github.com/agent-lend/agent-lend/internal/service"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 )
 
 func peersOf(t *testing.T, h *harness) []config.Peer {
@@ -33,7 +33,7 @@ func waitNoPeers(t *testing.T, h *harness) {
 }
 
 // pairBothWays pairs two lending machines with one invite.
-func pairBothWays(t *testing.T) (a, b *harness, da, db *service.Daemon) {
+func pairBothWays(t *testing.T) (a, b *harness, da, db *daemon.Daemon) {
 	t.Helper()
 	a, b = newHarness(t), newHarness(t)
 	da, db = startAPILender(t, a, approveAll{}), startAPILender(t, b, approveAll{})
@@ -106,7 +106,7 @@ func TestAPI_RemoveOfflineFriendIsDeliveredLater(t *testing.T) {
 	if err := config.SaveLenderConfig(b.paths.LenderConfigPath(), cfg); err != nil {
 		t.Fatal(err)
 	}
-	back, err := service.StartDaemon(context.Background(), service.DaemonOptions{Paths: b.paths})
+	back, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{Paths: b.paths})
 	if err != nil {
 		t.Fatal(err)
 	}

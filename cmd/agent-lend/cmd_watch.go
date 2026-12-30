@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/service"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 )
 
 func cmdWatch(ctx context.Context, a *app, args []string) error {
@@ -20,10 +20,10 @@ func cmdWatch(ctx context.Context, a *app, args []string) error {
 		return err
 	}
 
-	fetch := func() (*service.DaemonStatus, error) {
+	fetch := func() (*daemon.DaemonStatus, error) {
 		pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
-		resp, err := service.Call(pctx, paths, service.ControlRequest{Op: service.OpStatus})
+		resp, err := daemon.Call(pctx, paths, daemon.ControlRequest{Op: daemon.OpStatus})
 		if err != nil {
 			return nil, err
 		}
@@ -117,8 +117,8 @@ func cmdWatch(ctx context.Context, a *app, args []string) error {
 			if confirmRevokeID != "" {
 				if key == "y" || key == "Y" {
 					rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-					resp, rerr := service.Call(rctx, paths, service.ControlRequest{
-						Op:      service.OpRevoke,
+					resp, rerr := daemon.Call(rctx, paths, daemon.ControlRequest{
+						Op:      daemon.OpRevoke,
 						LeaseID: confirmRevokeID,
 						Reason:  "revoked from lender dashboard",
 					})
@@ -171,7 +171,7 @@ func cmdWatch(ctx context.Context, a *app, args []string) error {
 				redraw()
 			case "i", "I":
 				ictx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				resp, ierr := service.Call(ictx, paths, service.ControlRequest{Op: service.OpPair})
+				resp, ierr := daemon.Call(ictx, paths, daemon.ControlRequest{Op: daemon.OpPair})
 				cancel()
 				if ierr != nil {
 					notice = "Invite failed: " + ierr.Error()
@@ -190,11 +190,11 @@ func cmdWatch(ctx context.Context, a *app, args []string) error {
 	}
 }
 
-func activeWatchLeases(st *service.DaemonStatus) []service.LeaseSummary {
+func activeWatchLeases(st *daemon.DaemonStatus) []daemon.LeaseSummary {
 	if st == nil {
 		return nil
 	}
-	var out []service.LeaseSummary
+	var out []daemon.LeaseSummary
 	for _, l := range st.Leases {
 		if l.State == "active" || l.State == "paused" {
 			out = append(out, l)
@@ -203,7 +203,7 @@ func activeWatchLeases(st *service.DaemonStatus) []service.LeaseSummary {
 	return out
 }
 
-func renderWatchScreen(st *service.DaemonStatus, cursor int, notice, confirmLabel string, interactive bool, now time.Time) string {
+func renderWatchScreen(st *daemon.DaemonStatus, cursor int, notice, confirmLabel string, interactive bool, now time.Time) string {
 	var b strings.Builder
 	if st == nil {
 		b.WriteString("Lender daemon status unavailable.\n")
@@ -235,7 +235,7 @@ func renderWatchScreen(st *service.DaemonStatus, cursor int, notice, confirmLabe
 	fmt.Fprintf(&b, "  Claude weekly quota: %s\n\n", meter(st.WeeklyPct, st.WeeklyKnown))
 
 	active := activeWatchLeases(st)
-	var ended []service.LeaseSummary
+	var ended []daemon.LeaseSummary
 	for _, l := range st.Leases {
 		if l.State != "active" && l.State != "paused" {
 			ended = append(ended, l)

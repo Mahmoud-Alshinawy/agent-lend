@@ -21,9 +21,9 @@ import (
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/crypto"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
-	"github.com/agent-lend/agent-lend/internal/service"
 )
 
 // `agent-lend api` is the machine-readable bridge for apps (such as T3 Code)
@@ -184,16 +184,16 @@ func sanitizePeer(p config.Peer) apiPeer {
 }
 
 type apiDaemonInfo struct {
-	Running          bool                  `json:"running"`
-	ServiceInstalled bool                  `json:"service_installed"`
-	Status           *service.DaemonStatus `json:"status"`
+	Running          bool                 `json:"running"`
+	ServiceInstalled bool                 `json:"service_installed"`
+	Status           *daemon.DaemonStatus `json:"status"`
 }
 
 type apiCheck struct {
-	Name     string           `json:"name"`
-	Severity service.Severity `json:"severity"`
-	Detail   string           `json:"detail"`
-	Fix      string           `json:"fix"`
+	Name     string          `json:"name"`
+	Severity daemon.Severity `json:"severity"`
+	Detail   string          `json:"detail"`
+	Fix      string          `json:"fix"`
 }
 
 type apiOverviewReport struct {
@@ -251,11 +251,11 @@ func apiOverview(ctx context.Context, a *app, args []string) error {
 		if err != nil {
 			in = nil
 		}
-		checks := service.Doctor(ctx, service.DoctorEnv{
+		checks := daemon.Doctor(ctx, daemon.DoctorEnv{
 			GOOS: runtime.GOOS, Paths: paths, Installer: in, Getenv: os.Getenv,
-			LookPath: exec.LookPath, Stat: os.Stat, Run: service.ExecRunner,
-			Status: func(ctx context.Context) (*service.DaemonStatus, error) {
-				resp, err := service.Call(ctx, paths, service.ControlRequest{Op: service.OpStatus})
+			LookPath: exec.LookPath, Stat: os.Stat, Run: daemon.ExecRunner,
+			Status: func(ctx context.Context) (*daemon.DaemonStatus, error) {
+				resp, err := daemon.Call(ctx, paths, daemon.ControlRequest{Op: daemon.OpStatus})
 				return resp.Status, err
 			},
 		})
@@ -270,7 +270,7 @@ func apiOverview(ctx context.Context, a *app, args []string) error {
 func (a *app) daemonInfo(ctx context.Context, paths config.Paths) apiDaemonInfo {
 	var info apiDaemonInfo
 	pctx, cancel := context.WithTimeout(ctx, apiStatusProbeTTL)
-	resp, err := service.Call(pctx, paths, service.ControlRequest{Op: service.OpStatus})
+	resp, err := daemon.Call(pctx, paths, daemon.ControlRequest{Op: daemon.OpStatus})
 	cancel()
 	if err == nil {
 		info.Running, info.Status = true, resp.Status
@@ -385,7 +385,7 @@ func apiInvite(ctx context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
-	resp, err := service.Call(ctx, paths, service.ControlRequest{Op: service.OpPair})
+	resp, err := daemon.Call(ctx, paths, daemon.ControlRequest{Op: daemon.OpPair})
 	if err != nil {
 		return err
 	}
@@ -760,7 +760,7 @@ func apiService(ctx context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
-	installer := func() (*service.Installer, error) {
+	installer := func() (*daemon.Installer, error) {
 		in, err := a.installer()
 		if err == nil && in == nil {
 			err = errors.New("auto-start is not supported here")
@@ -815,7 +815,7 @@ func apiService(ctx context.Context, a *app, args []string) error {
 func daemonRunning(ctx context.Context, paths config.Paths) bool {
 	pctx, cancel := context.WithTimeout(ctx, apiStatusProbeTTL)
 	defer cancel()
-	_, err := service.Call(pctx, paths, service.ControlRequest{Op: service.OpStatus})
+	_, err := daemon.Call(pctx, paths, daemon.ControlRequest{Op: daemon.OpStatus})
 	return err == nil
 }
 
@@ -870,7 +870,7 @@ func stopDaemon(ctx context.Context, paths config.Paths) error {
 	if !daemonRunning(ctx, paths) {
 		return nil
 	}
-	if _, err := service.Call(ctx, paths, service.ControlRequest{Op: service.OpShutdown}); err != nil && !errors.Is(err, service.ErrDaemonNotRunning) {
+	if _, err := daemon.Call(ctx, paths, daemon.ControlRequest{Op: daemon.OpShutdown}); err != nil && !errors.Is(err, daemon.ErrDaemonNotRunning) {
 		return err
 	}
 	return waitDaemon(ctx, paths, false)
@@ -909,7 +909,7 @@ func apiRevoke(ctx context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
-	resp, err := service.Call(ctx, paths, service.ControlRequest{Op: service.OpRevoke, LeaseID: *id, Reason: *reason})
+	resp, err := daemon.Call(ctx, paths, daemon.ControlRequest{Op: daemon.OpRevoke, LeaseID: *id, Reason: *reason})
 	if err != nil {
 		return err
 	}
@@ -966,7 +966,7 @@ func apiApprovalsWatch(ctx context.Context, a *app, stdin io.Reader, args []stri
 		cancel()
 	}()
 	out := &ndjson{w: a.out}
-	err = service.WatchApprovals(ctx, paths, func(ev service.PendingApprovalEvent) error {
+	err = daemon.WatchApprovals(ctx, paths, func(ev daemon.PendingApprovalEvent) error {
 		out.emit(ev)
 		return nil
 	})
@@ -990,7 +990,7 @@ func apiApprovalsDecide(ctx context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := service.Call(ctx, paths, service.ControlRequest{Op: service.OpDecideApproval, ApprovalID: *id, Approved: *approve}); err != nil {
+	if _, err := daemon.Call(ctx, paths, daemon.ControlRequest{Op: daemon.OpDecideApproval, ApprovalID: *id, Approved: *approve}); err != nil {
 		return err
 	}
 	return writeJSON(a.out, map[string]bool{"ok": true})

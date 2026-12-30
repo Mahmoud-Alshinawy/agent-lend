@@ -13,9 +13,9 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
-	"github.com/agent-lend/agent-lend/internal/service"
 )
 
 func TestPick_SelectionValidationAndCancel(t *testing.T) {
@@ -197,7 +197,7 @@ func TestStopAndRevoke_QuickPickerForLentLeases(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	d, err := service.StartDaemon(context.Background(), service.DaemonOptions{
+	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{
 		Paths:  h.paths,
 		Config: &cfg,
 	})
@@ -388,7 +388,7 @@ func TestNativeUsePicksBeforeDial(t *testing.T) {
 }
 
 func TestLentWeeklyOnlyStatus(t *testing.T) {
-	l := service.LeaseSummary{Agent: "codex", Proxy: true, WeeklyCapPct: 10, WeeklyKnown: true, UsedWeeklyPct: 1.4}
+	l := daemon.LeaseSummary{Agent: "codex", Proxy: true, WeeklyCapPct: 10, WeeklyKnown: true, UsedWeeklyPct: 1.4}
 	got := formatLentOption(l, false)
 	if !strings.Contains(got, "estimated usage, wk 1.4%/10%") || strings.Contains(got, "5h") {
 		t.Fatal(got)
@@ -400,7 +400,7 @@ func TestLentWeeklyOnlyStatus(t *testing.T) {
 }
 
 func TestLentIncompleteUsage(t *testing.T) {
-	l := service.LeaseSummary{
+	l := daemon.LeaseSummary{
 		Agent: "codex", Proxy: true, State: string(protocol.LeaseActive),
 		WeeklyKnown: true, WeeklyCapPct: 5,
 		TokenUsage: protocol.TokenUsage{Requests: 1, Incomplete: 1},

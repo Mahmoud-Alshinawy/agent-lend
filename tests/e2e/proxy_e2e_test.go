@@ -17,9 +17,9 @@ import (
 	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
-	"github.com/agent-lend/agent-lend/internal/service"
 )
 
 const e2eLenderToken = "sk-ant-oat01-E2E-LENDER-TOKEN-abcdef0123"
@@ -85,7 +85,7 @@ func proxyWorld(t *testing.T, up http.RoundTripper, registry *adapters.Registry)
 	cfg.DisplayName = "lender-box"
 	start := func() {
 		t.Helper()
-		d, err := service.StartDaemon(context.Background(), service.DaemonOptions{
+		d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{
 			Paths:  w.lenderPaths,
 			Config: &cfg,
 			Lender: lender.DaemonOptions{

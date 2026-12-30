@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/borrower"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/protocol"
-	"github.com/agent-lend/agent-lend/internal/service"
 )
 
 // cmdUse implements `agent-lend use [agent] [prompt]` (alias: `borrow`):
@@ -351,7 +351,7 @@ func cmdLend(ctx context.Context, a *app, args []string) error {
 	paths, err := a.paths()
 	if err == nil {
 		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		_, callErr := service.Call(probeCtx, paths, service.ControlRequest{Op: service.OpStatus})
+		_, callErr := daemon.Call(probeCtx, paths, daemon.ControlRequest{Op: daemon.OpStatus})
 		cancel()
 		if callErr == nil {
 			fmt.Fprintln(a.out, "Lender daemon is already running. Use 'agent-lend status' or 'agent-lend invite'.")
@@ -483,7 +483,7 @@ func cmdStop(ctx context.Context, a *app, args []string) error {
 
 	type stopItem struct {
 		borrowed *borrower.BorrowedLease
-		lent     *service.LeaseSummary
+		lent     *daemon.LeaseSummary
 	}
 	var items []stopItem
 	hasBorrowed, hasLent := false, false
@@ -517,7 +517,7 @@ func cmdStop(ctx context.Context, a *app, args []string) error {
 				items = append(items, stopItem{lent: &l})
 				hasLent = true
 			}
-		case !errors.Is(err, service.ErrDaemonNotRunning):
+		case !errors.Is(err, daemon.ErrDaemonNotRunning):
 			return err
 		}
 	}

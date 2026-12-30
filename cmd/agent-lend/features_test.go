@@ -10,10 +10,10 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/gate"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
-	"github.com/agent-lend/agent-lend/internal/service"
 )
 
 type fakeRawTerm struct {
@@ -211,7 +211,7 @@ func TestPeers_ListTrustUntrustAndRemove(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	d, err := service.StartDaemon(context.Background(), service.DaemonOptions{Paths: h.paths, Config: &cfg})
+	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{Paths: h.paths, Config: &cfg})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,10 +229,10 @@ func TestPeers_ListTrustUntrustAndRemove(t *testing.T) {
 	}
 
 	// Untrusted ANSI escapes in peer/agent names are stripped by renderWatchScreen.
-	evilScreen := renderWatchScreen(&service.DaemonStatus{
+	evilScreen := renderWatchScreen(&daemon.DaemonStatus{
 		Name: "host\x1b[31m",
 		Addr: ":7433",
-		Leases: []service.LeaseSummary{{
+		Leases: []daemon.LeaseSummary{{
 			ID: "l-evil", Peer: "bad\x1b[2Jpeer", Agent: "claude\x1b[1m", State: "active",
 		}},
 	}, 0, "", "", false, now)

@@ -12,9 +12,9 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/platform"
-	"github.com/agent-lend/agent-lend/internal/service"
 )
 
 func cmdService(ctx context.Context, a *app, args []string) error {
@@ -54,7 +54,7 @@ func cmdService(ctx context.Context, a *app, args []string) error {
 			if err != nil {
 				return err
 			}
-			resp, err := service.Call(ctx, paths, service.ControlRequest{Op: service.OpStatus})
+			resp, err := daemon.Call(ctx, paths, daemon.ControlRequest{Op: daemon.OpStatus})
 			if err != nil {
 				return fmt.Errorf("auto-start installed, but the daemon did not respond; run agent-lend service restart: %w", err)
 			}
@@ -84,16 +84,16 @@ func cmdDoctor(ctx context.Context, a *app, args []string) error {
 		fmt.Fprintf(a.err, "auto-start check skipped: %v\n", err)
 		in = nil
 	}
-	checks := service.Doctor(ctx, service.DoctorEnv{
+	checks := daemon.Doctor(ctx, daemon.DoctorEnv{
 		GOOS:      runtime.GOOS,
 		Paths:     paths,
 		Installer: in,
 		Getenv:    os.Getenv,
 		LookPath:  exec.LookPath,
 		Stat:      os.Stat,
-		Run:       service.ExecRunner,
-		Status: func(ctx context.Context) (*service.DaemonStatus, error) {
-			resp, err := service.Call(ctx, paths, service.ControlRequest{Op: service.OpStatus})
+		Run:       daemon.ExecRunner,
+		Status: func(ctx context.Context) (*daemon.DaemonStatus, error) {
+			resp, err := daemon.Call(ctx, paths, daemon.ControlRequest{Op: daemon.OpStatus})
 			return resp.Status, err
 		},
 	})
@@ -103,7 +103,7 @@ func cmdDoctor(ctx context.Context, a *app, args []string) error {
 		if c.Fix != "" {
 			fmt.Fprintf(a.out, "       fix: %s\n", c.Fix)
 		}
-		failed = failed || c.Severity == service.Fail
+		failed = failed || c.Severity == daemon.Fail
 	}
 	a.printAgentChecks(ctx, paths)
 	if failed {
@@ -121,12 +121,12 @@ func cmdDaemon(ctx context.Context, a *app, args []string) error {
 		return err
 	}
 	logger := log.New(a.err, "agent-lend: ", log.LstdFlags)
-	opts := service.DaemonOptions{Paths: paths, Foreground: true}
+	opts := daemon.DaemonOptions{Paths: paths, Foreground: true}
 	opts.Lender.Logger = logger
 	if a.daemon != nil {
 		a.daemon(&opts)
 	}
-	d, err := service.StartDaemon(ctx, opts)
+	d, err := daemon.StartDaemon(ctx, opts)
 	if err != nil {
 		return err
 	}
@@ -146,7 +146,7 @@ func cmdDaemon(ctx context.Context, a *app, args []string) error {
 func (a *app) printAgentChecks(ctx context.Context, paths config.Paths) {
 	var list []lender.AgentAvailability
 	source := "daemon"
-	resp, err := service.Call(ctx, paths, service.ControlRequest{Op: service.OpAgents})
+	resp, err := daemon.Call(ctx, paths, daemon.ControlRequest{Op: daemon.OpAgents})
 	if err == nil && resp.Error == "" {
 		list = resp.Agents
 	} else {

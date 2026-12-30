@@ -12,9 +12,9 @@ import (
 	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
-	"github.com/agent-lend/agent-lend/internal/service"
 )
 
 func TestBudgetWarningBeforePicker(t *testing.T) {
@@ -95,7 +95,7 @@ case "$OPENCODE_CONFIG_CONTENT" in *127.0.0.1*deepseek*|*deepseek*127.0.0.1*) ex
 	cfg.AllowedOpenCodeProviders = []string{"deepseek"}
 	cfg.AutoApproveTrusted = true
 	approver := &countingApprover{}
-	d, err := service.StartDaemon(context.Background(), service.DaemonOptions{Paths: l.paths, Config: &cfg, Lender: lender.DaemonOptions{Platform: approver, Adapters: reg}})
+	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{Paths: l.paths, Config: &cfg, Lender: lender.DaemonOptions{Platform: approver, Adapters: reg}})
 	if err != nil {
 		t.Fatal(err)
 	}

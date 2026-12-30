@@ -10,8 +10,8 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/lender"
-	"github.com/agent-lend/agent-lend/internal/service"
 )
 
 var joinLineRE = regexp.MustCompile(`(?m)^  (agent-lend join \S+)$`)
@@ -39,7 +39,7 @@ func pairWith(t *testing.T, lenderSide, borrowerSide *harness) {
 
 func TestInviteToken_RoundTrip(t *testing.T) {
 	t.Parallel()
-	p := &service.PairInfo{
+	p := &daemon.PairInfo{
 		Code:      "SECRET-1234",
 		ExpiresAt: time.Now().Add(10 * time.Minute),
 		Name:      "my desktop",
@@ -92,8 +92,8 @@ func TestDecodeInvite_ErrorsNeverEchoTheInvite(t *testing.T) {
 
 func TestJoin_RejectsOverridesAndBadInvitesBeforeDialing(t *testing.T) {
 	t.Parallel()
-	tok := encodeInviteToken(&service.PairInfo{Code: "SECRET-9", Name: "box", LAN: "127.0.0.1:1", SPKIPin: "sha256:" + strings.Repeat("ab", 32)})
-	noAddr := encodeInviteToken(&service.PairInfo{Code: "SECRET-9", Name: "box", SPKIPin: "sha256:" + strings.Repeat("ab", 32)})
+	tok := encodeInviteToken(&daemon.PairInfo{Code: "SECRET-9", Name: "box", LAN: "127.0.0.1:1", SPKIPin: "sha256:" + strings.Repeat("ab", 32)})
+	noAddr := encodeInviteToken(&daemon.PairInfo{Code: "SECRET-9", Name: "box", SPKIPin: "sha256:" + strings.Repeat("ab", 32)})
 	for _, tt := range []struct {
 		name string
 		args []string
@@ -128,12 +128,12 @@ func TestJoin_RejectsOverridesAndBadInvitesBeforeDialing(t *testing.T) {
 	}
 }
 
-func startTestLender(t *testing.T, h *harness) *service.Daemon {
+func startTestLender(t *testing.T, h *harness) *daemon.Daemon {
 	t.Helper()
 	cfg := config.DefaultLenderConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
 	cfg.DisplayName = "lender box"
-	d, err := service.StartDaemon(context.Background(), service.DaemonOptions{
+	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{
 		Paths:  h.paths,
 		Config: &cfg,
 		Lender: lender.DaemonOptions{Platform: approveAll{}},
@@ -234,9 +234,9 @@ func TestInviteJoin_OnePasteSingleUse(t *testing.T) {
 
 func TestWatchScreen_InviteCommandOnItsOwnLine(t *testing.T) {
 	t.Parallel()
-	cmd, _ := inviteCommand(&service.PairInfo{Code: "C-1", Name: "box", LAN: "127.0.0.1:7433", SPKIPin: "sha256:aa"})
+	cmd, _ := inviteCommand(&daemon.PairInfo{Code: "C-1", Name: "box", LAN: "127.0.0.1:7433", SPKIPin: "sha256:aa"})
 	notice := "Invite (single use, until 12:00; share privately):\n" + cmd
-	screen := renderWatchScreen(&service.DaemonStatus{}, 0, notice, "", true, time.Now())
+	screen := renderWatchScreen(&daemon.DaemonStatus{}, 0, notice, "", true, time.Now())
 	plain := regexp.MustCompile("\x1b\\[[0-9;]*m").ReplaceAllString(screen, "")
 	if !regexp.MustCompile("(?m)^" + regexp.QuoteMeta(cmd) + "$").MatchString(plain) {
 		t.Errorf("join command not on a line of its own:\n%s", plain)

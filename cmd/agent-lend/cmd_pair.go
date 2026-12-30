@@ -12,8 +12,8 @@ import (
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/crypto"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/protocol"
-	"github.com/agent-lend/agent-lend/internal/service"
 )
 
 func cmdPair(ctx context.Context, a *app, args []string) error {
@@ -24,7 +24,7 @@ func cmdPair(ctx context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
-	resp, err := service.Call(ctx, paths, service.ControlRequest{Op: service.OpPair})
+	resp, err := daemon.Call(ctx, paths, daemon.ControlRequest{Op: daemon.OpPair})
 	if err != nil {
 		return err
 	}
@@ -186,7 +186,7 @@ var errNotLending = errors.New("agent-lend is not running as a lender on this de
 func reverseInvite(ctx context.Context, paths config.Paths, myName string) *protocol.ReverseInvite {
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	resp, err := service.Call(cctx, paths, service.ControlRequest{Op: service.OpPairReverse})
+	resp, err := daemon.Call(cctx, paths, daemon.ControlRequest{Op: daemon.OpPairReverse})
 	if err != nil || resp.Pair == nil || (resp.Pair.LAN == "" && resp.Pair.Tailscale == "") {
 		return nil
 	}

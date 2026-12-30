@@ -10,18 +10,18 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
-	"github.com/agent-lend/agent-lend/internal/service"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 )
 
-func activeLentLeases(ctx context.Context, paths config.Paths) ([]service.LeaseSummary, error) {
-	resp, err := service.Call(ctx, paths, service.ControlRequest{Op: service.OpStatus})
+func activeLentLeases(ctx context.Context, paths config.Paths) ([]daemon.LeaseSummary, error) {
+	resp, err := daemon.Call(ctx, paths, daemon.ControlRequest{Op: daemon.OpStatus})
 	if err != nil {
 		return nil, err
 	}
 	if resp.Status == nil {
 		return nil, nil
 	}
-	var out []service.LeaseSummary
+	var out []daemon.LeaseSummary
 	for _, l := range resp.Status.Leases {
 		if l.State == "active" || l.State == "paused" {
 			out = append(out, l)
@@ -31,7 +31,7 @@ func activeLentLeases(ctx context.Context, paths config.Paths) ([]service.LeaseS
 }
 
 func revokeLease(ctx context.Context, a *app, paths config.Paths, leaseID, reason string) error {
-	resp, err := service.Call(ctx, paths, service.ControlRequest{Op: service.OpRevoke, LeaseID: leaseID, Reason: reason})
+	resp, err := daemon.Call(ctx, paths, daemon.ControlRequest{Op: daemon.OpRevoke, LeaseID: leaseID, Reason: reason})
 	if err != nil {
 		return err
 	}
@@ -80,7 +80,7 @@ func cmdRevoke(ctx context.Context, a *app, args []string) error {
 
 type statusReport struct {
 	Borrowed []borrower.BorrowedLease `json:"borrowed"`
-	Lender   *service.DaemonStatus    `json:"lender"`
+	Lender   *daemon.DaemonStatus     `json:"lender"`
 }
 
 func cmdStatus(ctx context.Context, a *app, args []string) error {
@@ -104,11 +104,11 @@ func cmdStatus(ctx context.Context, a *app, args []string) error {
 			report.Borrowed = append(report.Borrowed, l)
 		}
 	}
-	resp, err := service.Call(ctx, paths, service.ControlRequest{Op: service.OpStatus})
+	resp, err := daemon.Call(ctx, paths, daemon.ControlRequest{Op: daemon.OpStatus})
 	switch {
 	case err == nil:
 		report.Lender = resp.Status
-	case !errors.Is(err, service.ErrDaemonNotRunning):
+	case !errors.Is(err, daemon.ErrDaemonNotRunning):
 		return err
 	}
 

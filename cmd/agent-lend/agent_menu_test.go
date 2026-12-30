@@ -10,10 +10,10 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
 	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/platform"
 	"github.com/agent-lend/agent-lend/internal/protocol"
-	"github.com/agent-lend/agent-lend/internal/service"
 )
 
 type fakeSource struct {
@@ -234,7 +234,7 @@ func TestUse_RefusesUnlendableAgentsBeforeApproval(t *testing.T) {
 	cfg.DisplayName = "lender box"
 	cfg.ClaudeBinary = "/nonexistent/agent-lend-test/claude"
 	cfg.AllowedOpenCodeProviders = []string{"openai"}
-	d, err := service.StartDaemon(context.Background(), service.DaemonOptions{
+	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{
 		Paths:  lenderSide.paths,
 		Config: &cfg,
 		Lender: lender.DaemonOptions{Platform: approver, Adapters: reg},

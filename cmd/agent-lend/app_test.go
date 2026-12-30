@@ -11,9 +11,9 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/platform"
-	"github.com/agent-lend/agent-lend/internal/service"
 )
 
 type harness struct {
@@ -40,8 +40,8 @@ func (h *harness) run(t *testing.T, stdin string, args ...string) int {
 	h.stderr.Reset()
 	a := newApp(streams{in: strings.NewReader(stdin), out: &h.stdout, err: &h.stderr})
 	a.paths = func() (config.Paths, error) { return h.paths, nil }
-	a.installer = func() (*service.Installer, error) {
-		return &service.Installer{
+	a.installer = func() (*daemon.Installer, error) {
+		return &daemon.Installer{
 			GOOS: "linux",
 			Home: filepath.Dir(h.paths.ConfigDir),
 			Exe:  "/usr/local/bin/agent-lend",
@@ -229,7 +229,7 @@ func TestPairJoinStatusRevoke(t *testing.T) {
 	cfg := config.DefaultLenderConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
 	cfg.DisplayName = "lender box"
-	d, err := service.StartDaemon(context.Background(), service.DaemonOptions{
+	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{
 		Paths:  lenderSide.paths,
 		Config: &cfg,
 		Lender: lender.DaemonOptions{Platform: approveAll{}},
@@ -286,7 +286,7 @@ func TestDaemon_StopsOnCancel(t *testing.T) {
 	}
 	a := newApp(streams{in: strings.NewReader(""), out: &h.stdout, err: &h.stderr})
 	a.paths = func() (config.Paths, error) { return h.paths, nil }
-	a.daemon = func(o *service.DaemonOptions) { o.Lender.Platform = approveAll{} }
+	a.daemon = func(o *daemon.DaemonOptions) { o.Lender.Platform = approveAll{} }
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan int, 1)
@@ -294,7 +294,7 @@ func TestDaemon_StopsOnCancel(t *testing.T) {
 
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		if _, err := service.Call(context.Background(), h.paths, service.ControlRequest{Op: service.OpStatus}); err == nil {
+		if _, err := daemon.Call(context.Background(), h.paths, daemon.ControlRequest{Op: daemon.OpStatus}); err == nil {
 			break
 		}
 		if time.Now().After(deadline) {

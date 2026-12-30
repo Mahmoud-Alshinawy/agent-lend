@@ -14,8 +14,8 @@ import (
 	"syscall"
 
 	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/lender"
-	"github.com/agent-lend/agent-lend/internal/service"
 )
 
 // Set at build time with -ldflags "-X main.version=...".
@@ -58,12 +58,12 @@ func run(args []string, stdin io.Reader, stdout io.Writer) int {
 	defer func() { _ = logFile.Close() }()
 	logger := log.New(logFile, "agent-lendd: ", log.LstdFlags)
 
-	opts := service.DaemonOptions{Paths: paths}
+	opts := daemon.DaemonOptions{Paths: paths}
 	opts.Lender.Logger = logger
 	if cli := siblingCLI(); cli != "" {
 		opts.Lender.LauncherOpts = []lender.LauncherOption{lender.WithSelfExecutable(cli)}
 	}
-	d, err := service.StartDaemon(ctx, opts)
+	d, err := daemon.StartDaemon(ctx, opts)
 	if err != nil {
 		logger.Printf("start: %v", err)
 		return 1

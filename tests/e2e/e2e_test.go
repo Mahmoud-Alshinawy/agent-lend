@@ -13,10 +13,10 @@ import (
 	"github.com/agent-lend/agent-lend/internal/adapters"
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/gate"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
-	"github.com/agent-lend/agent-lend/internal/service"
 )
 
 const stepTimeout = 15 * time.Second
@@ -27,7 +27,7 @@ type world struct {
 	project       string
 	plat          *fakePlatform
 	runner        *mockRunner
-	daemon        *service.Daemon
+	daemon        *daemon.Daemon
 	approver      *fakeApprover
 }
 
@@ -56,7 +56,7 @@ func newWorld(t *testing.T, script claudeScript) *world {
 	cfg.ListenAddr = "127.0.0.1:0"
 	cfg.DisplayName = "lender-box"
 	cfg.ReservePct = 25
-	d, err := service.StartDaemon(context.Background(), service.DaemonOptions{
+	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{
 		Paths:  w.lenderPaths,
 		Config: &cfg,
 		Lender: lender.DaemonOptions{
@@ -84,7 +84,7 @@ func newWorld(t *testing.T, script claudeScript) *world {
 func (w *world) join(t *testing.T) config.Peer {
 	t.Helper()
 	ctx := context.Background()
-	resp, err := service.Call(ctx, w.lenderPaths, service.ControlRequest{Op: service.OpPair})
+	resp, err := daemon.Call(ctx, w.lenderPaths, daemon.ControlRequest{Op: daemon.OpPair})
 	if err != nil {
 		t.Fatalf("pair: %v", err)
 	}
@@ -319,7 +319,7 @@ func TestEndToEnd(t *testing.T) {
 		term.typeKeys(t, "before-revoke\n")
 		waitFor(t, "ready", stepTimeout, func() bool { return strings.Contains(term.screen(), "echo:before-revoke") })
 
-		resp, err := service.Call(ctx, w.lenderPaths, service.ControlRequest{Op: service.OpRevoke, LeaseID: leaseB.LeaseID, Reason: "need it back"})
+		resp, err := daemon.Call(ctx, w.lenderPaths, daemon.ControlRequest{Op: daemon.OpRevoke, LeaseID: leaseB.LeaseID, Reason: "need it back"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -329,7 +329,7 @@ func TestEndToEnd(t *testing.T) {
 		if res := awaitSession(t, done); !strings.Contains(res.Reason, "need it back") {
 			t.Errorf("session reason = %q", res.Reason)
 		}
-		status, err := service.Call(ctx, w.lenderPaths, service.ControlRequest{Op: service.OpStatus})
+		status, err := daemon.Call(ctx, w.lenderPaths, daemon.ControlRequest{Op: daemon.OpStatus})
 		if err != nil || len(status.Status.Leases) != 2 {
 			t.Fatalf("status = %+v, %v", status.Status, err)
 		}
@@ -374,7 +374,7 @@ func TestEndToEnd(t *testing.T) {
 				t.Error("a mock claude process outlived the daemon")
 			}
 		}
-		if _, err := service.Call(ctx, w.lenderPaths, service.ControlRequest{Op: service.OpStatus}); !errors.Is(err, service.ErrDaemonNotRunning) {
+		if _, err := daemon.Call(ctx, w.lenderPaths, daemon.ControlRequest{Op: daemon.OpStatus}); !errors.Is(err, daemon.ErrDaemonNotRunning) {
 			t.Errorf("control channel still answers after Stop: %v", err)
 		}
 	})

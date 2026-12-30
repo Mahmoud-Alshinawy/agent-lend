@@ -12,7 +12,7 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
-	"github.com/agent-lend/agent-lend/internal/service"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 )
 
 func cmdPeers(ctx context.Context, a *app, args []string) error {
@@ -258,12 +258,12 @@ func removePeer(ctx context.Context, paths config.Paths, target config.Peer, rea
 // revokeBorrower asks a running daemon to end a borrower's leases and drop
 // its live connections. With no daemon running there is nothing live to end.
 func revokeBorrower(ctx context.Context, paths config.Paths, target config.Peer, reason string) error {
-	_, err := service.Call(ctx, paths, service.ControlRequest{
-		Op:     service.OpRevokePeer,
+	_, err := daemon.Call(ctx, paths, daemon.ControlRequest{
+		Op:     daemon.OpRevokePeer,
 		PeerID: target.ID,
 		Reason: reason,
 	})
-	if err != nil && !errors.Is(err, service.ErrDaemonNotRunning) {
+	if err != nil && !errors.Is(err, daemon.ErrDaemonNotRunning) {
 		return err
 	}
 	return nil

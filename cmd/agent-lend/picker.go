@@ -13,8 +13,8 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/protocol"
-	"github.com/agent-lend/agent-lend/internal/service"
 )
 
 var errPickCancelled = errors.New("cancelled")
@@ -374,7 +374,7 @@ func formatBorrowedOption(l borrower.BorrowedLease, tag bool) string {
 	return fmt.Sprintf("%s%s @ %s", prefix, agent, peer)
 }
 
-func formatLentOption(l service.LeaseSummary, tag bool) string {
+func formatLentOption(l daemon.LeaseSummary, tag bool) string {
 	agent := sanitizeMenuText(l.Agent)
 	if agent == "" {
 		agent = "claude"

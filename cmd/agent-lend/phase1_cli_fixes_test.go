@@ -9,8 +9,8 @@ import (
 	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/protocol"
-	"github.com/agent-lend/agent-lend/internal/service"
 )
 
 func TestNaNAndInfFlagsRejected(t *testing.T) {
@@ -67,7 +67,7 @@ func TestLendRejectsBogusFlagEvenWhenDaemonRunning(t *testing.T) {
 	h := newHarness(t)
 	cfg := config.DefaultLenderConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
-	d, err := service.StartDaemon(context.Background(), service.DaemonOptions{Paths: h.paths, Config: &cfg})
+	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{Paths: h.paths, Config: &cfg})
 	if err != nil {
 		t.Fatal(err)
 	}
