@@ -9,9 +9,9 @@ import (
 	"testing"
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 	"github.com/hashicorp/yamux"
 )
 
@@ -94,17 +94,17 @@ func TestUSDBlockedPersistsAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = e.CreateLease(testUSDLease("l1", "opencode", "deepseek", protocol.ModeProxy, 2*apiproxy.Dollar))
+	_, err = e.CreateLease(testUSDLease("l1", "opencode", "deepseek", protocol.ModeProxy, 2*proxypolicy.Dollar))
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan := fixedPlan(50 * apiproxy.Cent)
+	plan := fixedPlan(50 * proxypolicy.Cent)
 	hold, _, err := e.reserveUSD("l1", plan)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Overrun charge sets usdBlocked = true and persists it.
-	if err := e.settleUSD("l1", hold, &apiproxy.USDUsage{Input: 10, Output: 10, Charge: 60 * apiproxy.Cent}); err == nil {
+	if err := e.settleUSD("l1", hold, &proxypolicy.USDUsage{Input: 10, Output: 10, Charge: 60 * proxypolicy.Cent}); err == nil {
 		t.Fatal("expected errLedger on overrun")
 	}
 
@@ -113,7 +113,7 @@ func TestUSDBlockedPersistsAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = reloaded.CreateLease(testUSDLease("l2", "opencode", "deepseek", protocol.ModeProxy, 2*apiproxy.Dollar))
+	_, err = reloaded.CreateLease(testUSDLease("l2", "opencode", "deepseek", protocol.ModeProxy, 2*proxypolicy.Dollar))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +173,7 @@ func TestMinUSDBudgetRejectedAtApproval(t *testing.T) {
 			Provider:   "openrouter",
 			Mode:       mode,
 			USDVersion: protocol.USDVersion,
-			Budget:     25 * apiproxy.Cent,
+			Budget:     25 * proxypolicy.Cent,
 			MaxUSD:     0.25,
 			MaxHours:   1,
 		})

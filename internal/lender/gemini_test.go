@@ -5,9 +5,9 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 func TestGeminiSubscriptionIsolation(t *testing.T) {
@@ -17,7 +17,7 @@ func TestGeminiSubscriptionIsolation(t *testing.T) {
 	}
 	for _, p := range []LeaseCreateParams{
 		{ID: "chat", PeerID: "p", Agent: "agy", Mode: protocol.ModeChat},
-		{ID: "native", PeerID: "p", Agent: "agy", Mode: protocol.ModeProxy, Provider: "gemini", Budget: apiproxy.Dollar, MaxUSD: 1},
+		{ID: "native", PeerID: "p", Agent: "agy", Mode: protocol.ModeProxy, Provider: "gemini", Budget: proxypolicy.Dollar, MaxUSD: 1},
 	} {
 		if _, err := e.CreateLease(p); err != nil {
 			t.Fatal(err)
@@ -46,17 +46,17 @@ func TestGeminiCatalogAndApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := &Daemon{paths: paths, cfg: cfg}
-	r := protocol.LeaseRequest{Agent: "agy", Provider: "gemini", Mode: protocol.ModeProxy, RequestedModel: apiproxy.GeminiLite, Budget: apiproxy.Dollar, MaxUSD: 1, USDVersion: protocol.USDVersion}
+	r := protocol.LeaseRequest{Agent: "agy", Provider: "gemini", Mode: protocol.ModeProxy, RequestedModel: proxypolicy.GeminiLite, Budget: proxypolicy.Dollar, MaxUSD: 1, USDVersion: protocol.USDVersion}
 	if !manualUSD("agy", r) || d.geminiLease(r) != nil || protocol.UsesUSD("agy", protocol.ModeChat) {
 		t.Fatal("incorrect financial policy")
 	}
-	r.Budget, r.MaxUSD = 50*apiproxy.Cent, 0.5
-	r.RequestedModel = apiproxy.GeminiFlash
+	r.Budget, r.MaxUSD = 50*proxypolicy.Cent, 0.5
+	r.RequestedModel = proxypolicy.GeminiFlash
 	if d.geminiLease(r) == nil {
 		t.Fatal("unaffordable model accepted")
 	}
-	r.RequestedModel = apiproxy.GeminiLite
-	cfg.AllowedModels = []string{apiproxy.GeminiFlash}
+	r.RequestedModel = proxypolicy.GeminiLite
+	cfg.AllowedModels = []string{proxypolicy.GeminiFlash}
 	if geminiAvailable(paths, cfg) {
 		t.Fatal("missing auxiliary model")
 	}

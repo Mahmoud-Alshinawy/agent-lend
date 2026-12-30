@@ -4,8 +4,8 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 func isClaudeLease(r *LeaseRecord) bool {
@@ -92,17 +92,17 @@ func (e *QuotaEngine) ingestAdapterSampleForSession(leaseID, sessionID string, s
 		rec.addActivity(activityTurns, float64(deltaTurns), now)
 	}
 
-	read := func(used *float64, reset *int64) *apiproxy.Window {
+	read := func(used *float64, reset *int64) *proxypolicy.Window {
 		if used == nil {
 			return nil
 		}
-		w := &apiproxy.Window{UsedPct: *used}
+		w := &proxypolicy.Window{UsedPct: *used}
 		if reset != nil && *reset > 0 {
 			w.ResetsAt = time.Unix(*reset, 0).UTC()
 		}
 		return w
 	}
-	windows := apiproxy.Windows{
+	windows := proxypolicy.Windows{
 		FiveHour: read(sample.FiveHourUsedPct, sample.FiveHourResetsAt),
 		SevenDay: read(sample.SevenDayUsedPct, sample.SevenDayResetsAt),
 	}

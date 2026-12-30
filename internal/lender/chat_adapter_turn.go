@@ -13,9 +13,9 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 func buildAdapterRegistry(cfg config.LenderConfig) *adapters.Registry {
@@ -76,7 +76,7 @@ func validateAdapterLeaseRequest(ctx context.Context, reg *adapters.Registry, cf
 			}
 			return nil, fmt.Errorf("opencode provider %q is not in lender's allowed_opencode_providers (%s)", req.Provider, strings.Join(cfg.AllowedOpenCodeProviders, ", "))
 		}
-		if strings.EqualFold(strings.TrimSpace(req.Provider), apiproxy.OpenCodeConsoleProvider) && req.Mode != protocol.ModeProxy {
+		if strings.EqualFold(strings.TrimSpace(req.Provider), proxypolicy.OpenCodeConsoleProvider) && req.Mode != protocol.ModeProxy {
 			return nil, errors.New("OpenCode Console paid API lending requires proxy mode")
 		}
 	}

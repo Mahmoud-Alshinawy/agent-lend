@@ -8,7 +8,7 @@ on:
       - 'internal/adapters/**'
       - 'internal/platform/**'
       - 'internal/lender/**'
-      - 'internal/apiproxy/**'
+      - 'internal/proxypolicy/**'
       - 'internal/daemon/**'
       - 'internal/borrower/**'
       - 'internal/protocol/**'

@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 func (e *QuotaEngine) windowsLocked(agent string) *agentWindowState {
@@ -65,7 +65,7 @@ func (r *LeaseRecord) expireActivity(now time.Time) {
 
 func validPct(p float64) bool { return p >= 0 && p <= 100 }
 
-func (e *QuotaEngine) accountLocked(agent string, windows apiproxy.Windows, started, now time.Time, borrower bool) []QuotaTransition {
+func (e *QuotaEngine) accountLocked(agent string, windows proxypolicy.Windows, started, now time.Time, borrower bool) []QuotaTransition {
 	ws := e.windowsLocked(agent)
 	if started.IsZero() || started.After(now) {
 		started = now
@@ -105,7 +105,7 @@ func (e *QuotaEngine) accountLocked(agent string, windows apiproxy.Windows, star
 // applyWindowLocked handles account-wide readings identically for native
 // proxies and chat. The account reserve uses raw high-water readings even
 // when an increase cannot be attributed to any particular borrower.
-func (e *QuotaEngine) applyWindowLocked(agent string, ws *agentWindowState, w apiproxy.Window, weekly, borrower bool, started, now time.Time) []QuotaTransition {
+func (e *QuotaEngine) applyWindowLocked(agent string, ws *agentWindowState, w proxypolicy.Window, weekly, borrower bool, started, now time.Time) []QuotaTransition {
 	window, duration := &ws.fiveHour, 5*time.Hour
 	if weekly {
 		window, duration = &ws.sevenDay, 7*24*time.Hour

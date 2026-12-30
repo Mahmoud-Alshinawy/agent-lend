@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 func TestCodexWeeklyProxyFollowups(t *testing.T) {
@@ -81,10 +81,10 @@ func TestCodexProxyWindowDiscovery(t *testing.T) {
 	if !cold.Approved {
 		t.Fatal(cold.Reason)
 	}
-	week := &apiproxy.Window{UsedPct: 52, ResetsAt: h.clock.Now().Add(24 * time.Hour)}
-	sample := func(id string, five *apiproxy.Window, generation bool) string {
+	week := &proxypolicy.Window{UsedPct: 52, ResetsAt: h.clock.Now().Add(24 * time.Hour)}
+	sample := func(id string, five *proxypolicy.Window, generation bool) string {
 		t.Helper()
-		if _, err := q.ingestProxy(id, proxyUsage{generation: generation, windows: apiproxy.Windows{SevenDay: week, FiveHour: five}}); err != nil {
+		if _, err := q.ingestProxy(id, proxyUsage{generation: generation, windows: proxypolicy.Windows{SevenDay: week, FiveHour: five}}); err != nil {
 			t.Fatal(err)
 		}
 		rec, _ := q.GetLease(id)
@@ -120,7 +120,7 @@ func TestCodexProxyWindowDiscovery(t *testing.T) {
 	}
 	// Metadata can restore an existing lease and change the offer without
 	// waiting for binary detection to refresh.
-	five := &apiproxy.Window{UsedPct: 20, ResetsAt: h.clock.Now().Add(time.Hour)}
+	five := &proxypolicy.Window{UsedPct: 20, ResetsAt: h.clock.Now().Add(time.Hour)}
 	if msg := sample(cold.LeaseID, five, false); msg != "" {
 		t.Fatal(msg)
 	}
@@ -164,11 +164,11 @@ func TestProxyQuotaWindowsAndEnforcement(t *testing.T) {
 			}
 			create("lease")
 			at := c.Now().Add(time.Hour).Truncate(time.Second)
-			five := &apiproxy.Window{UsedPct: 20, ResetsAt: at}
-			week := &apiproxy.Window{UsedPct: 41, ResetsAt: at}
-			sample := func(f, w *apiproxy.Window, generation bool) LeaseRecord {
+			five := &proxypolicy.Window{UsedPct: 20, ResetsAt: at}
+			week := &proxypolicy.Window{UsedPct: 41, ResetsAt: at}
+			sample := func(f, w *proxypolicy.Window, generation bool) LeaseRecord {
 				t.Helper()
-				_, err := e.ingestProxy("lease", proxyUsage{generation: generation, windows: apiproxy.Windows{FiveHour: f, SevenDay: w}, deltaInput: 1})
+				_, err := e.ingestProxy("lease", proxyUsage{generation: generation, windows: proxypolicy.Windows{FiveHour: f, SevenDay: w}, deltaInput: 1})
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -5,18 +5,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 func TestUSDBarAndTitle(t *testing.T) {
 	board := NewStatusBoard("friend", "opencode")
 	for i, tc := range []struct {
-		spent       apiproxy.USD
+		spent       proxypolicy.USD
 		color, left string
 	}{{127, "", "$3.73 remaining"}, {400, "\x1b[33m", "$1.00 remaining"}, {475, "\x1b[31m", "$0.25 remaining"}, {500, "\x1b[31m", "BUDGET EXHAUSTED"}} {
 		st := protocol.LeaseStatus{Provider: "deepseek", Mode: "proxy",
-			Balance: protocol.Balance{Version: 1, Sequence: uint64(i + 1), Limit: 5 * apiproxy.Dollar, Calculated: tc.spent * apiproxy.Cent}}
+			Balance: protocol.Balance{Version: 1, Sequence: uint64(i + 1), Limit: 5 * proxypolicy.Dollar, Calculated: tc.spent * proxypolicy.Cent}}
 		board.ApplyLeaseStatus(st)
 		got := board.Get()
 		if !strings.Contains(FormatStatusLine(got, time.Now()), tc.left) || !strings.Contains(FormatTitle(got, ""), tc.left) || !strings.HasPrefix(usdBar(got, 90), tc.color) || !strings.Contains(usdBar(got, 34), "DeepSeek") {

@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 const (
@@ -23,7 +23,7 @@ const (
 
 // ObserveExternal records a fresh lender account usage reading obtained out of
 // band (not from a borrower request) without charging any borrower lease.
-func (e *QuotaEngine) ObserveExternal(agent string, windows apiproxy.Windows) {
+func (e *QuotaEngine) ObserveExternal(agent string, windows proxypolicy.Windows) {
 	if e == nil || windows.Empty() {
 		return
 	}
@@ -90,7 +90,7 @@ func (p *apiProxy) probeAccountUsage(ctx context.Context, agent string) {
 	pctx, cancel := context.WithTimeout(ctx, usageProbeTimeout)
 	defer cancel()
 
-	var windows apiproxy.Windows
+	var windows proxypolicy.Windows
 	switch agent {
 	case "claude":
 		windows = p.probeClaudeUsage(pctx)
@@ -106,41 +106,41 @@ func (p *apiProxy) probeAccountUsage(ctx context.Context, agent string) {
 	}
 }
 
-func (p *apiProxy) probeClaudeUsage(ctx context.Context) apiproxy.Windows {
+func (p *apiProxy) probeClaudeUsage(ctx context.Context) proxypolicy.Windows {
 	if p.creds == nil || p.client == nil || p.claudeUsageURL == "" {
-		return apiproxy.Windows{}
+		return proxypolicy.Windows{}
 	}
-	cr, err := p.creds.get(ctx, apiproxy.ClaudeUpstream())
+	cr, err := p.creds.get(ctx, proxypolicy.ClaudeUpstream())
 	if err != nil {
-		return apiproxy.Windows{}
+		return proxypolicy.Windows{}
 	}
 	auth := cr.headers["Authorization"]
 	if auth == "" {
-		return apiproxy.Windows{}
+		return proxypolicy.Windows{}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.claudeUsageURL, nil)
 	if err != nil {
-		return apiproxy.Windows{}
+		return proxypolicy.Windows{}
 	}
 	req.Header.Set("Authorization", auth)
 	req.Header.Set("anthropic-beta", "oauth-2025-04-20")
 	req.Header.Set("User-Agent", claudeUsageUserAgent)
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return apiproxy.Windows{}
+		return proxypolicy.Windows{}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return apiproxy.Windows{}
+		return proxypolicy.Windows{}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxUsageProbeBody))
 	if err != nil {
-		return apiproxy.Windows{}
+		return proxypolicy.Windows{}
 	}
 	return parseClaudeOAuthUsage(body, p.d.quota.now().UTC())
 }
 
-func parseClaudeOAuthUsage(body []byte, now time.Time) apiproxy.Windows {
+func parseClaudeOAuthUsage(body []byte, now time.Time) proxypolicy.Windows {
 	type oauthWindow struct {
 		Utilization *float64 `json:"utilization"`
 		ResetsAt    string   `json:"resets_at"`
@@ -150,13 +150,13 @@ func parseClaudeOAuthUsage(body []byte, now time.Time) apiproxy.Windows {
 		SevenDay *oauthWindow `json:"seven_day"`
 	}
 	if json.Unmarshal(body, &doc) != nil {
-		return apiproxy.Windows{}
+		return proxypolicy.Windows{}
 	}
-	convert := func(src *oauthWindow) *apiproxy.Window {
+	convert := func(src *oauthWindow) *proxypolicy.Window {
 		if src == nil || src.Utilization == nil || !validPct(*src.Utilization) {
 			return nil
 		}
-		w := &apiproxy.Window{UsedPct: *src.Utilization}
+		w := &proxypolicy.Window{UsedPct: *src.Utilization}
 		if src.ResetsAt != "" {
 			if t, err := time.Parse(time.RFC3339Nano, src.ResetsAt); err == nil && t.After(now) {
 				w.ResetsAt = t.UTC()
@@ -164,15 +164,15 @@ func parseClaudeOAuthUsage(body []byte, now time.Time) apiproxy.Windows {
 		}
 		return w
 	}
-	return apiproxy.Windows{
+	return proxypolicy.Windows{
 		FiveHour: convert(doc.FiveHour),
 		SevenDay: convert(doc.SevenDay),
 	}
 }
 
-func (p *apiProxy) probeCodexUsage(ctx context.Context) apiproxy.Windows {
+func (p *apiProxy) probeCodexUsage(ctx context.Context) proxypolicy.Windows {
 	if p.creds == nil || p.creds.run == nil {
-		return apiproxy.Windows{}
+		return proxypolicy.Windows{}
 	}
 	raw, err := p.creds.run(ctx, refreshCmd{
 		name: p.creds.codexBin,
@@ -183,32 +183,32 @@ func (p *apiProxy) probeCodexUsage(ctx context.Context) apiproxy.Windows {
 		doneMarker: `"id":2`,
 	})
 	if err != nil || ctx.Err() != nil {
-		return apiproxy.Windows{}
+		return proxypolicy.Windows{}
 	}
 	return codexAccountWindows(raw, p.d.quota.now().UTC())
 }
 
-func (p *apiProxy) probeOpenCodeGoUsage(ctx context.Context) apiproxy.Windows {
+func (p *apiProxy) probeOpenCodeGoUsage(ctx context.Context) proxypolicy.Windows {
 	if p.goBillingBlocked.Load() || !p.d.policyConfig().OpenCodeGoEnabled {
-		return apiproxy.Windows{}
+		return proxypolicy.Windows{}
 	}
 	select {
 	case p.goSlot <- struct{}{}:
 		defer func() { <-p.goSlot }()
 	default:
-		return apiproxy.Windows{}
+		return proxypolicy.Windows{}
 	}
-	up, err := apiproxy.OpenCodeUpstream(apiproxy.OpenCodeGoProvider, nil)
+	up, err := proxypolicy.OpenCodeUpstream(proxypolicy.OpenCodeGoProvider, nil)
 	if err != nil {
-		return apiproxy.Windows{}
+		return proxypolicy.Windows{}
 	}
 	creds, err := p.creds.get(ctx, up)
 	if err != nil {
-		return apiproxy.Windows{}
+		return proxypolicy.Windows{}
 	}
 	u, err := p.readOpenCodeGoUsage(ctx, creds)
 	if err != nil {
-		return apiproxy.Windows{}
+		return proxypolicy.Windows{}
 	}
 	return u.windows()
 }

@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 func requestHarness(t *testing.T) *proxyHarness {
@@ -112,8 +112,8 @@ func TestQuotaAttributionRequestSplitRestart(t *testing.T) {
 	}
 	sample := func(id string, usage protocol.TokenUsage, pct float64) LeaseRecord {
 		t.Helper()
-		w := &apiproxy.Window{UsedPct: pct}
-		if _, err := e.ingestProxy(id, proxyUsage{generation: usage.Requests > 0, usage: usage, deltaInput: usage.Input, windows: apiproxy.Windows{FiveHour: w, SevenDay: w}}); err != nil {
+		w := &proxypolicy.Window{UsedPct: pct}
+		if _, err := e.ingestProxy(id, proxyUsage{generation: usage.Requests > 0, usage: usage, deltaInput: usage.Input, windows: proxypolicy.Windows{FiveHour: w, SevenDay: w}}); err != nil {
 			t.Fatal(err)
 		}
 		r, _ := e.GetLease(id)
@@ -179,8 +179,8 @@ func TestQuotaAttributionRequestTiming(t *testing.T) {
 			}
 			send := func(id string, start time.Time, pct float64, u protocol.TokenUsage) LeaseRecord {
 				t.Helper()
-				w := &apiproxy.Window{UsedPct: pct}
-				if _, err := e.ingestProxy(id, proxyUsage{generation: true, startedAt: start, usage: u, deltaInput: u.Input, windows: apiproxy.Windows{FiveHour: w, SevenDay: w}}); err != nil {
+				w := &proxypolicy.Window{UsedPct: pct}
+				if _, err := e.ingestProxy(id, proxyUsage{generation: true, startedAt: start, usage: u, deltaInput: u.Input, windows: proxypolicy.Windows{FiveHour: w, SevenDay: w}}); err != nil {
 					t.Fatal(err)
 				}
 				r, _ := e.GetLease(id)
@@ -225,8 +225,8 @@ func TestQuotaAttributionRequestResetDuringStream(t *testing.T) {
 	reset := start.Add(time.Minute)
 	send := func(id string, started time.Time, five, week float64, deadline time.Time, u protocol.TokenUsage) LeaseRecord {
 		t.Helper()
-		if _, err := e.ingestProxy(id, proxyUsage{generation: u.Requests > 0, usage: u, deltaInput: u.Input, startedAt: started, windows: apiproxy.Windows{
-			FiveHour: &apiproxy.Window{UsedPct: five, ResetsAt: deadline}, SevenDay: &apiproxy.Window{UsedPct: week},
+		if _, err := e.ingestProxy(id, proxyUsage{generation: u.Requests > 0, usage: u, deltaInput: u.Input, startedAt: started, windows: proxypolicy.Windows{
+			FiveHour: &proxypolicy.Window{UsedPct: five, ResetsAt: deadline}, SevenDay: &proxypolicy.Window{UsedPct: week},
 		}}); err != nil {
 			t.Fatal(err)
 		}

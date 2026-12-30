@@ -1,4 +1,4 @@
-package apiproxy
+package proxypolicy
 
 import (
 	"context"

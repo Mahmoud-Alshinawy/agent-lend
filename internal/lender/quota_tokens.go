@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 // A token-limited lease admits one generation at a time. Save the outstanding
@@ -69,7 +69,7 @@ func limitTokenRequest(r LeaseRecord, body []byte) ([]byte, error) {
 	if left <= int64(len(body)) {
 		return nil, fmt.Errorf("request may exceed the %d tokens remaining (conservative input estimate %d); try a shorter conversation", left, len(body))
 	}
-	req, err := apiproxy.ParseBody(body)
+	req, err := proxypolicy.ParseBody(body)
 	if err != nil {
 		return nil, err
 	}
@@ -166,7 +166,7 @@ func isLocalTokenTool(raw json.RawMessage, depth int) bool {
 	if depth > 2 {
 		return false
 	}
-	m, err := apiproxy.ParseBody(raw)
+	m, err := proxypolicy.ParseBody(raw)
 	if err != nil {
 		return false
 	}
@@ -192,7 +192,7 @@ func inlineTextContent(content json.RawMessage, allowSummary bool) bool {
 		return false
 	}
 	for _, part := range parts {
-		p, err := apiproxy.ParseBody(part)
+		p, err := proxypolicy.ParseBody(part)
 		if err != nil {
 			return false
 		}
@@ -215,7 +215,7 @@ func inlineTokenInput(raw json.RawMessage) bool {
 		return false
 	}
 	for _, item := range items {
-		m, err := apiproxy.ParseBody(item)
+		m, err := proxypolicy.ParseBody(item)
 		if err != nil {
 			return false
 		}

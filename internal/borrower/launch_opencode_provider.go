@@ -8,12 +8,12 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 func pinnedOpenCodeProvider(p LaunchParams) bool {
-	return p.Agent == apiproxy.OpenCodeGoProvider || p.Agent == "opencode" && p.Provider == apiproxy.OpenCodeConsoleProvider
+	return p.Agent == proxypolicy.OpenCodeGoProvider || p.Agent == "opencode" && p.Provider == proxypolicy.OpenCodeConsoleProvider
 }
 
 func buildProviderLaunch(spec LaunchSpec, p LaunchParams) (LaunchSpec, error) {
@@ -83,7 +83,7 @@ func buildProviderLaunch(spec LaunchSpec, p LaunchParams) (LaunchSpec, error) {
 			"-c", `feedback.enabled=false`,
 			"-c", `shell_environment_policy.filters={"AGENT_LEND_PROXY_TOKEN"="exclude"}`,
 		}, args...)
-	case "opencode", apiproxy.OpenCodeGoProvider:
+	case "opencode", proxypolicy.OpenCodeGoProvider:
 		isolatedEnv, err := isolatedOpenCodeEnv(p.StateDir, p.Provider)
 		if err != nil {
 			return LaunchSpec{}, err
@@ -162,7 +162,7 @@ func providerLaunchDropsEnv(agent, key string) bool {
 	switch agent {
 	case "claude":
 		return key == "ENABLE_TOOL_SEARCH" || key == "MAX_THINKING_TOKENS"
-	case "opencode", apiproxy.OpenCodeGoProvider:
+	case "opencode", proxypolicy.OpenCodeGoProvider:
 		switch key {
 		case "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME":
 			return true
@@ -176,8 +176,8 @@ func providerLaunchArgs(p LaunchParams) (string, []string, error) {
 		return strings.TrimPrefix(strings.TrimSpace(model), p.Provider+"/")
 	}
 	approved := normalizeModel(p.LeaseModel)
-	if p.Agent == "opencode" && p.Provider == apiproxy.OpenCodeConsoleProvider {
-		pinned := apiproxy.OpenCodeConsoleModel
+	if p.Agent == "opencode" && p.Provider == proxypolicy.OpenCodeConsoleProvider {
+		pinned := proxypolicy.OpenCodeConsoleModel
 		if approved != "" && approved != pinned {
 			return "", nil, errors.New("the lease model does not match the pinned OpenCode provider model")
 		}
@@ -215,7 +215,7 @@ func providerLaunchArgs(p LaunchParams) (string, []string, error) {
 		args = append(args, arg)
 	}
 	if approved == "" {
-		if p.Agent == apiproxy.OpenCodeGoProvider {
+		if p.Agent == proxypolicy.OpenCodeGoProvider {
 			if model != "" && (strings.HasPrefix(model, "-") || strings.ContainsAny(model, "/ \\\t\r\n\x00")) {
 				return "", nil, errors.New("invalid lender-approved provider model")
 			}
@@ -246,7 +246,7 @@ func providerLaunchBlockedArg(agent, arg string) bool {
 		}
 		return strings.HasPrefix(arg, "-c") && !strings.HasPrefix(arg, "--") ||
 			strings.HasPrefix(arg, "-p") && !strings.HasPrefix(arg, "--")
-	case "opencode", apiproxy.OpenCodeGoProvider:
+	case "opencode", proxypolicy.OpenCodeGoProvider:
 		switch arg {
 		case "--share", "--hostname", "--port", "--mdns", "--variant", "auth", "connect", "web", "agent", "mcp", "generate", "export", "import":
 			return true

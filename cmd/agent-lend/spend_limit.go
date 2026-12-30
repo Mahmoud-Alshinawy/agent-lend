@@ -8,13 +8,13 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 const missingUSD = "metered borrowing requires --usd (minimum $0.01), e.g. agent-lend borrow agy --usd 2"
 
-func parseLeaseUSD(agent, mode, raw string, explicit map[string]bool) (float64, apiproxy.USD, error) {
+func parseLeaseUSD(agent, mode, raw string, explicit map[string]bool) (float64, proxypolicy.USD, error) {
 	if protocol.UsesUSD(agent, mode) {
 		for _, name := range []string{"5h", "weekly", "tokens", "turns", "allow-rollover"} {
 			if explicit[name] {
@@ -24,7 +24,7 @@ func parseLeaseUSD(agent, mode, raw string, explicit map[string]bool) (float64, 
 		if !explicit["usd"] {
 			return 0, 0, nil
 		}
-		amount, err := apiproxy.ParseBudget(raw)
+		amount, err := proxypolicy.ParseBudget(raw)
 		if err != nil {
 			return 0, 0, usagef("%v", err)
 		}
@@ -59,7 +59,7 @@ func (a *app) pickUSD(req *protocol.LeaseRequest) error {
 			return err
 		}
 	}
-	req.Budget, err = apiproxy.ParseBudget(raw)
+	req.Budget, err = proxypolicy.ParseBudget(raw)
 	if err != nil {
 		return err
 	}

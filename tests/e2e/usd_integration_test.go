@@ -16,12 +16,12 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 type mockDeepSeek struct {
@@ -93,12 +93,12 @@ esac
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	a, err := conn.RequestLease(ctx, protocol.LeaseRequest{Agent: "opencode", Provider: "deepseek", Mode: "proxy", USDVersion: protocol.USDVersion, MaxUSD: 1, Budget: apiproxy.Dollar})
+	a, err := conn.RequestLease(ctx, protocol.LeaseRequest{Agent: "opencode", Provider: "deepseek", Mode: "proxy", USDVersion: protocol.USDVersion, MaxUSD: 1, Budget: proxypolicy.Dollar})
 	if err != nil {
 		t.Fatal(err)
 	}
 	board := borrower.NewStatusBoard("lender", "opencode")
-	px, err := borrower.StartLocalProxy(borrower.LocalProxyOptions{Conn: conn, LeaseID: a.LeaseID, Wire: apiproxy.WireOpenAI, Board: board})
+	px, err := borrower.StartLocalProxy(borrower.LocalProxyOptions{Conn: conn, LeaseID: a.LeaseID, Wire: proxypolicy.WireOpenAI, Board: board})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ esac
 	}
 	b := board.Get().Balance
 	n := up.calls.Load()
-	if n < 1 || b.Uncertain != 0 || (b.Spent() != apiproxy.USD(n)*211200000 && b.Spent() != apiproxy.USD(n)*105600000) {
+	if n < 1 || b.Uncertain != 0 || (b.Spent() != proxypolicy.USD(n)*211200000 && b.Spent() != proxypolicy.USD(n)*105600000) {
 		t.Fatalf("%d requests, %+v", n, b)
 	}
 	t.Logf("native calls %d, billed %d picoUSD", n, b.Spent())

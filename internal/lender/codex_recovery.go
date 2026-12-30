@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 func canRecoverCodex(r *LeaseRecord) bool {
@@ -60,7 +60,7 @@ func (p *apiProxy) recoverCodexQuota(ctx context.Context, id string) string {
 // account/rateLimits/read returns durations in minutes and Unix seconds.
 // Only the Codex bucket describes this proxy's account. A weekly-only plan
 // cannot establish recovery of a previously observed 5-hour reserve.
-func codexAccountWindows(raw []byte, now time.Time) apiproxy.Windows {
+func codexAccountWindows(raw []byte, now time.Time) proxypolicy.Windows {
 	type window struct {
 		UsedPercent        *float64
 		WindowDurationMins int
@@ -89,12 +89,12 @@ func codexAccountWindows(raw []byte, now time.Time) apiproxy.Windows {
 		if bucket.LimitID != "" && bucket.LimitID != "codex" {
 			continue
 		}
-		var out apiproxy.Windows
+		var out proxypolicy.Windows
 		for _, v := range []*window{bucket.Primary, bucket.Secondary} {
 			if v == nil {
 				continue
 			}
-			var dst **apiproxy.Window
+			var dst **proxypolicy.Window
 			switch v.WindowDurationMins {
 			case 300:
 				dst = &out.FiveHour
@@ -104,18 +104,18 @@ func codexAccountWindows(raw []byte, now time.Time) apiproxy.Windows {
 				continue
 			}
 			if *dst != nil || v.UsedPercent == nil || !validPct(*v.UsedPercent) {
-				return apiproxy.Windows{}
+				return proxypolicy.Windows{}
 			}
-			w := &apiproxy.Window{UsedPct: *v.UsedPercent}
+			w := &proxypolicy.Window{UsedPct: *v.UsedPercent}
 			if v.ResetsAt != nil {
 				w.ResetsAt = time.Unix(*v.ResetsAt, 0).UTC()
 				if !w.ResetsAt.After(now) || w.ResetsAt.After(now.Add(time.Duration(v.WindowDurationMins)*time.Minute)) {
-					return apiproxy.Windows{}
+					return proxypolicy.Windows{}
 				}
 			}
 			*dst = w
 		}
 		return out
 	}
-	return apiproxy.Windows{}
+	return proxypolicy.Windows{}
 }

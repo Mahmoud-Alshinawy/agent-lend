@@ -19,8 +19,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/platform"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 // Proxy-mode credential refresh policy. The lender never refreshes OAuth
@@ -127,7 +127,7 @@ func orDefault(s, d string) string {
 
 // get returns the credentials for an upstream, refreshing first when the
 // token is about to expire.
-func (c *credStore) get(ctx context.Context, up apiproxy.Upstream) (upstreamCreds, error) {
+func (c *credStore) get(ctx context.Context, up proxypolicy.Upstream) (upstreamCreds, error) {
 	switch up.Agent {
 	case "claude":
 		cr, err := c.claude()
@@ -240,7 +240,7 @@ func jwtExpiry(tok string) time.Time {
 	return time.Unix(p.Exp, 0)
 }
 
-func (c *credStore) opencode(ctx context.Context, up apiproxy.Upstream) (upstreamCreds, error) {
+func (c *credStore) opencode(ctx context.Context, up proxypolicy.Upstream) (upstreamCreds, error) {
 	if up.Agent == openCodeGo {
 		// Go approvals pin a lender account. Check the active key again on
 		// each generation so cached credentials cannot mask a rotation.
@@ -267,9 +267,9 @@ func (c *credStore) opencode(ctx context.Context, up apiproxy.Upstream) (upstrea
 	return openCodeKeyCreds(up.Wire, k.key), nil
 }
 
-func openCodeKeyCreds(wire apiproxy.Wire, key string) upstreamCreds {
+func openCodeKeyCreds(wire proxypolicy.Wire, key string) upstreamCreds {
 	h := map[string]string{"Authorization": "Bearer " + key}
-	if wire == apiproxy.WireAnthropic {
+	if wire == proxypolicy.WireAnthropic {
 		h = map[string]string{"X-Api-Key": key}
 	}
 	return upstreamCreds{headers: h, secrets: []string{key}}
@@ -393,8 +393,8 @@ func (c *credStore) refresh(ctx context.Context, agent string) bool {
 // identifiers. Real values from the lender's agent state are preferred so
 // proxied traffic looks like the lender's own; a stable derived value is
 // the fallback.
-func (c *credStore) identity() apiproxy.Identity {
-	id := apiproxy.Identity{ClaudeDeviceID: c.fallbackID, CodexInstallationID: uuidFromHex(c.fallbackID)}
+func (c *credStore) identity() proxypolicy.Identity {
+	id := proxypolicy.Identity{ClaudeDeviceID: c.fallbackID, CodexInstallationID: uuidFromHex(c.fallbackID)}
 	var cj struct {
 		UserID       string `json:"userID"`
 		OAuthAccount struct {

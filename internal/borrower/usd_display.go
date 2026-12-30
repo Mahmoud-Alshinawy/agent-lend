@@ -4,12 +4,12 @@ import (
 	"fmt"
 	"unicode/utf8"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 func USDStatus(provider string, b protocol.Balance) string {
-	label := CleanText(apiproxy.ProviderLabel(provider), 40)
+	label := CleanText(proxypolicy.ProviderLabel(provider), 40)
 	left := b.Available().String() + " remaining"
 	if b.Exhausted() {
 		left = "BUDGET EXHAUSTED"
@@ -34,7 +34,7 @@ func usdBar(st ProxyStatus, cols int) string {
 		if b.Exhausted() {
 			left = "BUDGET EXHAUSTED"
 		}
-		text = "◈ " + CleanText(apiproxy.ProviderLabel(st.Provider), 40) + " · " + left
+		text = "◈ " + CleanText(proxypolicy.ProviderLabel(st.Provider), 40) + " · " + left
 		if st.Agent == "agy" {
 			text = Badge + " · Gemini · " + left
 		}
@@ -58,7 +58,7 @@ func usdBar(st ProxyStatus, cols int) string {
 
 func USDReport(st ProxyStatus, fresh bool) string {
 	b := st.Balance
-	text := fmt.Sprintf("\nBorrowed session ended\n\nLender       %s\nProvider     %s\nBudget       %s\nSpent        %s\nRemaining    %s\nAccounting   %s\n", CleanText(st.Lender, 40), CleanText(apiproxy.ProviderLabel(st.Provider), 40), b.Limit, b.Spent(), b.Available(), b.Source())
+	text := fmt.Sprintf("\nBorrowed session ended\n\nLender       %s\nProvider     %s\nBudget       %s\nSpent        %s\nRemaining    %s\nAccounting   %s\n", CleanText(st.Lender, 40), CleanText(proxypolicy.ProviderLabel(st.Provider), 40), b.Limit, b.Spent(), b.Available(), b.Source())
 	if b.Reserved > 0 || b.Uncertain > 0 {
 		text += fmt.Sprintf("Withheld     %s pending, %s uncertain\n", b.Reserved, b.Uncertain)
 	}

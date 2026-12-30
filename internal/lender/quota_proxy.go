@@ -3,8 +3,8 @@ package lender
 import (
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 const codexWeeklyOnlyHint = "Codex reported weekly usage but no current 5-hour quota. Request a new lease with --weekly and no --5h."
@@ -15,7 +15,7 @@ type proxyUsage struct {
 	recovery   bool
 	// A Go preflight can pick up usage published after its previous postflight.
 	borrowerObservation bool
-	windows             apiproxy.Windows
+	windows             proxypolicy.Windows
 	startedAt           time.Time
 	usage               protocol.TokenUsage
 	// Per-response totals from the lender's scanner.
@@ -40,7 +40,7 @@ func (e *QuotaEngine) ingestProxy(leaseID string, u proxyUsage) ([]QuotaTransiti
 	// A long-running stream can finish after its window reset. A relative
 	// reset timestamp can drift across adjacent seconds between requests.
 	// A missing timestamp does not invalidate a known, current deadline.
-	valid := func(w *apiproxy.Window, previous time.Time, duration time.Duration) *apiproxy.Window {
+	valid := func(w *proxypolicy.Window, previous time.Time, duration time.Duration) *proxypolicy.Window {
 		if w != nil && (!validPct(w.UsedPct) || (!w.ResetsAt.IsZero() && !now.Before(w.ResetsAt))) {
 			return nil
 		}

@@ -7,9 +7,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 type borrowSource string
@@ -17,7 +17,7 @@ type borrowSource string
 const (
 	sourceSubscription borrowSource = "subscription"
 	sourceAPIKey       borrowSource = "api-key"
-	openCodeGo                      = apiproxy.OpenCodeGoProvider
+	openCodeGo                      = proxypolicy.OpenCodeGoProvider
 )
 
 func parseBorrowSource(agent, mode, provider, raw string, explicit bool) (borrowSource, error) {
@@ -54,7 +54,7 @@ func isOpenCodeGo(provider string) bool {
 
 func isOpenCodeZen(provider string) bool {
 	switch strings.ToLower(provider) {
-	case apiproxy.OpenCodeConsoleProvider, "opencode-zen", "zen":
+	case proxypolicy.OpenCodeConsoleProvider, "opencode-zen", "zen":
 		return true
 	default:
 		return false
@@ -67,9 +67,9 @@ func canonicalProvider(provider string) string {
 	case p == "":
 		return ""
 	case isOpenCodeZen(p):
-		return apiproxy.OpenCodeConsoleProvider
+		return proxypolicy.OpenCodeConsoleProvider
 	case isOpenCodeGo(p):
-		return apiproxy.OpenCodeGoProvider
+		return proxypolicy.OpenCodeGoProvider
 	default:
 		return p
 	}
@@ -103,7 +103,7 @@ func borrowProviderLabel(provider string) string {
 	case provider == openCodeGo:
 		return "OpenCode Go"
 	default:
-		return apiproxy.ProviderLabel(provider)
+		return proxypolicy.ProviderLabel(provider)
 	}
 }
 
@@ -258,7 +258,7 @@ func borrowedSource(l borrower.BorrowedLease) (borrowSource, bool) {
 			return sourceSubscription, strings.EqualFold(l.Provider, openCodeGo)
 		}
 	}
-	if l.Balance.Version == protocol.USDVersion && l.Balance.Limit >= apiproxy.Cent {
+	if l.Balance.Version == protocol.USDVersion && l.Balance.Limit >= proxypolicy.Cent {
 		switch agent {
 		case "claude", "codex":
 			_, provider := sourceAPIKey.route(agent)

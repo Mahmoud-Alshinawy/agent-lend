@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 const (
@@ -195,7 +195,7 @@ func TestProxyForwarderLeak(t *testing.T) {
 			t.Errorf("borrower saw %q:\n%s", leak, got.String())
 		}
 	}
-	if !strings.Contains(body, apiproxy.Redacted) {
+	if !strings.Contains(body, proxypolicy.Redacted) {
 		t.Errorf("echoed token not redacted: %s", body)
 	}
 
@@ -265,8 +265,8 @@ func TestProxyAllowlistAndModels(t *testing.T) {
 	}
 	// Bodies over 32 MiB are refused before anything is forwarded.
 	s := h.open(h.leaseID)
-	fmt.Fprintf(s, "POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n", apiproxy.MaxRequestBody+10)
-	go func() { _, _ = io.Copy(s, io.LimitReader(zeroReader{}, apiproxy.MaxRequestBody+10)) }()
+	fmt.Fprintf(s, "POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n", proxypolicy.MaxRequestBody+10)
+	go func() { _, _ = io.Copy(s, io.LimitReader(zeroReader{}, proxypolicy.MaxRequestBody+10)) }()
 	r, err := http.ReadResponse(bufio.NewReader(s), nil)
 	if err != nil || r.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Errorf("oversized body: %v %v", r, err)
@@ -353,7 +353,7 @@ func TestProxyConcurrencyCap(t *testing.T) {
 	defer release()
 	var wg sync.WaitGroup
 	statuses := make(chan int, 8)
-	for i := 0; i < apiproxy.MaxInFlight+1; i++ {
+	for i := 0; i < proxypolicy.MaxInFlight+1; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -361,7 +361,7 @@ func TestProxyConcurrencyCap(t *testing.T) {
 			statuses <- resp.StatusCode
 		}()
 	}
-	for i := 0; i < apiproxy.MaxInFlight; i++ {
+	for i := 0; i < proxypolicy.MaxInFlight; i++ {
 		<-started
 	}
 	// The fifth waits for a slot and gets 429 after slotWait.
@@ -373,7 +373,7 @@ func TestProxyConcurrencyCap(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("queued request never refused")
 	}
-	if h.up.n() != apiproxy.MaxInFlight {
+	if h.up.n() != proxypolicy.MaxInFlight {
 		t.Errorf("upstream calls = %d", h.up.n())
 	}
 	release()
@@ -417,7 +417,7 @@ func TestProxyAdmissionCapBoundsBodies(t *testing.T) {
 		}(s)
 	}
 	got := 0
-	for got < n-apiproxy.MaxQueued {
+	for got < n-proxypolicy.MaxQueued {
 		select {
 		case code := <-refused:
 			if code != http.StatusTooManyRequests {
@@ -425,11 +425,11 @@ func TestProxyAdmissionCapBoundsBodies(t *testing.T) {
 			}
 			got++
 		case <-time.After(3 * time.Second):
-			t.Fatalf("only %d of %d over-cap streams refused", got, n-apiproxy.MaxQueued)
+			t.Fatalf("only %d of %d over-cap streams refused", got, n-proxypolicy.MaxQueued)
 		}
 	}
-	if m := max.Load(); m > apiproxy.MaxQueued || m == 0 {
-		t.Errorf("max admitted = %d, cap %d", m, apiproxy.MaxQueued)
+	if m := max.Load(); m > proxypolicy.MaxQueued || m == 0 {
+		t.Errorf("max admitted = %d, cap %d", m, proxypolicy.MaxQueued)
 	}
 	for _, s := range streams {
 		s.Close()
@@ -524,7 +524,7 @@ func TestCredStoreRefreshWindowAndRateLimit(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 		return nil, nil
 	}
-	up := apiproxy.ClaudeUpstream()
+	up := proxypolicy.ClaudeUpstream()
 	// 6 minutes left: no refresh (Claude itself refreshes at 5).
 	if _, err := c.get(context.Background(), up); err != nil || runs.Load() != 0 {
 		t.Fatalf("6m left: err %v runs %d", err, runs.Load())

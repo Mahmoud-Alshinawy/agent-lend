@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 func TestDuration_JSON(t *testing.T) {
@@ -226,7 +226,7 @@ func TestProviderDiscoveryRespectsExplicitRestrictions(t *testing.T) {
 func TestLenderConfigOpenCodeConsoleExplicitOptIn(t *testing.T) {
 	t.Parallel()
 	const console = "opencode"
-	if !slices.Contains(SupportedOpenCodeProviders(), apiproxy.OpenCodeConsoleProvider) {
+	if !slices.Contains(SupportedOpenCodeProviders(), proxypolicy.OpenCodeConsoleProvider) {
 		t.Fatal("OpenCode Console is missing from supported provider capabilities")
 	}
 	if slices.Contains(DefaultLenderConfig().AllowedOpenCodeProviders, console) {
@@ -271,8 +271,8 @@ func TestLenderConfigOpenCodeConsoleExplicitOptIn(t *testing.T) {
 	for _, id := range []string{"opencode", " OpenCode "} {
 		bad := DefaultLenderConfig()
 		bad.AllowedOpenCodeProviders = []string{console}
-		bad.OpenCodeProviderEndpoints = map[string]apiproxy.Endpoint{
-			id: {BaseURL: "https://example.org", Wire: apiproxy.WireOpenAI},
+		bad.OpenCodeProviderEndpoints = map[string]proxypolicy.Endpoint{
+			id: {BaseURL: "https://example.org", Wire: proxypolicy.WireOpenAI},
 		}
 		if err := bad.Validate(); err == nil {
 			t.Errorf("accepted Console endpoint override key %q", id)

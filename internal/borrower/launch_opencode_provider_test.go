@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 func stubProviderLaunchCLI(t *testing.T) {
@@ -32,12 +32,12 @@ func TestProviderLaunchPinsRoutingAndModels(t *testing.T) {
 	}
 	for _, tt := range []struct {
 		agent, provider, binary, model string
-		wire                           apiproxy.Wire
+		wire                           proxypolicy.Wire
 	}{
-		{"claude", "anthropic", "claude", "claude-sonnet-4-5", apiproxy.WireAnthropic},
-		{"codex", "openai", "codex", "gpt-4.1-mini", apiproxy.WireOpenAI},
-		{apiproxy.OpenCodeGoProvider, apiproxy.OpenCodeGoProvider, "opencode", apiproxy.OpenCodeGoModel, apiproxy.WireOpenAI},
-		{"opencode", apiproxy.OpenCodeConsoleProvider, "opencode", apiproxy.OpenCodeConsoleModel, apiproxy.WireOpenAI},
+		{"claude", "anthropic", "claude", "claude-sonnet-4-5", proxypolicy.WireAnthropic},
+		{"codex", "openai", "codex", "gpt-4.1-mini", proxypolicy.WireOpenAI},
+		{proxypolicy.OpenCodeGoProvider, proxypolicy.OpenCodeGoProvider, "opencode", proxypolicy.OpenCodeGoModel, proxypolicy.WireOpenAI},
+		{"opencode", proxypolicy.OpenCodeConsoleProvider, "opencode", proxypolicy.OpenCodeConsoleModel, proxypolicy.WireOpenAI},
 	} {
 		t.Run(tt.provider, func(t *testing.T) {
 			baseURL := "http://127.0.0.1:12345"
@@ -103,8 +103,8 @@ func TestProviderLaunchPinsRoutingAndModels(t *testing.T) {
 	}
 	for _, tt := range []struct {
 		agent string
-		wire  apiproxy.Wire
-	}{{"claude", apiproxy.WireAnthropic}, {"codex", apiproxy.WireCodex}} {
+		wire  proxypolicy.Wire
+	}{{"claude", proxypolicy.WireAnthropic}, {"codex", proxypolicy.WireCodex}} {
 		spec, err := BuildLaunch(LaunchParams{Agent: tt.agent, ProxyURL: "http://127.0.0.1:12345", Secret: "stub-key"})
 		if err != nil || spec.Wire != tt.wire || strings.Contains(strings.Join(spec.Args, " "), "agentlend_api") {
 			t.Fatalf("subscription %s: wire %q, err %v", tt.agent, spec.Wire, err)
@@ -124,8 +124,8 @@ func TestProviderLaunchRejectsAlternateRouting(t *testing.T) {
 		{"codex", "openai", "gpt-4.1-mini", []string{"exec", `-cmodel_provider="openai"`}},
 		{"codex", "openai", "gpt-4.1-mini", []string{"-mgpt-6-sol"}},
 		{"codex", "anthropic", "gpt-4.1-mini", nil},
-		{apiproxy.OpenCodeGoProvider, apiproxy.OpenCodeGoProvider, apiproxy.OpenCodeGoModel, []string{"run", "--server=https://borrower.invalid"}},
-		{"opencode", apiproxy.OpenCodeConsoleProvider, apiproxy.OpenCodeConsoleModel, []string{"run", "-m", "another-model"}},
+		{proxypolicy.OpenCodeGoProvider, proxypolicy.OpenCodeGoProvider, proxypolicy.OpenCodeGoModel, []string{"run", "--server=https://borrower.invalid"}},
+		{"opencode", proxypolicy.OpenCodeConsoleProvider, proxypolicy.OpenCodeConsoleModel, []string{"run", "-m", "another-model"}},
 	} {
 		if _, err := BuildLaunch(LaunchParams{Agent: tt.agent, Provider: tt.provider, LeaseModel: tt.model,
 			ProxyURL: "http://127.0.0.1:12345", Secret: "stub-key", AgentArgs: tt.args}); err == nil {
@@ -144,19 +144,19 @@ func TestMeteredNativeProxyPreflight(t *testing.T) {
 	clock := func() time.Time { return time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC) }
 	for _, tc := range []struct {
 		agent, provider, uri, model, body, stream string
-		wire                                      apiproxy.Wire
+		wire                                      proxypolicy.Wire
 	}{
 		{"claude", "anthropic", "/v1/messages?beta=true", "claude-haiku-4-5",
 			`{"model":"claude-haiku-4-5","messages":[{"role":"user","content":[{"type":"text","text":"Test"}]}],"system":[{"type":"text","text":"Answer briefly"}],"tools":[{"name":"Test","input_schema":{"type":"object"}}],"metadata":{"user_id":"borrower-id"},"thinking":{"type":"disabled"},"temperature":1,"max_tokens":128,"stream":true}`,
-			`{"type":"message_delta","usage":{"output_tokens":3}}`, apiproxy.WireAnthropic},
+			`{"type":"message_delta","usage":{"output_tokens":3}}`, proxypolicy.WireAnthropic},
 		{"codex", "openai", "/responses", "gpt-4.1-mini",
 			`{"model":"gpt-4.1-mini","stream":true,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Test"}]}],"tools":[{"type":"function","name":"exec_command","parameters":{"type":"object"}},{"type":"namespace","name":"message_user","tools":[]},{"type":"namespace","name":"multi_agent_v1","tools":[]},{"type":"namespace","name":"goals","tools":[]}],"tool_choice":"auto","parallel_tool_calls":true,"reasoning":{},"store":false,"include":["reasoning.encrypted_content"],"prompt_cache_key":"fixture-cache-key","client_metadata":{"x-codex-installation-id":"borrower-id"}}`,
-			`{"type":"response.completed","response":{"usage":{"input_tokens":5,"output_tokens":3}}}`, apiproxy.WireOpenAI},
+			`{"type":"response.completed","response":{"usage":{"input_tokens":5,"output_tokens":3}}}`, proxypolicy.WireOpenAI},
 	} {
 		t.Run(tc.agent, func(t *testing.T) {
 			f := &fakeAPILender{resp: func(w io.Writer, req *http.Request) {
 				body, _ := io.ReadAll(req.Body)
-				model, body, err := apiproxy.PrepareBody(tc.wire, body, apiproxy.Identity{ClaudeDeviceID: "fake-lender-device"}, true)
+				model, body, err := proxypolicy.PrepareBody(tc.wire, body, proxypolicy.Identity{ClaudeDeviceID: "fake-lender-device"}, true)
 				if err == nil && model != tc.model {
 					err = fmt.Errorf("unexpected provider model %q", model)
 				}
@@ -164,8 +164,8 @@ func TestMeteredNativeProxyPreflight(t *testing.T) {
 					err = fmt.Errorf("proxy did not strip credentials or borrower identity")
 				}
 				if err == nil {
-					biller := apiproxy.ProviderBiller{Provider: tc.provider, Now: clock}
-					_, err = biller.Preflight(t.Context(), apiproxy.USDRequest{Method: req.Method, Path: req.URL.Path, Model: model, Body: body}, nil)
+					biller := proxypolicy.ProviderBiller{Provider: tc.provider, Now: clock}
+					_, err = biller.Preflight(t.Context(), proxypolicy.USDRequest{Method: req.Method, Path: req.URL.Path, Model: model, Body: body}, nil)
 				}
 				if err != nil {
 					_, _ = fmt.Fprintf(w, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n%s", err)
@@ -214,8 +214,8 @@ func TestProviderLaunchEnvironmentIsolation(t *testing.T) {
 	}{
 		{"claude", "anthropic", "claude-sonnet-4-5"},
 		{"codex", "openai", "gpt-4.1-mini"},
-		{apiproxy.OpenCodeGoProvider, apiproxy.OpenCodeGoProvider, apiproxy.OpenCodeGoModel},
-		{"opencode", apiproxy.OpenCodeConsoleProvider, apiproxy.OpenCodeConsoleModel},
+		{proxypolicy.OpenCodeGoProvider, proxypolicy.OpenCodeGoProvider, proxypolicy.OpenCodeGoModel},
+		{"opencode", proxypolicy.OpenCodeConsoleProvider, proxypolicy.OpenCodeConsoleModel},
 	} {
 		t.Run(tt.provider, func(t *testing.T) {
 			stateDir := t.TempDir()
@@ -293,7 +293,7 @@ func TestProviderLaunchEnvironmentIsolation(t *testing.T) {
 				if envValue(spec.Env, EnvProxyToken) != "stub-key" {
 					t.Error("Codex proxy token missing")
 				}
-			case "opencode", apiproxy.OpenCodeGoProvider:
+			case "opencode", proxypolicy.OpenCodeGoProvider:
 				root := filepath.Join(stateDir, "borrowed-opencode", tt.provider)
 				for key, sub := range map[string]string{
 					"XDG_CONFIG_HOME": "config",
@@ -319,23 +319,23 @@ func TestProviderLaunchEnvironmentIsolation(t *testing.T) {
 func TestLaunchWireRouting(t *testing.T) {
 	for _, tc := range []struct {
 		agent, provider string
-		want            apiproxy.Wire
+		want            proxypolicy.Wire
 		wantErr         bool
 	}{
-		{"claude", "anthropic", apiproxy.WireAnthropic, false},
-		{"claude", " Anthropic ", apiproxy.WireAnthropic, false},
-		{"claude", "", apiproxy.WireAnthropic, false},
+		{"claude", "anthropic", proxypolicy.WireAnthropic, false},
+		{"claude", " Anthropic ", proxypolicy.WireAnthropic, false},
+		{"claude", "", proxypolicy.WireAnthropic, false},
 		{"claude", "openai", "", true},
-		{"codex", "openai", apiproxy.WireOpenAI, false},
-		{"codex", "", apiproxy.WireCodex, false},
+		{"codex", "openai", proxypolicy.WireOpenAI, false},
+		{"codex", "", proxypolicy.WireCodex, false},
 		{"codex", "anthropic", "", true},
-		{"opencode", apiproxy.OpenCodeConsoleProvider, apiproxy.WireOpenAI, false},
-		{"opencode", "anthropic", apiproxy.WireAnthropic, false},
+		{"opencode", proxypolicy.OpenCodeConsoleProvider, proxypolicy.WireOpenAI, false},
+		{"opencode", "anthropic", proxypolicy.WireAnthropic, false},
 		{"opencode", "", "", true},
-		{"opencode", apiproxy.OpenCodeGoProvider, "", true},
-		{apiproxy.OpenCodeGoProvider, apiproxy.OpenCodeGoProvider, apiproxy.WireOpenAI, false},
-		{apiproxy.OpenCodeGoProvider, apiproxy.OpenCodeConsoleProvider, "", true},
-		{"agy", "gemini", apiproxy.WireGemini, false},
+		{"opencode", proxypolicy.OpenCodeGoProvider, "", true},
+		{proxypolicy.OpenCodeGoProvider, proxypolicy.OpenCodeGoProvider, proxypolicy.WireOpenAI, false},
+		{proxypolicy.OpenCodeGoProvider, proxypolicy.OpenCodeConsoleProvider, "", true},
+		{"agy", "gemini", proxypolicy.WireGemini, false},
 		{"unknown", "", "", true},
 	} {
 		got, err := LaunchWire(tc.agent, tc.provider)
@@ -363,7 +363,7 @@ func TestPrepareMeteredCodexBodySanitizesOnlyLocalNamespaces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fields, err := apiproxy.ParseBody(out)
+	fields, err := proxypolicy.ParseBody(out)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -7,9 +7,9 @@ import (
 	"slices"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 func (a *app) prepareAgyProxy(ctx context.Context, req *protocol.LeaseRequest, args []string) error {
@@ -25,7 +25,7 @@ func (a *app) prepareAgyProxy(ctx context.Context, req *protocol.LeaseRequest, a
 		return err
 	}
 	req.RequestedModel = model
-	if err := apiproxy.CheckGeminiBudget(model, req.Budget, time.Now()); err != nil {
+	if err := proxypolicy.CheckGeminiBudget(model, req.Budget, time.Now()); err != nil {
 		return err
 	}
 	fmt.Fprintf(a.err, "Model %s · %s budget including background calls\n", model, req.Budget)

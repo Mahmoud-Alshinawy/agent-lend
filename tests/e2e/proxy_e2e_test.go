@@ -14,12 +14,12 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 const e2eLenderToken = "sk-ant-oat01-E2E-LENDER-TOKEN-abcdef0123"
@@ -161,7 +161,7 @@ func TestProxyModeEndToEnd(t *testing.T) {
 	}
 
 	board := borrower.NewStatusBoard(peer.Name, "claude")
-	px, err := borrower.StartLocalProxy(borrower.LocalProxyOptions{Conn: conn, LeaseID: appr.LeaseID, Wire: apiproxy.WireAnthropic, Board: board})
+	px, err := borrower.StartLocalProxy(borrower.LocalProxyOptions{Conn: conn, LeaseID: appr.LeaseID, Wire: proxypolicy.WireAnthropic, Board: board})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +203,7 @@ func TestProxyModeEndToEnd(t *testing.T) {
 		t.Fatalf("usage changed on reconnect: %+v -> %+v", st.TokenUsage, u)
 	}
 
-	px2 := leaseProxy(t, reconnected, appr.LeaseID, apiproxy.WireAnthropic)
+	px2 := leaseProxy(t, reconnected, appr.LeaseID, proxypolicy.WireAnthropic)
 	claudeGeneration(t, px2, http.StatusOK)
 	awaitEvent(t, reconnected, protocol.MsgLeaseUsage, appr.LeaseID)
 	assertTotals(t, reconnected, appr.LeaseID, 2)
@@ -212,7 +212,7 @@ func TestProxyModeEndToEnd(t *testing.T) {
 
 	restored := restart()
 	assertTotals(t, restored, appr.LeaseID, 2)
-	px3 := leaseProxy(t, restored, appr.LeaseID, apiproxy.WireAnthropic)
+	px3 := leaseProxy(t, restored, appr.LeaseID, proxypolicy.WireAnthropic)
 	claudeGeneration(t, px3, http.StatusOK)
 	awaitEvent(t, restored, protocol.MsgLeaseUsage, appr.LeaseID)
 	assertTotals(t, restored, appr.LeaseID, 3)
@@ -241,7 +241,7 @@ func assertTotals(t *testing.T, c *borrower.Conn, id string, n int64) protocol.L
 	return st
 }
 
-func leaseProxy(t *testing.T, c *borrower.Conn, id string, wire apiproxy.Wire) *borrower.LocalProxy {
+func leaseProxy(t *testing.T, c *borrower.Conn, id string, wire proxypolicy.Wire) *borrower.LocalProxy {
 	t.Helper()
 	px, err := borrower.StartLocalProxy(borrower.LocalProxyOptions{Conn: c, LeaseID: id, Wire: wire})
 	if err != nil {
@@ -292,7 +292,7 @@ func TestProxyUntimedReserveRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	claudeGeneration(t, leaseProxy(t, c, appr.LeaseID, apiproxy.WireAnthropic), 200)
+	claudeGeneration(t, leaseProxy(t, c, appr.LeaseID, proxypolicy.WireAnthropic), 200)
 	awaitEvent(t, c, protocol.MsgLeaseUsage, appr.LeaseID)
 	for i := 0; i < 2; i++ {
 		if i == 1 {
@@ -302,7 +302,7 @@ func TestProxyUntimedReserveRestart(t *testing.T) {
 		if st.State != protocol.LeasePaused || st.ResetsAt != nil || st.FiveHourResetsAt != nil || !st.FiveHourKnown || st.FiveHourUtilization != 80 || st.ReservePct != 25 {
 			t.Fatalf("reserve (restart=%v): %+v", i == 1, st)
 		}
-		claudeGeneration(t, leaseProxy(t, c, appr.LeaseID, apiproxy.WireAnthropic), 429)
+		claudeGeneration(t, leaseProxy(t, c, appr.LeaseID, proxypolicy.WireAnthropic), 429)
 		denied, err := c.RequestLease(ctx, req)
 		if err == nil || denied.ResetsAt != nil || !strings.Contains(denied.Reason, "no quota") {
 			t.Fatalf("approval = %+v, %v", denied, err)
@@ -354,7 +354,7 @@ func TestProxyPendingRestart(t *testing.T) {
 	}
 	send := func(c *borrower.Conn, want int) {
 		t.Helper()
-		px := leaseProxy(t, c, appr.LeaseID, apiproxy.WireCodex)
+		px := leaseProxy(t, c, appr.LeaseID, proxypolicy.WireCodex)
 		req, err := http.NewRequest(http.MethodPost, px.URL()+"/responses", strings.NewReader(`{"model":"gpt-5","input":"hi","max_output_tokens":20}`))
 		if err != nil {
 			t.Fatal(err)

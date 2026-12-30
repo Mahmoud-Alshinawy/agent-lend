@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 var (
@@ -124,7 +124,7 @@ type QuotaSnapshot struct {
 
 // LeaseCreateParams specifies parameters for creating a new active lease.
 type LeaseCreateParams struct {
-	Budget           apiproxy.USD
+	Budget           proxypolicy.USD
 	ID               string
 	PeerID           string
 	Agent            string
@@ -331,7 +331,7 @@ func (e *QuotaEngine) CreateLease(p LeaseCreateParams) (LeaseRecord, error) {
 		return LeaseRecord{}, errors.New("lease already exists")
 	}
 	if p.Budget != 0 || protocol.UsesUSD(agent, p.Mode) {
-		if p.Budget < apiproxy.Cent || p.Budget%apiproxy.Cent != 0 || p.Budget.Float64() != p.MaxUSD || p.WeeklyCapPct != 0 || p.FiveHourCapPct != 0 || p.MaxTokens != 0 || p.MaxTurns != 0 || p.AllowRollover {
+		if p.Budget < proxypolicy.Cent || p.Budget%proxypolicy.Cent != 0 || p.Budget.Float64() != p.MaxUSD || p.WeeklyCapPct != 0 || p.FiveHourCapPct != 0 || p.MaxTokens != 0 || p.MaxTurns != 0 || p.AllowRollover {
 			e.mu.Unlock()
 			return LeaseRecord{}, errors.New("invalid USD lease")
 		}
@@ -561,13 +561,13 @@ func (e *QuotaEngine) IngestStatusLine(leaseID, sessionID string, payload Status
 		}
 	}
 
-	var windows apiproxy.Windows
+	var windows proxypolicy.Windows
 	if payload.RateLimits != nil {
 		if w := payload.RateLimits.FiveHour; w != nil {
-			windows.FiveHour = &apiproxy.Window{UsedPct: w.Utilization, ResetsAt: w.ResetsAt.Time}
+			windows.FiveHour = &proxypolicy.Window{UsedPct: w.Utilization, ResetsAt: w.ResetsAt.Time}
 		}
 		if w := payload.RateLimits.SevenDay; w != nil {
-			windows.SevenDay = &apiproxy.Window{UsedPct: w.Utilization, ResetsAt: w.ResetsAt.Time}
+			windows.SevenDay = &proxypolicy.Window{UsedPct: w.Utilization, ResetsAt: w.ResetsAt.Time}
 		}
 	}
 	trs := e.accountLocked("claude", windows, now, now, rec != nil)
@@ -673,7 +673,7 @@ func (e *QuotaEngine) FormatStatusBar(leaseID string) string {
 		if b.Exhausted() {
 			return exhaustedMessage(b)
 		}
-		return fmt.Sprintf("[agent-lend] %s · %s / %s · %s remaining", apiproxy.ProviderLabel(rec.Provider), b.Spent(), b.Limit, b.Available())
+		return fmt.Sprintf("[agent-lend] %s · %s / %s · %s remaining", proxypolicy.ProviderLabel(rec.Provider), b.Spent(), b.Limit, b.Available())
 	}
 	now := e.now().UTC()
 

@@ -12,9 +12,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 // proxy-serve event types (NDJSON on stdout).
@@ -34,7 +34,7 @@ type apiReadyEvent struct {
 	Lease           borrower.BorrowedLease `json:"lease"`
 	ProxyURL        string                 `json:"proxy_url"`
 	Secret          string                 `json:"secret"`
-	Wire            apiproxy.Wire          `json:"wire"`
+	Wire            proxypolicy.Wire       `json:"wire"`
 	DriverEnv       map[string]string      `json:"driver_env"`
 	DriverUnsetEnv  []string               `json:"driver_unset_env"`
 	CodexLaunchArgs []string               `json:"codex_launch_args,omitempty"`

@@ -10,29 +10,29 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
-func (p *apiProxy) usdBiller(rec LeaseRecord) (apiproxy.USDBiller, apiproxy.CountTokensFunc, error) {
-	key := apiproxy.USDKey{Agent: rec.Agent, Mode: rec.Mode, Provider: strings.ToLower(rec.Provider)}
-	if key == (apiproxy.USDKey{Agent: "agy", Mode: protocol.ModeProxy, Provider: "gemini"}) {
-		return apiproxy.GeminiBiller{}, nil, nil
+func (p *apiProxy) usdBiller(rec LeaseRecord) (proxypolicy.USDBiller, proxypolicy.CountTokensFunc, error) {
+	key := proxypolicy.USDKey{Agent: rec.Agent, Mode: rec.Mode, Provider: strings.ToLower(rec.Provider)}
+	if key == (proxypolicy.USDKey{Agent: "agy", Mode: protocol.ModeProxy, Provider: "gemini"}) {
+		return proxypolicy.GeminiBiller{}, nil, nil
 	}
 	if key.Agent != "opencode" {
-		return nil, nil, apiproxy.ErrPricing
+		return nil, nil, proxypolicy.ErrPricing
 	}
 	cfg := p.d.policyConfig()
 	if !isOpenCodeProviderAllowed(cfg.AllowedOpenCodeProviders, key.Provider) || !verifiedProvider(cfg, key.Provider) {
-		return nil, nil, apiproxy.ErrPricing
+		return nil, nil, proxypolicy.ErrPricing
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.billers == nil {
-		p.billers = make(map[apiproxy.USDKey]apiproxy.USDBiller)
+		p.billers = make(map[proxypolicy.USDKey]proxypolicy.USDBiller)
 	}
 	if p.billers[key] == nil {
-		p.billers[key] = &apiproxy.ProviderBiller{Provider: key.Provider, Client: p.client}
+		p.billers[key] = &proxypolicy.ProviderBiller{Provider: key.Provider, Client: p.client}
 	}
 	return p.billers[key], nil, nil
 }
@@ -41,7 +41,7 @@ func (p *apiProxy) usdBiller(rec LeaseRecord) (apiproxy.USDBiller, apiproxy.Coun
 // relay may return early on downstream cancellation or an idle timeout.
 type meteredBody struct {
 	io.ReadCloser
-	scanner  apiproxy.USDScanner
+	scanner  proxypolicy.USDScanner
 	complete bool
 }
 
@@ -54,9 +54,9 @@ func (m *meteredBody) Read(buf []byte) (int, error) {
 	return n, err
 }
 
-func (p *apiProxy) serveUSD(ctx context.Context, stream net.Conn, r LeaseRecord, up apiproxy.Upstream, rt apiproxy.Route, model string, body []byte) {
+func (p *apiProxy) serveUSD(ctx context.Context, stream net.Conn, r LeaseRecord, up proxypolicy.Upstream, rt proxypolicy.Route, model string, body []byte) {
 	reject := func(status int, msg string) {
-		refusal{status: status, kind: apiproxy.RefusalModel, message: msg}.write(stream, up.Wire)
+		refusal{status: status, kind: proxypolicy.RefusalModel, message: msg}.write(stream, up.Wire)
 	}
 	biller, count, err := p.usdBiller(r)
 	if err != nil || r.Balance.Version != protocol.USDVersion {
@@ -67,16 +67,16 @@ func (p *apiProxy) serveUSD(ctx context.Context, stream net.Conn, r LeaseRecord,
 		// Never forward an arbitrary body, query or headers to a metadata route.
 		body = nil
 	}
-	var plan apiproxy.USDPlan
+	var plan proxypolicy.USDPlan
 	if rt.Method != "GET" {
 		pre, cancel := context.WithTimeout(ctx, 30*time.Second)
-		plan, err = biller.Preflight(pre, apiproxy.USDRequest{Method: rt.Method, Path: rt.Path, Model: model, Body: body}, count)
+		plan, err = biller.Preflight(pre, proxypolicy.USDRequest{Method: rt.Method, Path: rt.Path, Model: model, Body: body}, count)
 		cancel()
 		if err != nil {
 			p.d.logf("proxy: USD preflight rejected for lease %s (%s %s): %v", r.ID, r.Provider, model, err)
 			msg := err.Error()
-			if errors.Is(err, apiproxy.ErrPricing) {
-				msg = apiproxy.ErrPricing.Error()
+			if errors.Is(err, proxypolicy.ErrPricing) {
+				msg = proxypolicy.ErrPricing.Error()
 			}
 			reject(400, msg)
 			return
@@ -84,7 +84,7 @@ func (p *apiProxy) serveUSD(ctx context.Context, stream net.Conn, r LeaseRecord,
 	}
 	credCtx, cancel := context.WithTimeout(ctx, proxyCredsTimeout)
 	var cr upstreamCreds
-	if up.Wire == apiproxy.WireGemini {
+	if up.Wire == proxypolicy.WireGemini {
 		var key string
 		key, err = p.d.paths.GeminiKey()
 		cr = upstreamCreds{headers: map[string]string{"X-Goog-Api-Key": key}, secrets: []string{key}}
@@ -97,11 +97,11 @@ func (p *apiProxy) serveUSD(ctx context.Context, stream net.Conn, r LeaseRecord,
 		return
 	}
 	var hold usdHold
-	var usage *apiproxy.USDUsage
+	var usage *proxypolicy.USDUsage
 	if plan != nil {
 		hold, body, err = p.d.quota.reserveUSD(r.ID, plan)
 		if err != nil {
-			if errors.Is(err, apiproxy.ErrInsufficient) {
+			if errors.Is(err, proxypolicy.ErrInsufficient) {
 				if latest, ok := p.d.quota.GetLease(r.ID); ok && latest.Balance.Reserved > 0 {
 					reject(429, "funds reserved for pending requests; retry after they finish")
 					return
@@ -121,18 +121,18 @@ func (p *apiProxy) serveUSD(ctx context.Context, stream net.Conn, r LeaseRecord,
 	// Rebuild headers to exclude borrower-controlled billing, beta, auth and
 	// retry options. Never automatically replay a potentially billable POST.
 	query := ""
-	if up.Wire == apiproxy.WireGemini {
+	if up.Wire == proxypolicy.WireGemini {
 		query = "alt=sse"
 	}
 	out, err := http.NewRequestWithContext(ctx, rt.Method, up.Target(rt, query).String(), bytes.NewReader(body))
 	if err != nil || ctx.Err() != nil {
-		usage = &apiproxy.USDUsage{}
+		usage = &proxypolicy.USDUsage{}
 		reject(400, "request cancelled before dispatch")
 		return
 	}
 	out.GetBody = nil
 	out.Header.Set("Content-Type", "application/json")
-	if up.Wire == apiproxy.WireAnthropic {
+	if up.Wire == proxypolicy.WireAnthropic {
 		out.Header.Set("Anthropic-Version", "2023-06-01")
 	}
 	for k, v := range cr.headers {
@@ -150,7 +150,7 @@ func (p *apiProxy) serveUSD(ctx context.Context, stream net.Conn, r LeaseRecord,
 	}
 	// Do not relay provider account identifiers, diagnostics or redirect URLs.
 	contentType := resp.Header.Get("Content-Type")
-	if up.Wire == apiproxy.WireGemini {
+	if up.Wire == proxypolicy.WireGemini {
 		contentType = "text/event-stream"
 	}
 	resp.Header = http.Header{"Content-Type": {contentType}}

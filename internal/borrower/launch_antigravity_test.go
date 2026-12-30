@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 func TestAgyLaunch(t *testing.T) {
@@ -31,12 +31,12 @@ func TestAgyResumeModel(t *testing.T) {
 		args  []string
 		want  string
 	}{
-		{"", nil, apiproxy.GeminiFlash},
-		{apiproxy.GeminiLite, nil, liteLabel},
+		{"", nil, proxypolicy.GeminiFlash},
+		{proxypolicy.GeminiLite, nil, liteLabel},
 		{"", []string{"--model", "gemini-3.1-pro-high"}, "gemini-3.1-pro-high"},
 		{"", []string{"--model=gemini-3.1-flash-lite"}, liteLabel},
 	} {
-		spec, err := agyLaunch("agy", LaunchParams{LeaseModel: apiproxy.GeminiFlash, Model: tc.model, AgentArgs: tc.args})
+		spec, err := agyLaunch("agy", LaunchParams{LeaseModel: proxypolicy.GeminiFlash, Model: tc.model, AgentArgs: tc.args})
 		if err != nil || len(spec.Args) != 4 || spec.Args[2] != "--model" || spec.Args[3] != tc.want {
 			t.Fatalf("resume with %+v: %v, %v", tc, spec.Args, err)
 		}
@@ -44,8 +44,8 @@ func TestAgyResumeModel(t *testing.T) {
 }
 
 func TestAgyLocalAuth(t *testing.T) {
-	p := LocalProxy{secret: "secret", opts: LocalProxyOptions{Wire: apiproxy.WireGemini}}
-	for _, path := range []string{"/api/hello", StatusPath, apiproxy.GeminiPath(apiproxy.GeminiLite)} {
+	p := LocalProxy{secret: "secret", opts: LocalProxyOptions{Wire: proxypolicy.WireGemini}}
+	for _, path := range []string{"/api/hello", StatusPath, proxypolicy.GeminiPath(proxypolicy.GeminiLite)} {
 		for _, key := range []string{"", "bad"} {
 			r := httptest.NewRequest("GET", path, nil)
 			r.Header.Set("Authorization", "Bearer secret")
@@ -69,7 +69,7 @@ func TestAgyLocalAuth(t *testing.T) {
 
 func TestGeminiIndicator(t *testing.T) {
 	board := NewStatusBoard("bad\033]0;title\a", "agy")
-	balance := protocol.Balance{Version: 1, Limit: 5 * apiproxy.Dollar, Calculated: 127 * apiproxy.Cent}
+	balance := protocol.Balance{Version: 1, Limit: 5 * proxypolicy.Dollar, Calculated: 127 * proxypolicy.Cent}
 	board.ApplyLeaseStatus(protocol.LeaseStatus{Balance: balance, Provider: "gemini", Mode: "proxy"})
 	if !strings.Contains(usdBar(board.Get(), 80), "CONNECTING") {
 		t.Fatal("claimed routing too early")
@@ -85,9 +85,9 @@ func TestGeminiIndicator(t *testing.T) {
 	if !strings.Contains(usdBar(board.Get(), 90), "BUDGET EXHAUSTED") {
 		t.Fatal("missing exhaustion")
 	}
-	p := LocalProxy{secret: "s", opts: LocalProxyOptions{Board: board, Wire: apiproxy.WireGemini}}
+	p := LocalProxy{secret: "s", opts: LocalProxyOptions{Board: board, Wire: proxypolicy.WireGemini}}
 	for range 4 {
-		r := httptest.NewRequest("POST", apiproxy.GeminiPath(apiproxy.GeminiLite)+"?alt=sse", nil)
+		r := httptest.NewRequest("POST", proxypolicy.GeminiPath(proxypolicy.GeminiLite)+"?alt=sse", nil)
 		r.Header.Set("x-goog-api-key", "s")
 		w := httptest.NewRecorder()
 		p.ServeHTTP(w, r)

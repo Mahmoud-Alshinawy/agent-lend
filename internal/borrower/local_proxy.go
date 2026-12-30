@@ -17,8 +17,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 // StatusPath is served by the loopback proxy for `agent-lend _statusline`;
@@ -39,7 +39,7 @@ type LocalProxyOptions struct {
 	// Codex-specific Responses metadata removed for the metered API.
 	Agent string
 	// Wire is the agent's error format for refusals made here.
-	Wire  apiproxy.Wire
+	Wire  proxypolicy.Wire
 	Board *StatusBoard
 	// open overrides how streams are opened (tests).
 	open streamOpener
@@ -136,18 +136,18 @@ func (p *LocalProxy) refuse(w http.ResponseWriter, status int, msg string) {
 	p.stats.Refused++
 	p.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set(protocol.HeaderRefusal, apiproxy.RefusalLocal)
+	w.Header().Set(protocol.HeaderRefusal, proxypolicy.RefusalLocal)
 	w.WriteHeader(status)
-	_, _ = w.Write(apiproxy.ErrorBody(p.opts.Wire, status, msg))
+	_, _ = w.Write(proxypolicy.ErrorBody(p.opts.Wire, status, msg))
 }
 
 func (p *LocalProxy) authorized(r *http.Request) bool {
-	if p.opts.Wire == apiproxy.WireGemini {
+	if p.opts.Wire == proxypolicy.WireGemini {
 		keys := r.Header.Values("X-Goog-Api-Key")
 		return len(keys) == 1 && subtle.ConstantTimeCompare([]byte(keys[0]), []byte(p.secret)) == 1
 	}
 	cand := r.Header.Get("X-Api-Key")
-	if cand == "" && p.opts.Agent == apiproxy.OpenCodeGoProvider {
+	if cand == "" && p.opts.Agent == proxypolicy.OpenCodeGoProvider {
 		if keys := r.Header.Values("X-Goog-Api-Key"); len(keys) == 1 {
 			cand = keys[0]
 		}
@@ -162,11 +162,11 @@ func (p *LocalProxy) authorized(r *http.Request) bool {
 
 // ServeHTTP implements http.Handler.
 func (p *LocalProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if p.opts.Wire != apiproxy.WireGemini && r.URL.Path == StatusPath {
+	if p.opts.Wire != proxypolicy.WireGemini && r.URL.Path == StatusPath {
 		p.serveStatus(w, r)
 		return
 	}
-	if p.opts.Wire != apiproxy.WireGemini && (r.Method == http.MethodGet || r.Method == http.MethodHead) && r.URL.Path == "/api/hello" {
+	if p.opts.Wire != proxypolicy.WireGemini && (r.Method == http.MethodGet || r.Method == http.MethodHead) && r.URL.Path == "/api/hello" {
 		// Claude Code's connectivity check; nothing to forward.
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"message":"hello"}`)
@@ -176,8 +176,8 @@ func (p *LocalProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.refuse(w, http.StatusUnauthorized, "agent-lend: this request didn't carry the run's proxy key (an apiKeyHelper, ANTHROPIC_API_KEY or provider key in your own config may be overriding it)")
 		return
 	}
-	if p.opts.Wire == apiproxy.WireGemini {
-		if _, err := apiproxy.GeminiUpstream().Match(r); err != nil {
+	if p.opts.Wire == proxypolicy.WireGemini {
+		if _, err := proxypolicy.GeminiUpstream().Match(r); err != nil {
 			p.refuse(w, 403, "Unsupported Gemini route or model. Choose Gemini 3.1 Flash-Lite, 3.6 Flash or 3.1 Pro.")
 			return
 		}
@@ -189,16 +189,16 @@ func (p *LocalProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, apiproxy.MaxRequestBody+1))
+	body, err := io.ReadAll(io.LimitReader(r.Body, proxypolicy.MaxRequestBody+1))
 	if err != nil {
 		p.refuse(w, http.StatusBadRequest, "agent-lend: could not read the request body")
 		return
 	}
-	if len(body) > apiproxy.MaxRequestBody {
+	if len(body) > proxypolicy.MaxRequestBody {
 		p.refuse(w, http.StatusRequestEntityTooLarge, "agent-lend: request body is larger than 32 MiB")
 		return
 	}
-	if p.opts.Agent == "codex" && p.opts.Wire == apiproxy.WireOpenAI && r.Method == http.MethodPost && r.URL.Path == "/responses" {
+	if p.opts.Agent == "codex" && p.opts.Wire == proxypolicy.WireOpenAI && r.Method == http.MethodPost && r.URL.Path == "/responses" {
 		body, err = prepareMeteredCodexBody(body)
 		if err != nil {
 			p.refuse(w, http.StatusBadRequest, "agent-lend: expected an uncompressed Responses JSON object")
@@ -220,7 +220,7 @@ func (p *LocalProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.refuse(w, http.StatusBadRequest, "agent-lend: malformed request")
 		return
 	}
-	out.Header = apiproxy.RequestHeaders(r.Header)
+	out.Header = proxypolicy.RequestHeaders(r.Header)
 	out.Header.Set("Content-Type", r.Header.Get("Content-Type"))
 	if r.Header.Get("Content-Type") == "" {
 		out.Header.Del("Content-Type")
@@ -241,14 +241,14 @@ func (p *LocalProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if p.opts.Wire == apiproxy.WireGemini && p.opts.Board != nil && resp.StatusCode == 200 {
+	if p.opts.Wire == proxypolicy.WireGemini && p.opts.Board != nil && resp.StatusCode == 200 {
 		p.opts.Board.update(func(st *ProxyStatus) { st.Routed = true })
 	}
 	p.relayResponse(w, resp)
 }
 
 func prepareMeteredCodexBody(body []byte) ([]byte, error) {
-	fields, err := apiproxy.ParseBody(body)
+	fields, err := proxypolicy.ParseBody(body)
 	if err != nil {
 		return nil, err
 	}
@@ -279,7 +279,7 @@ func prepareMeteredCodexBody(body []byte) ([]byte, error) {
 // Codex bundles these CLI-local features as tool namespaces. Drop the whole
 // namespace, leaving ordinary function tools and unknown types for preflight.
 func isCodexLocalNamespace(tool json.RawMessage) bool {
-	fields, err := apiproxy.ParseBody(tool)
+	fields, err := proxypolicy.ParseBody(tool)
 	if err != nil {
 		return false
 	}
@@ -318,7 +318,7 @@ func (p *LocalProxy) relayResponse(w http.ResponseWriter, resp *http.Response) {
 	generation := kind == "" && resp.StatusCode >= 200 && resp.StatusCode < 300 &&
 		resp.Request.Method == http.MethodPost &&
 		(path == "/v1/messages" || path == "/responses" || path == "/responses/compact" ||
-			p.opts.Agent == apiproxy.OpenCodeGoProvider && path == "/chat/completions")
+			p.opts.Agent == proxypolicy.OpenCodeGoProvider && path == "/chat/completions")
 	if generation {
 		p.stats.Generations++
 	}
@@ -328,21 +328,21 @@ func (p *LocalProxy) relayResponse(w http.ResponseWriter, resp *http.Response) {
 	}
 	p.mu.Unlock()
 
-	if kind == apiproxy.RefusalReserve || kind == apiproxy.RefusalCap {
+	if kind == proxypolicy.RefusalReserve || kind == proxypolicy.RefusalCap {
 		// Re-render the lender's message in the borrower's local time.
-		wire := apiproxy.Wire(resp.Header.Get(protocol.HeaderWire))
+		wire := proxypolicy.Wire(resp.Header.Get(protocol.HeaderWire))
 		if wire == "" {
 			wire = p.opts.Wire
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		w.WriteHeader(resp.StatusCode)
-		_, _ = w.Write(apiproxy.ErrorBody(wire, resp.StatusCode, apiproxy.RefusalMessage(kind, resetsAt, time.Now())))
+		_, _ = w.Write(proxypolicy.ErrorBody(wire, resp.StatusCode, proxypolicy.RefusalMessage(kind, resetsAt, time.Now())))
 		return
 	}
 
 	w.WriteHeader(resp.StatusCode)
 	fl, _ := w.(http.Flusher)
-	scan := apiproxy.NewUsageScanner(resp.Header.Get("Content-Type"))
+	scan := proxypolicy.NewUsageScanner(resp.Header.Get("Content-Type"))
 	buf := make([]byte, 32<<10)
 	for {
 		n, err := resp.Body.Read(buf)

@@ -6,13 +6,13 @@ import (
 	"math"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 type usdHold struct {
-	ID     uint64       `json:"id"`
-	Amount apiproxy.USD `json:"amount"`
+	ID     uint64          `json:"id"`
+	Amount proxypolicy.USD `json:"amount"`
 }
 
 var errLedger = errors.New("USD ledger unavailable; no further requests authorized")
@@ -29,7 +29,7 @@ func restoreUSD(r *LeaseRecord, now time.Time) error {
 		}
 		return nil
 	}
-	if b.Limit < apiproxy.Cent || b.Limit%apiproxy.Cent != 0 || b.Limit.Float64() != r.MaxUSD || b.Confirmed < 0 || b.Calculated < 0 || b.Calculated > math.MaxInt64-b.Confirmed || b.Spent().Float64() != r.UsedUSD || b.Reserved < 0 || b.Uncertain < 0 || b.Reserved > b.Limit || b.Uncertain > b.Limit-b.Reserved {
+	if b.Limit < proxypolicy.Cent || b.Limit%proxypolicy.Cent != 0 || b.Limit.Float64() != r.MaxUSD || b.Confirmed < 0 || b.Calculated < 0 || b.Calculated > math.MaxInt64-b.Confirmed || b.Spent().Float64() != r.UsedUSD || b.Reserved < 0 || b.Uncertain < 0 || b.Reserved > b.Limit || b.Uncertain > b.Limit-b.Reserved {
 		return errLedger
 	}
 	left := b.Reserved
@@ -47,7 +47,7 @@ func restoreUSD(r *LeaseRecord, now time.Time) error {
 		b.Sequence++
 		b.Uncertain += b.Reserved
 		b.Reserved = 0
-		r.Holds = [apiproxy.MaxInFlight]usdHold{}
+		r.Holds = [proxypolicy.MaxInFlight]usdHold{}
 	}
 	return nil
 }
@@ -57,7 +57,7 @@ func exhaustedMessage(b protocol.Balance) string {
 }
 
 // reserveUSD serializes the final price bound and durable debit, not preflight I/O.
-func (e *QuotaEngine) reserveUSD(id string, plan apiproxy.USDPlan) (usdHold, []byte, error) {
+func (e *QuotaEngine) reserveUSD(id string, plan proxypolicy.USDPlan) (usdHold, []byte, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	r := e.leases[id]
@@ -100,7 +100,7 @@ func (e *QuotaEngine) reserveUSD(id string, plan apiproxy.USDPlan) (usdHold, []b
 
 // A nil usage means the provider may have billed the entire reservation.
 // Only a proven pre-dispatch failure may supply an explicit zero charge.
-func (e *QuotaEngine) settleUSD(id string, h usdHold, u *apiproxy.USDUsage) error {
+func (e *QuotaEngine) settleUSD(id string, h usdHold, u *proxypolicy.USDUsage) error {
 	e.mu.Lock()
 	var tr *QuotaTransition
 	defer func() {

@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 func TestQuotaOutOfOrderFiveHour(t *testing.T) {
@@ -24,7 +24,7 @@ func TestQuotaOutOfOrderFiveHour(t *testing.T) {
 			send := func(pct float64) LeaseRecord {
 				t.Helper()
 				_, err := e.ingestProxy("a", proxyUsage{generation: true, deltaInput: 1,
-					windows: apiproxy.Windows{FiveHour: &apiproxy.Window{UsedPct: pct, ResetsAt: at}}})
+					windows: proxypolicy.Windows{FiveHour: &proxypolicy.Window{UsedPct: pct, ResetsAt: at}}})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -167,7 +167,7 @@ func TestQuotaLateWeeklyDeadline(t *testing.T) {
 			}
 			at := clock.Now().Add(time.Hour).Truncate(time.Second)
 			for _, reset := range []time.Time{{}, at} {
-				if _, err := e.ingestProxy("a", proxyUsage{windows: apiproxy.Windows{SevenDay: &apiproxy.Window{UsedPct: 30, ResetsAt: reset}}}); err != nil {
+				if _, err := e.ingestProxy("a", proxyUsage{windows: proxypolicy.Windows{SevenDay: &proxypolicy.Window{UsedPct: 30, ResetsAt: reset}}}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -237,9 +237,9 @@ func TestQuotaFluctuationsUnknownDeadline(t *testing.T) {
 			}
 			send := func(pct float64, deadline time.Time) LeaseRecord {
 				t.Helper()
-				_, err := e.ingestProxy("a", proxyUsage{generation: true, deltaInput: 1, windows: apiproxy.Windows{
-					FiveHour: &apiproxy.Window{UsedPct: pct, ResetsAt: deadline},
-					SevenDay: &apiproxy.Window{UsedPct: 20},
+				_, err := e.ingestProxy("a", proxyUsage{generation: true, deltaInput: 1, windows: proxypolicy.Windows{
+					FiveHour: &proxypolicy.Window{UsedPct: pct, ResetsAt: deadline},
+					SevenDay: &proxypolicy.Window{UsedPct: 20},
 				}})
 				if err != nil {
 					t.Fatal(err)
@@ -295,8 +295,8 @@ func TestQuotaDurableBorrowerSplit(t *testing.T) {
 			at := c.Now().Add(time.Hour)
 			send := func(id string, n int64, pct float64) {
 				t.Helper()
-				w := &apiproxy.Window{UsedPct: pct, ResetsAt: at}
-				_, err := e.ingestProxy(id, proxyUsage{generation: n != 0, deltaInput: n, usage: protocol.TokenUsage{Input: n, Requests: 1}, windows: apiproxy.Windows{FiveHour: w, SevenDay: w}})
+				w := &proxypolicy.Window{UsedPct: pct, ResetsAt: at}
+				_, err := e.ingestProxy(id, proxyUsage{generation: n != 0, deltaInput: n, usage: protocol.TokenUsage{Input: n, Requests: 1}, windows: proxypolicy.Windows{FiveHour: w, SevenDay: w}})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -336,9 +336,9 @@ func TestQuotaIdleGapAndLongGeneration(t *testing.T) {
 			reset := c.Now().Add(2 * time.Hour)
 			send := func(start time.Time, five, week float64) LeaseRecord {
 				t.Helper()
-				_, err := e.ingestProxy("a", proxyUsage{generation: true, startedAt: start, deltaInput: 10, windows: apiproxy.Windows{
-					FiveHour: &apiproxy.Window{UsedPct: five, ResetsAt: reset},
-					SevenDay: &apiproxy.Window{UsedPct: week, ResetsAt: reset},
+				_, err := e.ingestProxy("a", proxyUsage{generation: true, startedAt: start, deltaInput: 10, windows: proxypolicy.Windows{
+					FiveHour: &proxypolicy.Window{UsedPct: five, ResetsAt: reset},
+					SevenDay: &proxypolicy.Window{UsedPct: week, ResetsAt: reset},
 				}})
 				if err != nil {
 					t.Fatal(err)
@@ -379,9 +379,9 @@ func TestQuotaNoGuessedPauseTime(t *testing.T) {
 			weekly := c.Now().Add(48 * time.Hour)
 			send := func(used float64) []QuotaTransition {
 				t.Helper()
-				trs, err := e.ingestProxy("a", proxyUsage{windows: apiproxy.Windows{
-					FiveHour: &apiproxy.Window{UsedPct: used},
-					SevenDay: &apiproxy.Window{UsedPct: 20, ResetsAt: weekly},
+				trs, err := e.ingestProxy("a", proxyUsage{windows: proxypolicy.Windows{
+					FiveHour: &proxypolicy.Window{UsedPct: used},
+					SevenDay: &proxypolicy.Window{UsedPct: 20, ResetsAt: weekly},
 				}})
 				if err != nil {
 					t.Fatal(err)
@@ -442,7 +442,7 @@ func TestQuotaLatePreviousEpochCannotPauseOrRecoverTelemetry(t *testing.T) {
 			}
 			send := func(pct float64, at time.Time) LeaseRecord {
 				t.Helper()
-				if _, err := e.ingestProxy("a", proxyUsage{generation: true, deltaInput: 1, windows: apiproxy.Windows{FiveHour: &apiproxy.Window{UsedPct: pct, ResetsAt: at}}}); err != nil {
+				if _, err := e.ingestProxy("a", proxyUsage{generation: true, deltaInput: 1, windows: proxypolicy.Windows{FiveHour: &proxypolicy.Window{UsedPct: pct, ResetsAt: at}}}); err != nil {
 					t.Fatal(err)
 				}
 				r, _ := e.GetLease("a")
@@ -480,8 +480,8 @@ func TestQuotaMixedChatAndProxyActivity(t *testing.T) {
 	}
 	sample := func(id string, n int64, pct float64) {
 		t.Helper()
-		w := &apiproxy.Window{UsedPct: pct}
-		if _, err := e.ingestProxy(id, proxyUsage{generation: n != 0, deltaInput: n, windows: apiproxy.Windows{FiveHour: w, SevenDay: w}}); err != nil {
+		w := &proxypolicy.Window{UsedPct: pct}
+		if _, err := e.ingestProxy(id, proxyUsage{generation: n != 0, deltaInput: n, windows: proxypolicy.Windows{FiveHour: w, SevenDay: w}}); err != nil {
 			t.Fatal(err)
 		}
 	}

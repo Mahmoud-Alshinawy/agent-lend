@@ -7,7 +7,7 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 // EnvProxyToken carries the per-run proxy key to Codex (its env_key).
@@ -48,7 +48,7 @@ type LaunchSpec struct {
 	Path string
 	Args []string
 	Env  []string
-	Wire apiproxy.Wire
+	Wire proxypolicy.Wire
 	// Notes are one-time notices for the borrower.
 	Notes []string
 	// NativeStatus reports whether the agent shows the badge itself, so the
@@ -68,7 +68,7 @@ func InstallHint(agent string) string {
 		return "npm install -g @anthropic-ai/claude-code   (or: curl -fsSL https://claude.ai/install.sh | bash)"
 	case "codex":
 		return "npm install -g @openai/codex"
-	case "opencode", apiproxy.OpenCodeGoProvider:
+	case "opencode", proxypolicy.OpenCodeGoProvider:
 		return "curl -fsSL https://opencode.ai/install | bash   (or: npm install -g opencode-ai)"
 	}
 	return ""
@@ -88,43 +88,43 @@ var claudeDroppedEnv = []string{
 
 // OpenCodeWire is the wire of a built-in OpenCode provider (openai when
 // unknown).
-func OpenCodeWire(provider string) apiproxy.Wire {
-	if ep, ok := apiproxy.DefaultOpenCodeEndpoints[strings.ToLower(provider)]; ok {
+func OpenCodeWire(provider string) proxypolicy.Wire {
+	if ep, ok := proxypolicy.DefaultOpenCodeEndpoints[strings.ToLower(provider)]; ok {
 		return ep.Wire
 	}
-	return apiproxy.WireOpenAI
+	return proxypolicy.WireOpenAI
 }
 
 // LaunchWire selects the loopback error dialect for the effective CLI and
 // lease provider. The caller must verify the lease's billing source first.
-func LaunchWire(agent, provider string) (apiproxy.Wire, error) {
+func LaunchWire(agent, provider string) (proxypolicy.Wire, error) {
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	switch agent {
 	case "claude":
 		if provider == "openai" {
 			return "", errors.New("metered Claude requires the anthropic provider")
 		}
-		return apiproxy.WireAnthropic, nil
+		return proxypolicy.WireAnthropic, nil
 	case "codex":
 		switch provider {
 		case "openai":
-			return apiproxy.WireOpenAI, nil
+			return proxypolicy.WireOpenAI, nil
 		case "anthropic":
 			return "", errors.New("metered Codex requires the openai provider")
 		}
-		return apiproxy.WireCodex, nil
+		return proxypolicy.WireCodex, nil
 	case "opencode":
-		if provider == "" || provider == apiproxy.OpenCodeGoProvider {
+		if provider == "" || provider == proxypolicy.OpenCodeGoProvider {
 			return "", errors.New("OpenCode API borrowing requires an API provider")
 		}
 		return OpenCodeWire(provider), nil
-	case apiproxy.OpenCodeGoProvider:
-		if provider != apiproxy.OpenCodeGoProvider {
+	case proxypolicy.OpenCodeGoProvider:
+		if provider != proxypolicy.OpenCodeGoProvider {
 			return "", errors.New("OpenCode Go borrowing requires the opencode-go provider")
 		}
-		return apiproxy.WireOpenAI, nil
+		return proxypolicy.WireOpenAI, nil
 	case "agy":
-		return apiproxy.WireGemini, nil
+		return proxypolicy.WireGemini, nil
 	default:
 		return "", fmt.Errorf("%s can't run in proxy mode; use --chat", agent)
 	}
@@ -132,7 +132,7 @@ func LaunchWire(agent, provider string) (apiproxy.Wire, error) {
 
 // FindAgentCLI returns the path of an installed agent CLI.
 func FindAgentCLI(agent string) (string, error) {
-	if agent == apiproxy.OpenCodeGoProvider {
+	if agent == proxypolicy.OpenCodeGoProvider {
 		agent = "opencode"
 	}
 	path, err := lookPath(agent)
@@ -251,7 +251,7 @@ func BuildLaunch(p LaunchParams) (LaunchSpec, error) {
 			return LaunchSpec{}, err
 		}
 		base := p.ProxyURL
-		if spec.Wire == apiproxy.WireAnthropic {
+		if spec.Wire == proxypolicy.WireAnthropic {
 			base += "/v1"
 		}
 		integration := map[string]any{"options": map[string]any{"baseURL": base, "apiKey": p.Secret}}

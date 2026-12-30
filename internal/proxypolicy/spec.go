@@ -1,9 +1,9 @@
-// Package apiproxy holds the proxy-mode policy shared by lender and borrower:
+// Package proxypolicy holds the proxy-mode policy shared by lender and borrower:
 // which upstream each agent may reach, which methods and paths are allowed,
 // which headers cross the boundary, how borrower identity is rewritten, how
 // usage is read from responses, and how refusals look in each agent's own
 // error format.
-package apiproxy
+package proxypolicy
 
 import (
 	"encoding/json"

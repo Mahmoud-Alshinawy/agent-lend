@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 func boardAt(pct float64, resets time.Time) *StatusBoard {
@@ -121,7 +121,7 @@ func (f *fakeAPILender) open(string) (net.Conn, error) {
 
 func startTestProxy(t *testing.T, f *fakeAPILender, board *StatusBoard) *LocalProxy {
 	t.Helper()
-	p, err := StartLocalProxy(LocalProxyOptions{LeaseID: "l1", Wire: apiproxy.WireAnthropic, Board: board, open: f.open})
+	p, err := StartLocalProxy(LocalProxyOptions{LeaseID: "l1", Wire: proxypolicy.WireAnthropic, Board: board, open: f.open})
 	if err != nil {
 		t.Fatal(err)
 	}

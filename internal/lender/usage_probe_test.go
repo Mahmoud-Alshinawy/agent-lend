@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 func TestParseClaudeOAuthUsage(t *testing.T) {
@@ -50,7 +50,7 @@ func TestClaudeExpiredTokenFallbackRefresh(t *testing.T) {
 		}
 		return nil, nil
 	}
-	cr, err := c.get(context.Background(), apiproxy.ClaudeUpstream())
+	cr, err := c.get(context.Background(), proxypolicy.ClaudeUpstream())
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}

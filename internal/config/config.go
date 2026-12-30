@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 const (
@@ -82,7 +82,7 @@ type LenderConfig struct {
 	// OpenCodeProviderEndpoints adds or overrides proxy-mode upstreams for
 	// OpenCode providers ({id: {base_url, wire}}, https only). anthropic,
 	// openai, deepseek and openrouter are built in. Console has a fixed endpoint.
-	OpenCodeProviderEndpoints map[string]apiproxy.Endpoint `json:"opencode_provider_endpoints,omitempty"`
+	OpenCodeProviderEndpoints map[string]proxypolicy.Endpoint `json:"opencode_provider_endpoints,omitempty"`
 	// OpenCodeGoEnabled confirms that the OpenCode workspace has Use balance
 	// turned off and a $0 paid budget. Go lending is disabled by default.
 	OpenCodeGoEnabled  bool `json:"opencode_go_enabled"`
@@ -110,7 +110,7 @@ func (c LenderConfig) SharesUsageSummary() bool {
 // SupportedOpenCodeProviders are candidates for discovery. Every lease still
 // requires a detected API key, verified pricing and explicit spending approval.
 func SupportedOpenCodeProviders() []string {
-	return append(defaultOpenCodeProviders(), apiproxy.OpenCodeConsoleProvider)
+	return append(defaultOpenCodeProviders(), proxypolicy.OpenCodeConsoleProvider)
 }
 
 func defaultOpenCodeProviders() []string {
@@ -159,10 +159,10 @@ func (c LenderConfig) Validate() error {
 		return errors.New("claude_binary must not be empty")
 	}
 	for id, ep := range c.OpenCodeProviderEndpoints {
-		if strings.EqualFold(strings.TrimSpace(id), apiproxy.OpenCodeConsoleProvider) {
+		if strings.EqualFold(strings.TrimSpace(id), proxypolicy.OpenCodeConsoleProvider) {
 			return fmt.Errorf("opencode_provider_endpoints[%q]: OpenCode Console has a fixed proxy endpoint", id)
 		}
-		if err := apiproxy.ValidateEndpoint(ep); err != nil {
+		if err := proxypolicy.ValidateEndpoint(ep); err != nil {
 			return fmt.Errorf("opencode_provider_endpoints[%q]: %w", id, err)
 		}
 	}

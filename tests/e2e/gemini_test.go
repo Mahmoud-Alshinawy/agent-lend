@@ -11,12 +11,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 const fakeGeminiKey = "fake-gemini-lender-000000001"
@@ -80,7 +80,7 @@ func geminiWorld(t *testing.T) (*world, *geminiTransport, config.Peer) {
 	cfg.DisplayName = "lender-box"
 	cfg.AutoApproveTrusted = true
 	cfg.AllowExperimentalAgents = false
-	cfg.AllowedModels = []string{apiproxy.GeminiLite, apiproxy.GeminiFlash}
+	cfg.AllowedModels = []string{proxypolicy.GeminiLite, proxypolicy.GeminiFlash}
 	up := &geminiTransport{t: t}
 	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{Paths: w.lenderPaths, Config: &cfg, Lender: lender.DaemonOptions{Platform: w.plat, Adapters: noAdapters, ProxyTransport: up, LauncherOpts: []lender.LauncherOption{lender.WithProcessRunner(w.runner)}}})
 	if err != nil {
@@ -91,7 +91,7 @@ func geminiWorld(t *testing.T) (*world, *geminiTransport, config.Peer) {
 	return w, up, w.join(t)
 }
 
-func geminiBorrow(t *testing.T, peer config.Peer, budget apiproxy.USD) (*borrower.Conn, string, *borrower.LocalProxy) {
+func geminiBorrow(t *testing.T, peer config.Peer, budget proxypolicy.USD) (*borrower.Conn, string, *borrower.LocalProxy) {
 	ctx := context.Background()
 	conn, err := borrower.Connect(ctx, peer, borrower.DialOptions{})
 	if err != nil {
@@ -111,12 +111,12 @@ func geminiBorrow(t *testing.T, peer config.Peer, budget apiproxy.USD) (*borrowe
 	if !found {
 		t.Fatalf("key-only lender: %+v", agents)
 	}
-	req := protocol.LeaseRequest{Agent: "agy", Mode: protocol.ModeProxy, Provider: "gemini", MaxHours: 3, Budget: budget, MaxUSD: budget.Float64(), USDVersion: protocol.USDVersion, RequestedModel: apiproxy.GeminiLite}
+	req := protocol.LeaseRequest{Agent: "agy", Mode: protocol.ModeProxy, Provider: "gemini", MaxHours: 3, Budget: budget, MaxUSD: budget.Float64(), USDVersion: protocol.USDVersion, RequestedModel: proxypolicy.GeminiLite}
 	appr, err := conn.RequestLease(ctx, req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	px, err := borrower.StartLocalProxy(borrower.LocalProxyOptions{Conn: conn, LeaseID: appr.LeaseID, Wire: apiproxy.WireGemini, Board: borrower.NewStatusBoard("lender", "agy")})
+	px, err := borrower.StartLocalProxy(borrower.LocalProxyOptions{Conn: conn, LeaseID: appr.LeaseID, Wire: proxypolicy.WireGemini, Board: borrower.NewStatusBoard("lender", "agy")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +126,7 @@ func geminiBorrow(t *testing.T, peer config.Peer, budget apiproxy.USD) (*borrowe
 
 func TestGeminiBorrow(t *testing.T) {
 	// Cover Flash's higher reservation during the December transition as well.
-	for _, budget := range []apiproxy.USD{50 * apiproxy.Cent, apiproxy.Dollar, 250 * apiproxy.Cent} {
+	for _, budget := range []proxypolicy.USD{50 * proxypolicy.Cent, proxypolicy.Dollar, 250 * proxypolicy.Cent} {
 		t.Run(budget.String(), func(t *testing.T) {
 			w, up, peer := geminiWorld(t)
 			c, id, px := geminiBorrow(t, peer, budget)
@@ -134,7 +134,7 @@ func TestGeminiBorrow(t *testing.T) {
 				t.Fatal("manual financial approval missing", msg)
 			}
 			post := func(model, prompt string, want int) {
-				req, _ := http.NewRequest("POST", px.URL()+apiproxy.GeminiPath(model)+"?alt=sse", strings.NewReader(fmt.Sprintf(`{"contents":[{"parts":[{"text":%q}]}]}`, prompt)))
+				req, _ := http.NewRequest("POST", px.URL()+proxypolicy.GeminiPath(model)+"?alt=sse", strings.NewReader(fmt.Sprintf(`{"contents":[{"parts":[{"text":%q}]}]}`, prompt)))
 				req.Header.Set("X-Goog-Api-Key", px.Secret())
 				for _, h := range []string{"Authorization", "Cookie", "X-Goog-User-Project", "X-Goog-Request-Params", "X-Goog-Quota-User"} {
 					req.Header.Set(h, "borrower")
@@ -150,28 +150,28 @@ func TestGeminiBorrow(t *testing.T) {
 					t.Errorf("%s got %d want %d: %s", model, resp.StatusCode, want, out)
 				}
 			}
-			post(apiproxy.GeminiPro, "restricted", 403)
+			post(proxypolicy.GeminiPro, "restricted", 403)
 			post("unpriced", "unsupported", 403)
 			var wg sync.WaitGroup
 			for _, s := range []string{"title", "local tool", "follow-up"} {
 				wg.Add(1)
-				go func() { defer wg.Done(); post(apiproxy.GeminiLite, s, 200) }()
+				go func() { defer wg.Done(); post(proxypolicy.GeminiLite, s, 200) }()
 			}
 			wg.Wait()
-			want := apiproxy.USD(3 * 2700000000)
+			want := proxypolicy.USD(3 * 2700000000)
 			expected := 3
-			if budget >= 2*apiproxy.Dollar || budget == apiproxy.Dollar && time.Now().Before(time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)) {
-				post(apiproxy.GeminiFlash, "switched", 200)
+			if budget >= 2*proxypolicy.Dollar || budget == proxypolicy.Dollar && time.Now().Before(time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)) {
+				post(proxypolicy.GeminiFlash, "switched", 200)
 				expected++
-				flashCost := apiproxy.USD(7800000000)
+				flashCost := proxypolicy.USD(7800000000)
 				if !time.Now().Before(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)) {
 					flashCost *= 2
 				}
 				want += flashCost
 			} else {
-				post(apiproxy.GeminiFlash, "too expensive", 402)
+				post(proxypolicy.GeminiFlash, "too expensive", 402)
 			}
-			post(apiproxy.GeminiLite, "simulate-interruption", 200)
+			post(proxypolicy.GeminiLite, "simulate-interruption", 200)
 			expected++
 			ctx := context.Background()
 			deadline := time.Now().Add(3 * time.Second)
@@ -191,9 +191,9 @@ func TestGeminiBorrow(t *testing.T) {
 				}
 				time.Sleep(time.Millisecond)
 			}
-			if budget == 50*apiproxy.Cent {
+			if budget == 50*proxypolicy.Cent {
 				for range 3 {
-					post(apiproxy.GeminiLite, "retry", 402)
+					post(proxypolicy.GeminiLite, "retry", 402)
 				}
 			}
 			up.mu.Lock()
@@ -207,7 +207,7 @@ func TestGeminiBorrow(t *testing.T) {
 
 func geminiPost(t *testing.T, px *borrower.LocalProxy, prompt string) *http.Response {
 	t.Helper()
-	req, _ := http.NewRequestWithContext(t.Context(), "POST", px.URL()+apiproxy.GeminiPath(apiproxy.GeminiLite)+"?alt=sse", strings.NewReader(fmt.Sprintf(`{"contents":[{"parts":[{"text":%q}]}]}`, prompt)))
+	req, _ := http.NewRequestWithContext(t.Context(), "POST", px.URL()+proxypolicy.GeminiPath(proxypolicy.GeminiLite)+"?alt=sse", strings.NewReader(fmt.Sprintf(`{"contents":[{"parts":[{"text":%q}]}]}`, prompt)))
 	req.Header.Set("X-Goog-Api-Key", px.Secret())
 	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
 	if err != nil {
@@ -218,7 +218,7 @@ func geminiPost(t *testing.T, px *borrower.LocalProxy, prompt string) *http.Resp
 
 func TestGeminiRevokeStreaming(t *testing.T) {
 	w, _, peer := geminiWorld(t)
-	_, id, px := geminiBorrow(t, peer, apiproxy.Dollar)
+	_, id, px := geminiBorrow(t, peer, proxypolicy.Dollar)
 	r := geminiPost(t, px, "mid-generation")
 	defer r.Body.Close()
 	buf := make([]byte, 5)
@@ -235,7 +235,7 @@ func TestGeminiRevokeStreaming(t *testing.T) {
 
 func TestGeminiExhaustionAndRedaction(t *testing.T) {
 	_, up, peer := geminiWorld(t)
-	c, id, px := geminiBorrow(t, peer, 50*apiproxy.Cent)
+	c, id, px := geminiBorrow(t, peer, 50*proxypolicy.Cent)
 	for _, text := range []string{"first-debit", "final-debit", "retry", "retry"} {
 		resp := geminiPost(t, px, text)
 		_, _ = io.Copy(io.Discard, resp.Body)
@@ -245,7 +245,7 @@ func TestGeminiExhaustionAndRedaction(t *testing.T) {
 		}
 	}
 	st, err := c.LeaseStatus(t.Context(), id)
-	if err != nil || !st.Balance.Exhausted() || st.Balance.Spent() != 50*apiproxy.Cent {
+	if err != nil || !st.Balance.Exhausted() || st.Balance.Spent() != 50*proxypolicy.Cent {
 		t.Fatal(st.Balance, err)
 	}
 	up.mu.Lock()
@@ -254,7 +254,7 @@ func TestGeminiExhaustionAndRedaction(t *testing.T) {
 	if hits != 2 {
 		t.Fatal(hits)
 	}
-	_, _, px2 := geminiBorrow(t, peer, apiproxy.Dollar)
+	_, _, px2 := geminiBorrow(t, peer, proxypolicy.Dollar)
 	resp := geminiPost(t, px2, "error-leak")
 	data, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
@@ -265,7 +265,7 @@ func TestGeminiExhaustionAndRedaction(t *testing.T) {
 
 func TestGeminiSmallBalance(t *testing.T) {
 	_, _, peer := geminiWorld(t)
-	_, _, px := geminiBorrow(t, peer, 30*apiproxy.Cent)
+	_, _, px := geminiBorrow(t, peer, 30*proxypolicy.Cent)
 	resp := geminiPost(t, px, "small-balance")
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {

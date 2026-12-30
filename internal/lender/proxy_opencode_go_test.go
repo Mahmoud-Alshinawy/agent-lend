@@ -11,16 +11,16 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/platform"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
-const goGeneration = `{"model":"` + apiproxy.OpenCodeGoModel + `","messages":[{"role":"user","content":"hello"}]}`
+const goGeneration = `{"model":"` + proxypolicy.OpenCodeGoModel + `","messages":[{"role":"user","content":"hello"}]}`
 
 func goRequest() protocol.LeaseRequest {
-	return protocol.LeaseRequest{RequestID: "go", Agent: openCodeGo, Provider: apiproxy.OpenCodeGoProvider, Mode: protocol.ModeProxy, MaxHours: 2}
+	return protocol.LeaseRequest{RequestID: "go", Agent: openCodeGo, Provider: proxypolicy.OpenCodeGoProvider, Mode: protocol.ModeProxy, MaxHours: 2}
 }
 
 func goMeters(now time.Time, rolling, weekly, monthly int) string {
@@ -70,13 +70,13 @@ func newGoHarness(t *testing.T, enabled bool, handle func(*http.Request, []byte)
 func (h *proxyHarness) approveGo(req protocol.LeaseRequest) protocol.LeaseApproval {
 	h.t.Helper()
 	approval := h.conn.requestLease(req)
-	wantModel := strings.TrimPrefix(strings.TrimSpace(req.RequestedModel), apiproxy.OpenCodeGoProvider+"/")
+	wantModel := strings.TrimPrefix(strings.TrimSpace(req.RequestedModel), proxypolicy.OpenCodeGoProvider+"/")
 	if !approval.Approved || approval.Agent != openCodeGo || approval.USDVersion != 0 || approval.Budget != 0 ||
 		approval.Model != wantModel {
 		h.t.Fatalf("invalid Go approval: %+v", approval)
 	}
 	check, found := h.d.quota.GetLease(approval.LeaseID)
-	if !found || check.Provider != apiproxy.OpenCodeGoProvider || check.GoKeyFingerprint == "" || strings.Contains(check.GoKeyFingerprint, lenderToken) {
+	if !found || check.Provider != proxypolicy.OpenCodeGoProvider || check.GoKeyFingerprint == "" || strings.Contains(check.GoKeyFingerprint, lenderToken) {
 		h.t.Fatalf("invalid Go lease: %+v", check)
 	}
 	h.leaseID = approval.LeaseID
@@ -95,7 +95,7 @@ func TestOpenCodeGoDiscovery(t *testing.T) {
 	cfg.OpenCodeGoEnabled = true
 	goAgent := openCodeGoAvailability([]AgentDetection{det}, cfg)
 	if !goAgent.Available || goAgent.Name != openCodeGo || goAgent.QuotaKind != protocol.QuotaPercentWindows || goAgent.USDVersion != 0 ||
-		!slices.Equal(goAgent.Providers, []string{apiproxy.OpenCodeGoProvider}) || !slices.Equal(goAgent.Modes, []string{protocol.ModeProxy}) {
+		!slices.Equal(goAgent.Providers, []string{proxypolicy.OpenCodeGoProvider}) || !slices.Equal(goAgent.Modes, []string{protocol.ModeProxy}) {
 		t.Fatalf("enabled Go availability: %+v", goAgent)
 	}
 	det.Result.KeyProviders = []string{"unpriced"}
@@ -227,7 +227,7 @@ func TestOpenCodeGoCapsAndRoute(t *testing.T) {
 			h.approveGo(req)
 			for _, tc := range []struct{ path, body string }{
 				{"/usage", goGeneration}, {"/chat/completions?unused=1", goGeneration},
-				{"/chat/completions", `{"model":"` + apiproxy.OpenCodeGoModel + `","models":["fallback"]}`},
+				{"/chat/completions", `{"model":"` + proxypolicy.OpenCodeGoModel + `","models":["fallback"]}`},
 				{"/chat/completions", `{"model":"glm-5.4","billing_source":"balance"}`},
 			} {
 				if resp, _ := h.do(http.MethodPost, tc.path, nil, tc.body); resp.StatusCode < 400 || h.up.n() != 1 {

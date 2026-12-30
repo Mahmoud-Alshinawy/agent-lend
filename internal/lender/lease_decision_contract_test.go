@@ -10,10 +10,10 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/platform"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 // The borrower shows these reasons as they are, so they are pinned word for
@@ -55,9 +55,9 @@ func TestLeaseDecision_RefusalsBeforeApproval(t *testing.T) {
 		usdCaps     = "USD leases cannot use percentage, token, turn or rollover caps"
 		usdVersions = "USD enforcement requires updated lender and borrower versions"
 	)
-	pct := func(v float64) *apiproxy.Window { return &apiproxy.Window{UsedPct: v} }
+	pct := func(v float64) *proxypolicy.Window { return &proxypolicy.Window{UsedPct: v} }
 	usd := func(r protocol.LeaseRequest, cents int64) protocol.LeaseRequest {
-		r.USDVersion, r.Budget, r.MaxUSD = 1, apiproxy.USD(cents)*apiproxy.Cent, float64(cents)/100
+		r.USDVersion, r.Budget, r.MaxUSD = 1, proxypolicy.USD(cents)*proxypolicy.Cent, float64(cents)/100
 		return r
 	}
 	openrouter := protocol.LeaseRequest{Agent: "opencode", Provider: "OpenRouter", Mode: "proxy"}
@@ -73,7 +73,7 @@ func TestLeaseDecision_RefusalsBeforeApproval(t *testing.T) {
 	})
 	for _, tt := range []struct {
 		name    string
-		windows *apiproxy.Windows // Codex usage observed before the request
+		windows *proxypolicy.Windows // Codex usage observed before the request
 		req     protocol.LeaseRequest
 		agent   string
 		reason  string
@@ -117,11 +117,11 @@ func TestLeaseDecision_RefusalsBeforeApproval(t *testing.T) {
 			reason: "budget $0.25 is below the minimum $0.42 required for openai/gpt-4.1-mini"},
 
 		{name: "codex: USD fields", req: protocol.LeaseRequest{Agent: "codex", USDVersion: 1}, agent: "codex", reason: "unsupported USD lease mode"},
-		{name: "codex: weekly window only", windows: &apiproxy.Windows{SevenDay: pct(10)},
+		{name: "codex: weekly window only", windows: &proxypolicy.Windows{SevenDay: pct(10)},
 			req: protocol.LeaseRequest{Agent: "codex", Mode: "proxy", FiveHourPct: 5, USDVersion: 1}, agent: "codex", reason: weeklyOnly},
-		{name: "codex: weekly used up", windows: &apiproxy.Windows{SevenDay: pct(100)},
+		{name: "codex: weekly used up", windows: &proxypolicy.Windows{SevenDay: pct(100)},
 			req: protocol.LeaseRequest{Agent: "codex", Mode: "proxy", FiveHourPct: 5}, agent: "codex", reason: weekUsed},
-		{name: "codex: inside the reserve", windows: &apiproxy.Windows{FiveHour: pct(75), SevenDay: pct(100)},
+		{name: "codex: inside the reserve", windows: &proxypolicy.Windows{FiveHour: pct(75), SevenDay: pct(100)},
 			req: protocol.LeaseRequest{Agent: "codex", USDVersion: 1}, agent: "codex", reason: noQuota},
 	} {
 		if tt.windows != nil {
@@ -316,7 +316,7 @@ func TestLeaseDecision_AutoApprove(t *testing.T) {
 		return platform.ApprovalResult{Outcome: platform.Denied}, nil
 	}
 	codex := protocol.LeaseRequest{RequestID: "r", Agent: "Codex", Mode: "proxy", WeeklyPct: 5, MaxHours: 1}
-	paid := protocol.LeaseRequest{RequestID: "paid", Agent: "opencode", Provider: "openrouter", Mode: "proxy", USDVersion: 1, Budget: apiproxy.Dollar, MaxUSD: 1}
+	paid := protocol.LeaseRequest{RequestID: "paid", Agent: "opencode", Provider: "openrouter", Mode: "proxy", USDVersion: 1, Budget: proxypolicy.Dollar, MaxUSD: 1}
 
 	t.Run("trust everyone", func(t *testing.T) {
 		t.Parallel()

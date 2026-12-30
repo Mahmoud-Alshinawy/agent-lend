@@ -5,24 +5,24 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/platform"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 func verifiedProvider(cfg config.LenderConfig, provider string) bool {
 	p := strings.ToLower(provider)
-	if p == apiproxy.OpenCodeConsoleProvider && !isOpenCodeProviderAllowed(cfg.AllowedOpenCodeProviders, p) {
+	if p == proxypolicy.OpenCodeConsoleProvider && !isOpenCodeProviderAllowed(cfg.AllowedOpenCodeProviders, p) {
 		return false
 	}
-	_, ok := apiproxy.DefaultOpenCodeEndpoints[p]
+	_, ok := proxypolicy.DefaultOpenCodeEndpoints[p]
 	for name := range cfg.OpenCodeProviderEndpoints {
 		if strings.EqualFold(name, p) {
 			return false
 		}
 	}
-	return ok && apiproxy.DefaultUSDModel(p) != ""
+	return ok && proxypolicy.DefaultUSDModel(p) != ""
 }
 
 func financialProblem(agent string, req protocol.LeaseRequest, cfg config.LenderConfig) string {
@@ -38,7 +38,7 @@ func financialProblem(agent string, req protocol.LeaseRequest, cfg config.Lender
 	if agent == "opencode" && !verifiedProvider(cfg, req.Provider) {
 		return "unverified endpoint or unavailable USD pricing"
 	}
-	if agent == "opencode" && req.Provider == apiproxy.OpenCodeConsoleProvider && req.Mode != protocol.ModeProxy {
+	if agent == "opencode" && req.Provider == proxypolicy.OpenCodeConsoleProvider && req.Mode != protocol.ModeProxy {
 		return "OpenCode Console paid API lending requires proxy mode"
 	}
 	return ""
@@ -58,7 +58,7 @@ func financialPopup(peer, agent string, req protocol.LeaseRequest, dur, timeout 
 		agent = "OpenCode (paid API credits)"
 		if req.Mode == protocol.ModeProxy {
 			switch req.Provider {
-			case apiproxy.OpenCodeConsoleProvider:
+			case proxypolicy.OpenCodeConsoleProvider:
 				agent = "OpenCode Console (paid API credits)"
 			case "anthropic":
 				agent = "OpenCode or Claude Code (paid API credits)"
@@ -71,7 +71,7 @@ func financialPopup(peer, agent string, req protocol.LeaseRequest, dur, timeout 
 	if req.Mode == protocol.ModeProxy {
 		mode = "Native proxy"
 	}
-	text := fmt.Sprintf("Borrower: %s\nAgent: %s\nProvider: %s\nBudget: %s\nDuration: %s\nMode: %s", cleanLabel(peer), agent, apiproxy.ProviderLabel(req.Provider), req.Budget, dur, mode)
+	text := fmt.Sprintf("Borrower: %s\nAgent: %s\nProvider: %s\nBudget: %s\nDuration: %s\nMode: %s", cleanLabel(peer), agent, proxypolicy.ProviderLabel(req.Provider), req.Budget, dur, mode)
 	if req.Provider == "openrouter" {
 		text += "\nApprove only for an account without BYOK or paid routing extras."
 	}
@@ -87,21 +87,21 @@ func selectUSDModel(cfg config.LenderConfig, req protocol.LeaseRequest) (string,
 	provider := req.Provider
 	requested := strings.TrimPrefix(strings.TrimSpace(req.RequestedModel), provider+"/")
 	if requested != "" {
-		if modelAllowed(cfg.AllowedModels, requested) && apiproxy.HasUSDModel(provider, requested) {
+		if modelAllowed(cfg.AllowedModels, requested) && proxypolicy.HasUSDModel(provider, requested) {
 			return requested, ""
 		}
 		return "", "requested model is unpriced or disallowed"
 	}
 	if len(cfg.AllowedModels) > 0 {
 		for _, m := range cfg.AllowedModels {
-			if isSafeModelName(m) && apiproxy.HasUSDModel(provider, m) {
+			if isSafeModelName(m) && proxypolicy.HasUSDModel(provider, m) {
 				return m, ""
 			}
 		}
 		return "", "no permitted model with verified pricing"
 	}
-	if m := apiproxy.DefaultUSDModel(provider); m != "" {
+	if m := proxypolicy.DefaultUSDModel(provider); m != "" {
 		return m, ""
 	}
-	return "", apiproxy.ErrPricing.Error()
+	return "", proxypolicy.ErrPricing.Error()
 }

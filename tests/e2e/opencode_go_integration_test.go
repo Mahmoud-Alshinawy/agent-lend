@@ -16,12 +16,12 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 const goLenderKey = "fake-go-lender-key"
@@ -177,7 +177,7 @@ esac
 
 func assertOpenCodeGoRefusal(t *testing.T, conn *borrower.Conn, leaseID string, want int) {
 	t.Helper()
-	px := leaseProxy(t, conn, leaseID, apiproxy.WireOpenAI)
+	px := leaseProxy(t, conn, leaseID, proxypolicy.WireOpenAI)
 	defer px.Close()
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, px.URL()+"/chat/completions", strings.NewReader(`{"model":"kimi-k3","messages":[{"role":"user","content":"second generation"}],"stream":true}`))
 	if err != nil {

@@ -9,12 +9,12 @@ import (
 	"testing"
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 func TestBudgetWarningBeforePicker(t *testing.T) {
@@ -45,7 +45,7 @@ func TestUSDPartialAndInvalid(t *testing.T) {
 	src := fakeSource{list: []protocol.LendableAgent{{Name: "opencode", Available: true, USDVersion: 1, Providers: []string{"openai", "deepseek"}, ProxyProviders: []string{"deepseek"}}}}
 	a, out := lineApp("1\n6\n2.50\n")
 	r := protocol.LeaseRequest{Agent: "opencode", Mode: "proxy", MaxHours: 3}
-	if err := a.prepareLease(t.Context(), src, "peer", &r, true, true); err != nil || r.Provider != "deepseek" || r.Budget != 250*apiproxy.Cent || strings.Contains(out.String(), "OpenAI") {
+	if err := a.prepareLease(t.Context(), src, "peer", &r, true, true); err != nil || r.Provider != "deepseek" || r.Budget != 250*proxypolicy.Cent || strings.Contains(out.String(), "OpenAI") {
 		t.Fatalf("%+v %v %s", r, err, out)
 	}
 	for _, s := range []string{"-1", "0", "NaN", "Inf", "1.0001", "oops"} {

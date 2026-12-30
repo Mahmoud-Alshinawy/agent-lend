@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 func recoveryEngine(t *testing.T, store *LeaseStore, clock *testClock, path string) *QuotaEngine {
@@ -35,7 +35,7 @@ func recoveryLease(t *testing.T, e *QuotaEngine, id, agent string) LeaseRecord {
 	return r
 }
 
-func recoverySample(t *testing.T, e *QuotaEngine, id string, w apiproxy.Windows) LeaseRecord {
+func recoverySample(t *testing.T, e *QuotaEngine, id string, w proxypolicy.Windows) LeaseRecord {
 	t.Helper()
 	if _, err := e.ingestProxy(id, proxyUsage{generation: true, deltaInput: 1, windows: w}); err != nil {
 		t.Fatal(err)
@@ -52,14 +52,14 @@ func TestRecoveryEndedLease(t *testing.T) {
 			e := recoveryEngine(t, store, clock, "")
 			recoveryLease(t, e, "a", agent)
 			at := clock.Now().Add(time.Hour)
-			recoverySample(t, e, "a", apiproxy.Windows{FiveHour: &apiproxy.Window{UsedPct: 10, ResetsAt: at}, SevenDay: &apiproxy.Window{UsedPct: 95, ResetsAt: at}})
+			recoverySample(t, e, "a", proxypolicy.Windows{FiveHour: &proxypolicy.Window{UsedPct: 10, ResetsAt: at}, SevenDay: &proxypolicy.Window{UsedPct: 95, ResetsAt: at}})
 			if _, err := e.ReleaseLease("a", "done"); err != nil {
 				t.Fatal(err)
 			}
 			clock.Advance(2 * time.Hour)
 			e.CheckTimers()
 			recoveryLease(t, e, "b", agent)
-			if r := recoverySample(t, e, "b", apiproxy.Windows{FiveHour: &apiproxy.Window{UsedPct: 80}, SevenDay: &apiproxy.Window{UsedPct: 2}}); r.PauseCause != PauseLenderReserve {
+			if r := recoverySample(t, e, "b", proxypolicy.Windows{FiveHour: &proxypolicy.Window{UsedPct: 80}, SevenDay: &proxypolicy.Window{UsedPct: 2}}); r.PauseCause != PauseLenderReserve {
 				t.Fatal(r)
 			}
 			for _, id := range []string{"c", "d"} {
@@ -103,7 +103,7 @@ func TestRecoveryUntimedWeekly(t *testing.T) {
 			clock.Advance(8 * time.Hour)
 			e := recoveryEngine(t, store, clock, "")
 			for i, pct := range []float64{30, 32, 32} {
-				r := recoverySample(t, e, "a", apiproxy.Windows{SevenDay: &apiproxy.Window{UsedPct: pct, ResetsAt: at}})
+				r := recoverySample(t, e, "a", proxypolicy.Windows{SevenDay: &proxypolicy.Window{UsedPct: pct, ResetsAt: at}})
 				if r.State != protocol.LeaseActive || r.UsedWeeklyPct != pct-30 {
 					t.Fatalf("sample %d: %s, charged %g", i, r.State, r.UsedWeeklyPct)
 				}
@@ -211,7 +211,7 @@ func TestRecoverySplitWrite(t *testing.T) {
 	e := recoveryEngine(t, store, clock, path)
 	recoveryLease(t, e, "a", "claude")
 	at := clock.Now().Add(time.Hour)
-	recoverySample(t, e, "a", apiproxy.Windows{FiveHour: &apiproxy.Window{UsedPct: 10, ResetsAt: at}, SevenDay: &apiproxy.Window{UsedPct: 90, ResetsAt: at}})
+	recoverySample(t, e, "a", proxypolicy.Windows{FiveHour: &proxypolicy.Window{UsedPct: 10, ResetsAt: at}, SevenDay: &proxypolicy.Window{UsedPct: 90, ResetsAt: at}})
 	before, err := store.load()
 	if err != nil {
 		t.Fatal(err)
@@ -219,7 +219,7 @@ func TestRecoverySplitWrite(t *testing.T) {
 	clock.Advance(2 * time.Hour)
 	e.CheckTimers()
 	recoveryLease(t, e, "b", "claude")
-	recoverySample(t, e, "b", apiproxy.Windows{FiveHour: &apiproxy.Window{UsedPct: 80}, SevenDay: &apiproxy.Window{UsedPct: 1}})
+	recoverySample(t, e, "b", proxypolicy.Windows{FiveHour: &proxypolicy.Window{UsedPct: 80}, SevenDay: &proxypolicy.Window{UsedPct: 1}})
 	// Crash after writing the standalone Claude snapshot, before leases.json.
 	if err := store.save(before); err != nil {
 		t.Fatal(err)
@@ -238,13 +238,13 @@ func TestRecoveryExistingLeaseSplitWrite(t *testing.T) {
 	path := filepath.Join(dir, "rates.json")
 	e := recoveryEngine(t, store, clock, path)
 	recoveryLease(t, e, "a", "claude")
-	recoverySample(t, e, "a", apiproxy.Windows{FiveHour: &apiproxy.Window{UsedPct: 10}})
+	recoverySample(t, e, "a", proxypolicy.Windows{FiveHour: &proxypolicy.Window{UsedPct: 10}})
 	before, err := store.load()
 	if err != nil {
 		t.Fatal(err)
 	}
 	clock.Advance(time.Minute)
-	recoverySample(t, e, "a", apiproxy.Windows{FiveHour: &apiproxy.Window{UsedPct: 80}})
+	recoverySample(t, e, "a", proxypolicy.Windows{FiveHour: &proxypolicy.Window{UsedPct: 80}})
 	if err := store.save(before); err != nil {
 		t.Fatal(err)
 	}
@@ -261,14 +261,14 @@ func TestRecoveryNewWindowSplitWrite(t *testing.T) {
 	path := filepath.Join(dir, "rates.json")
 	e := recoveryEngine(t, store, clock, path)
 	recoveryLease(t, e, "a", "claude")
-	recoverySample(t, e, "a", apiproxy.Windows{FiveHour: &apiproxy.Window{UsedPct: 70}})
-	recoverySample(t, e, "a", apiproxy.Windows{FiveHour: &apiproxy.Window{UsedPct: 80}})
+	recoverySample(t, e, "a", proxypolicy.Windows{FiveHour: &proxypolicy.Window{UsedPct: 70}})
+	recoverySample(t, e, "a", proxypolicy.Windows{FiveHour: &proxypolicy.Window{UsedPct: 80}})
 	before, err := store.load()
 	if err != nil {
 		t.Fatal(err)
 	}
 	clock.Advance(6 * time.Hour)
-	recoverySample(t, e, "a", apiproxy.Windows{FiveHour: &apiproxy.Window{UsedPct: 2, ResetsAt: clock.Now().Add(time.Hour)}})
+	recoverySample(t, e, "a", proxypolicy.Windows{FiveHour: &proxypolicy.Window{UsedPct: 2, ResetsAt: clock.Now().Add(time.Hour)}})
 	if err := store.save(before); err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +310,7 @@ func TestRecoveryWeeklySplitWrite(t *testing.T) {
 	if _, err := e.CreateLease(LeaseCreateParams{ID: "roll", PeerID: "p", Agent: "claude", Mode: protocol.ModeProxy, AllowRollover: true}); err != nil {
 		t.Fatal(err)
 	}
-	recoverySample(t, e, "roll", apiproxy.Windows{SevenDay: &apiproxy.Window{UsedPct: 90}})
+	recoverySample(t, e, "roll", proxypolicy.Windows{SevenDay: &proxypolicy.Window{UsedPct: 90}})
 	before, err := store.load()
 	if err != nil {
 		t.Fatal(err)
@@ -319,7 +319,7 @@ func TestRecoveryWeeklySplitWrite(t *testing.T) {
 		before.Leases[i].PendingWeeklyRequests = 1
 	}
 	clock.Advance(8 * 24 * time.Hour)
-	recoverySample(t, e, "roll", apiproxy.Windows{SevenDay: &apiproxy.Window{UsedPct: 1}})
+	recoverySample(t, e, "roll", proxypolicy.Windows{SevenDay: &proxypolicy.Window{UsedPct: 1}})
 	if err := store.save(before); err != nil {
 		t.Fatal(err)
 	}

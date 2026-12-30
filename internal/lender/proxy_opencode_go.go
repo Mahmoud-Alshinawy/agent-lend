@@ -15,10 +15,10 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/platform"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 const (
@@ -50,7 +50,7 @@ func openCodeGoAvailability(dets []AgentDetection, cfg config.LenderConfig) Agen
 		a.Available = true
 		a.Modes = []string{protocol.ModeProxy}
 		a.ProxyVersion = protocol.ProxyProtocolVersion
-		a.Providers = []string{apiproxy.OpenCodeGoProvider}
+		a.Providers = []string{proxypolicy.OpenCodeGoProvider}
 		a.ProxyProviders = a.Providers
 	}
 	return a
@@ -75,8 +75,8 @@ func (d *Daemon) validateOpenCodeGoLease(ctx context.Context, cfg config.LenderC
 	switch {
 	case !cfg.OpenCodeGoEnabled:
 		return errors.New(reasonOpenCodeGoOff)
-	case req.Mode != protocol.ModeProxy || req.Provider != apiproxy.OpenCodeGoProvider:
-		return errors.New("OpenCode Go requires proxy mode and provider " + apiproxy.OpenCodeGoProvider)
+	case req.Mode != protocol.ModeProxy || req.Provider != proxypolicy.OpenCodeGoProvider:
+		return errors.New("OpenCode Go requires proxy mode and provider " + proxypolicy.OpenCodeGoProvider)
 	case req.USDVersion != 0 || req.Budget != 0 || req.MaxUSD != 0:
 		return errors.New("OpenCode Go requires a zero paid budget")
 	case req.MaxTokens != 0 || req.MaxTurns != 0:
@@ -84,7 +84,7 @@ func (d *Daemon) validateOpenCodeGoLease(ctx context.Context, cfg config.LenderC
 	case !validPct(req.WeeklyPct) || !validPct(req.FiveHourPct):
 		return errors.New("OpenCode Go caps must be percentages from 0 to 100")
 	}
-	if model := strings.TrimPrefix(strings.TrimSpace(req.RequestedModel), apiproxy.OpenCodeGoProvider+"/"); model != "" && !modelAllowed(cfg.AllowedModels, model) {
+	if model := strings.TrimPrefix(strings.TrimSpace(req.RequestedModel), proxypolicy.OpenCodeGoProvider+"/"); model != "" && !modelAllowed(cfg.AllowedModels, model) {
 		return errors.New("lender disallows OpenCode Go model " + model)
 	}
 	ad, err := d.adapters.Resolve(openCodeGoIntegration, false)
@@ -98,7 +98,7 @@ func (d *Daemon) validateOpenCodeGoLease(ctx context.Context, cfg config.LenderC
 }
 
 type openCodeGoMeter struct {
-	apiproxy.Window
+	proxypolicy.Window
 	limited bool
 }
 
@@ -106,8 +106,8 @@ type openCodeGoUsage struct {
 	rolling, weekly, monthly openCodeGoMeter
 }
 
-func (u openCodeGoUsage) windows() apiproxy.Windows {
-	return apiproxy.Windows{FiveHour: &u.rolling.Window, SevenDay: &u.weekly.Window}
+func (u openCodeGoUsage) windows() proxypolicy.Windows {
+	return proxypolicy.Windows{FiveHour: &u.rolling.Window, SevenDay: &u.weekly.Window}
 }
 
 func (u openCodeGoUsage) reading() UsageReading {
@@ -127,7 +127,7 @@ func (p *apiProxy) openCodeGoLeaseReading(ctx context.Context) (UsageReading, st
 	if p.goBillingBlocked.Load() {
 		return UsageReading{}, "", errors.New(reasonOpenCodeGoBillingBlocked)
 	}
-	up, err := apiproxy.OpenCodeUpstream(apiproxy.OpenCodeGoProvider, nil)
+	up, err := proxypolicy.OpenCodeUpstream(proxypolicy.OpenCodeGoProvider, nil)
 	if err != nil {
 		return UsageReading{}, "", err
 	}
@@ -209,11 +209,11 @@ func (p *apiProxy) createOpenCodeGoLease(params LeaseCreateParams) (LeaseRecord,
 
 func parseOpenCodeGoUsage(body []byte, now time.Time) (openCodeGoUsage, error) {
 	invalid := errors.New("invalid or stale OpenCode Go usage")
-	doc, err := apiproxy.ParseBody(body)
+	doc, err := proxypolicy.ParseBody(body)
 	if err != nil {
 		return openCodeGoUsage{}, invalid
 	}
-	meters, err := apiproxy.ParseBody(doc["usage"])
+	meters, err := proxypolicy.ParseBody(doc["usage"])
 	if err != nil {
 		return openCodeGoUsage{}, invalid
 	}
@@ -227,7 +227,7 @@ func parseOpenCodeGoUsage(body []byte, now time.Time) (openCodeGoUsage, error) {
 		{"weekly", 7 * 24 * time.Hour, &u.weekly},
 		{"monthly", 31 * 24 * time.Hour, &u.monthly},
 	} {
-		fields, err := apiproxy.ParseBody(meters[m.name])
+		fields, err := proxypolicy.ParseBody(meters[m.name])
 		if err != nil {
 			return openCodeGoUsage{}, invalid
 		}
@@ -240,7 +240,7 @@ func parseOpenCodeGoUsage(body []byte, now time.Time) (openCodeGoUsage, error) {
 			(status != "ok" && status != "rate-limited") {
 			return openCodeGoUsage{}, invalid
 		}
-		*m.dst = openCodeGoMeter{Window: apiproxy.Window{UsedPct: float64(*pct), ResetsAt: reset.UTC()}, limited: status == "rate-limited"}
+		*m.dst = openCodeGoMeter{Window: proxypolicy.Window{UsedPct: float64(*pct), ResetsAt: reset.UTC()}, limited: status == "rate-limited"}
 	}
 	return u, nil
 }
@@ -305,14 +305,14 @@ func (u openCodeGoUsage) blocked(reserve int, now time.Time) (refusal, bool) {
 		openCodeGoMeter
 	}{{"5-hour", u.rolling}, {"weekly", u.weekly}, {"monthly", u.monthly}} {
 		if !m.ResetsAt.After(now) {
-			return refusal{status: http.StatusBadGateway, kind: apiproxy.RefusalUpstream, message: "agent-lend: OpenCode Go usage expired during preflight"}, true
+			return refusal{status: http.StatusBadGateway, kind: proxypolicy.RefusalUpstream, message: "agent-lend: OpenCode Go usage expired during preflight"}, true
 		}
 		if m.limited || m.UsedPct >= 100 {
-			return refusal{status: http.StatusTooManyRequests, kind: apiproxy.RefusalCap, message: "agent-lend: the lender's OpenCode Go " + m.name + " limit has been reached", resetsAt: m.ResetsAt}, true
+			return refusal{status: http.StatusTooManyRequests, kind: proxypolicy.RefusalCap, message: "agent-lend: the lender's OpenCode Go " + m.name + " limit has been reached", resetsAt: m.ResetsAt}, true
 		}
 	}
 	if u.rolling.UsedPct >= float64(100-reserve) {
-		return refusal{status: http.StatusTooManyRequests, kind: apiproxy.RefusalReserve, message: "agent-lend: the lender's OpenCode Go 5-hour reserve has been reached", resetsAt: u.rolling.ResetsAt}, true
+		return refusal{status: http.StatusTooManyRequests, kind: proxypolicy.RefusalReserve, message: "agent-lend: the lender's OpenCode Go 5-hour reserve has been reached", resetsAt: u.rolling.ResetsAt}, true
 	}
 	return refusal{}, false
 }
@@ -345,14 +345,14 @@ func prepareOpenCodeGoStream(path string, body []byte) ([]byte, error) {
 	return json.Marshal(fields)
 }
 
-func (p *apiProxy) serveOpenCodeGo(ctx context.Context, stream net.Conn, rec LeaseRecord, up apiproxy.Upstream, rt apiproxy.Route, req *http.Request, body []byte, model string, refuse func(refusal), logLine func(string, string, int, int64, string)) {
+func (p *apiProxy) serveOpenCodeGo(ctx context.Context, stream net.Conn, rec LeaseRecord, up proxypolicy.Upstream, rt proxypolicy.Route, req *http.Request, body []byte, model string, refuse func(refusal), logLine func(string, string, int, int64, string)) {
 	timer := time.NewTimer(p.slotWait)
 	defer timer.Stop()
 	select {
 	case p.goSlot <- struct{}{}:
 		defer func() { <-p.goSlot }()
 	case <-timer.C:
-		refuse(refusal{status: http.StatusTooManyRequests, kind: apiproxy.RefusalBusy, message: "agent-lend: another OpenCode Go request is still running"})
+		refuse(refusal{status: http.StatusTooManyRequests, kind: proxypolicy.RefusalBusy, message: "agent-lend: another OpenCode Go request is still running"})
 		return
 	case <-ctx.Done():
 		return
@@ -362,38 +362,38 @@ func (p *apiProxy) serveOpenCodeGo(ctx context.Context, stream net.Conn, rec Lea
 		return
 	}
 	if p.goBillingBlocked.Load() {
-		refuse(refusal{status: http.StatusForbidden, kind: apiproxy.RefusalForbidden, message: reasonOpenCodeGoBillingBlocked})
+		refuse(refusal{status: http.StatusForbidden, kind: proxypolicy.RefusalForbidden, message: reasonOpenCodeGoBillingBlocked})
 		return
 	}
 	if !p.d.policyConfig().OpenCodeGoEnabled {
-		refuse(refusal{status: http.StatusForbidden, kind: apiproxy.RefusalForbidden, message: reasonOpenCodeGoOff})
+		refuse(refusal{status: http.StatusForbidden, kind: proxypolicy.RefusalForbidden, message: reasonOpenCodeGoOff})
 		return
 	}
 	credsCtx, cancel := context.WithTimeout(ctx, proxyCredsTimeout)
 	creds, err := p.creds.get(credsCtx, up)
 	cancel()
 	if err != nil {
-		refuse(refusal{status: http.StatusBadGateway, kind: apiproxy.RefusalLogin, message: "agent-lend: the lender's OpenCode Console key needs attention"})
+		refuse(refusal{status: http.StatusBadGateway, kind: proxypolicy.RefusalLogin, message: "agent-lend: the lender's OpenCode Console key needs attention"})
 		return
 	}
 	fingerprint := goKeyFingerprint(creds)
 	if rec.GoKeyFingerprint != fingerprint {
-		refuse(refusal{status: http.StatusForbidden, kind: apiproxy.RefusalLogin, message: "agent-lend: OpenCode Go credentials changed since the lender approved this lease"})
+		refuse(refusal{status: http.StatusForbidden, kind: proxypolicy.RefusalLogin, message: "agent-lend: OpenCode Go credentials changed since the lender approved this lease"})
 		return
 	}
 	if err = p.useOpenCodeGoAccount(fingerprint); err != nil {
-		refuse(refusal{status: http.StatusForbidden, kind: apiproxy.RefusalLogin, message: err.Error()})
+		refuse(refusal{status: http.StatusForbidden, kind: proxypolicy.RefusalLogin, message: err.Error()})
 		return
 	}
 	q := p.d.quota
 	preflight, err := p.readOpenCodeGoUsage(ctx, creds)
 	if err != nil {
-		refuse(refusal{status: http.StatusBadGateway, kind: apiproxy.RefusalUpstream, message: err.Error()})
+		refuse(refusal{status: http.StatusBadGateway, kind: proxypolicy.RefusalUpstream, message: err.Error()})
 		return
 	}
 	started := q.now()
 	if _, err = q.ingestProxy(rec.ID, proxyUsage{windows: preflight.windows(), borrowerObservation: true, startedAt: started}); err != nil {
-		refuse(refusal{status: http.StatusServiceUnavailable, kind: apiproxy.RefusalUpstream, message: "agent-lend: could not update OpenCode Go quota"})
+		refuse(refusal{status: http.StatusServiceUnavailable, kind: proxypolicy.RefusalUpstream, message: "agent-lend: could not update OpenCode Go quota"})
 		return
 	}
 	if r, blocked := preflight.blocked(q.ReservePct(), q.now()); blocked {
@@ -406,11 +406,11 @@ func (p *apiProxy) serveOpenCodeGo(ctx context.Context, stream net.Conn, rec Lea
 	}
 	latest, _ := q.GetLease(rec.ID)
 	if reason := q.proxyQuotaProblem(latest); reason != "" {
-		refuse(refusal{status: http.StatusForbidden, kind: apiproxy.RefusalForbidden, message: "agent-lend: " + reason})
+		refuse(refusal{status: http.StatusForbidden, kind: proxypolicy.RefusalForbidden, message: "agent-lend: " + reason})
 		return
 	}
 	if !p.d.policyConfig().OpenCodeGoEnabled || ctx.Err() != nil {
-		refuse(refusal{status: http.StatusForbidden, kind: apiproxy.RefusalForbidden, message: "agent-lend: the OpenCode Go request is no longer authorized"})
+		refuse(refusal{status: http.StatusForbidden, kind: proxypolicy.RefusalForbidden, message: "agent-lend: the OpenCode Go request is no longer authorized"})
 		return
 	}
 	var bodyReader io.Reader = http.NoBody
@@ -419,10 +419,10 @@ func (p *apiProxy) serveOpenCodeGo(ctx context.Context, stream net.Conn, rec Lea
 	}
 	out, err := http.NewRequestWithContext(ctx, req.Method, up.Target(rt, req.URL.RawQuery).String(), bodyReader)
 	if err != nil {
-		refuse(refusal{status: http.StatusBadGateway, kind: apiproxy.RefusalUpstream, message: "agent-lend: could not prepare the OpenCode Go request"})
+		refuse(refusal{status: http.StatusBadGateway, kind: proxypolicy.RefusalUpstream, message: "agent-lend: could not prepare the OpenCode Go request"})
 		return
 	}
-	headers := apiproxy.RequestHeaders(req.Header)
+	headers := proxypolicy.RequestHeaders(req.Header)
 	up.RewriteHeaders(headers, p.creds.identity())
 	if len(body) > 0 {
 		out.Header.Set("Content-Type", "application/json")
@@ -450,7 +450,7 @@ func (p *apiProxy) serveOpenCodeGo(ctx context.Context, stream net.Conn, rec Lea
 		if rt.Model {
 			usage = subscriptionResponseUsage(nil, true)
 		}
-		refuse(refusal{status: http.StatusBadGateway, kind: apiproxy.RefusalUpstream, message: "agent-lend: the lender could not reach OpenCode Go"})
+		refuse(refusal{status: http.StatusBadGateway, kind: proxypolicy.RefusalUpstream, message: "agent-lend: the lender could not reach OpenCode Go"})
 	} else {
 		n, scan := p.relay(ctx, stream, resp, creds.secrets)
 		_ = resp.Body.Close()

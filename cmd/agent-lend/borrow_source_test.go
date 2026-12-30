@@ -9,12 +9,12 @@ import (
 	"testing"
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 func TestBorrowSourcePicker(t *testing.T) {
@@ -35,7 +35,7 @@ func TestBorrowSourcePicker(t *testing.T) {
 			req: protocol.LeaseRequest{Agent: "opencode"},
 		})
 		if err != nil || agent != "opencode" || req.Agent != "opencode" || req.Provider != "opencode" ||
-			req.USDVersion != protocol.USDVersion || req.Budget != 200*apiproxy.Cent {
+			req.USDVersion != protocol.USDVersion || req.Budget != 200*proxypolicy.Cent {
 			t.Fatalf("agent %q request %+v, err %v\n%s", agent, req, err, out)
 		}
 		for _, want := range []string{"quota telemetry unavailable", "That option isn't available", "OpenCode Console (Zen) pay-as-you-go", "USD", "$0.22"} {
@@ -66,7 +66,7 @@ func TestBorrowSourcePicker(t *testing.T) {
 			req: protocol.LeaseRequest{Agent: "codex"},
 		})
 		if err != nil || agent != "codex" || req.Agent != "opencode" || req.Provider != "openai" ||
-			req.Budget != 50*apiproxy.Cent || req.WeeklyPct != 0 || req.FiveHourPct != 0 {
+			req.Budget != 50*proxypolicy.Cent || req.WeeklyPct != 0 || req.FiveHourPct != 0 {
 			t.Fatalf("agent %q request %+v, err %v\n%s", agent, req, err, out)
 		}
 	})
@@ -74,7 +74,7 @@ func TestBorrowSourcePicker(t *testing.T) {
 		a, _ := lineApp("")
 		_, _, err := a.prepareProxyRequest(t.Context(), fakeSource{list: list}, "peer", proxyRun{
 			agent: "claude", agentSpecified: true, source: sourceAPIKey,
-			req: protocol.LeaseRequest{Agent: "claude", Budget: 200 * apiproxy.Cent, MaxUSD: 2},
+			req: protocol.LeaseRequest{Agent: "claude", Budget: 200 * proxypolicy.Cent, MaxUSD: 2},
 		})
 		if err == nil || !strings.Contains(err.Error(), "verified Anthropic API key") {
 			t.Fatal(err)
@@ -95,7 +95,7 @@ func TestBorrowSourcePicker(t *testing.T) {
 }
 
 func TestBorrowSourceLeaseMatching(t *testing.T) {
-	usd := protocol.Balance{Version: protocol.USDVersion, Limit: 200 * apiproxy.Cent}
+	usd := protocol.Balance{Version: protocol.USDVersion, Limit: 200 * proxypolicy.Cent}
 	sub := borrower.BorrowedLease{Mode: protocol.ModeProxy, Agent: "claude"}
 	paid := borrower.BorrowedLease{Mode: protocol.ModeProxy, Agent: "claude", Provider: "anthropic", Balance: usd}
 	legacy := borrower.BorrowedLease{Mode: protocol.ModeProxy, Agent: "opencode", Provider: "anthropic", Balance: usd}
@@ -171,7 +171,7 @@ func TestBorrowSourceOlderCatalog(t *testing.T) {
 		t.Fatal(err)
 	}
 	req = proxyRun{agent: "opencode", agentSpecified: true, req: protocol.LeaseRequest{
-		Agent: "opencode", Provider: "legacy-provider", Budget: 200 * apiproxy.Cent, MaxUSD: 2,
+		Agent: "opencode", Provider: "legacy-provider", Budget: 200 * proxypolicy.Cent, MaxUSD: 2,
 	}}
 	agents := []protocol.LendableAgent{{
 		Name: "opencode", Available: true, Modes: []string{protocol.ModeProxy}, USDVersion: protocol.USDVersion,

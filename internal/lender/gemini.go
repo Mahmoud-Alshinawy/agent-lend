@@ -4,18 +4,18 @@ import (
 	"errors"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 // Agy's native provider uses Flash Lite for background work regardless of
 // the primary selection. Require a priced, permitted route for both.
 func geminiAvailable(paths config.Paths, cfg config.LenderConfig) bool {
-	if !modelAllowed(cfg.AllowedModels, apiproxy.GeminiLite) {
+	if !modelAllowed(cfg.AllowedModels, proxypolicy.GeminiLite) {
 		return false
 	}
-	if _, err := apiproxy.GeminiReserve(apiproxy.GeminiLite, time.Now()); err != nil {
+	if _, err := proxypolicy.GeminiReserve(proxypolicy.GeminiLite, time.Now()); err != nil {
 		return false
 	}
 	_, err := paths.GeminiKey()
@@ -60,5 +60,5 @@ func (d *Daemon) geminiLease(req protocol.LeaseRequest) error {
 	if !modelAllowed(d.cfg.AllowedModels, req.RequestedModel) {
 		return errors.New("Gemini model not allowed by the lender")
 	}
-	return apiproxy.CheckGeminiBudget(req.RequestedModel, req.Budget, time.Now())
+	return proxypolicy.CheckGeminiBudget(req.RequestedModel, req.Budget, time.Now())
 }

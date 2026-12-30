@@ -11,10 +11,10 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/platform"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 const (
@@ -315,7 +315,7 @@ func (l *Launcher) detectClaude(ctx context.Context, creds *credStore) adapters.
 		return res
 	}
 	res.Binary = p
-	cr, err := creds.get(ctx, apiproxy.ClaudeUpstream())
+	cr, err := creds.get(ctx, proxypolicy.ClaudeUpstream())
 	if err != nil || !cr.expiresAt.After(creds.now()) {
 		res.AuthOK = false
 		res.Problem = "Claude subscription login missing, unreadable or expired"
@@ -577,7 +577,7 @@ func setLendModes(a *protocol.LendableAgent, cfg config.LenderConfig) {
 		}
 		a.Providers = a.ProxyProviders
 		proxy = len(a.ProxyProviders) > 0
-		chat = slices.ContainsFunc(a.Providers, func(p string) bool { return !strings.EqualFold(p, apiproxy.OpenCodeConsoleProvider) })
+		chat = slices.ContainsFunc(a.Providers, func(p string) bool { return !strings.EqualFold(p, proxypolicy.OpenCodeConsoleProvider) })
 		if proxy {
 			a.USDVersion = protocol.USDVersion
 		} else {

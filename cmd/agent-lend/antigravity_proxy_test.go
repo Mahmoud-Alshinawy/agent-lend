@@ -4,16 +4,16 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 func TestGeminiPickerSeparateModes(t *testing.T) {
 	src := fakeSource{list: []protocol.LendableAgent{{Name: "agy", Available: true, USDVersion: 1, ProxyVersion: 1, ProxyProviders: []string{"gemini"}, Modes: []string{"proxy", "chat"}, Models: []protocol.LendableModel{{ID: "subscription-model"}}}}}
 	for _, in := range []struct {
 		input  string
-		amount apiproxy.USD
-	}{{"1\n", 50 * apiproxy.Cent}, {"2\n", apiproxy.Dollar}, {"6\n2.50\n", 250 * apiproxy.Cent}} {
+		amount proxypolicy.USD
+	}{{"1\n", 50 * proxypolicy.Cent}, {"2\n", proxypolicy.Dollar}, {"6\n2.50\n", 250 * proxypolicy.Cent}} {
 		a, out := lineApp(in.input)
 		req := protocol.LeaseRequest{Agent: "agy", Mode: "proxy"}
 		if err := a.prepareLease(t.Context(), src, "p", &req, true, true); err != nil || req.Provider != "gemini" || req.RequestedModel != "" || req.Budget != in.amount || strings.Contains(out.String(), "5h") || !strings.Contains(out.String(), "Gemini Developer API") {

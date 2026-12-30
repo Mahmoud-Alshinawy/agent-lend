@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 const MaxControlFrameBytes = 1 << 20 // 1 MiB
@@ -126,39 +126,39 @@ type AuthResponse struct {
 
 // LeaseRequest requests a quota lease from the lender.
 type LeaseRequest struct {
-	USDVersion     int          `json:"usd_version,omitempty"`
-	Budget         apiproxy.USD `json:"budget_pico,omitempty"`
-	RequestID      string       `json:"request_id"`
-	Agent          string       `json:"agent,omitempty"`
-	Provider       string       `json:"provider,omitempty"`
-	WeeklyPct      float64      `json:"weekly_pct,omitempty"`
-	FiveHourPct    float64      `json:"five_hour_pct,omitempty"`
-	MaxUSD         float64      `json:"max_usd,omitempty"`
-	MaxTurns       int64        `json:"max_turns,omitempty"`
-	MaxTokens      int64        `json:"max_tokens,omitempty"`
-	MaxHours       float64      `json:"max_hours,omitempty"`
-	AllowRollover  bool         `json:"allow_rollover,omitempty"`
-	Private        bool         `json:"private,omitempty"`
-	Reason         string       `json:"reason,omitempty"`
-	RequestedModel string       `json:"requested_model,omitempty"`
-	WorkdirHint    string       `json:"workdir_hint,omitempty"`
+	USDVersion     int             `json:"usd_version,omitempty"`
+	Budget         proxypolicy.USD `json:"budget_pico,omitempty"`
+	RequestID      string          `json:"request_id"`
+	Agent          string          `json:"agent,omitempty"`
+	Provider       string          `json:"provider,omitempty"`
+	WeeklyPct      float64         `json:"weekly_pct,omitempty"`
+	FiveHourPct    float64         `json:"five_hour_pct,omitempty"`
+	MaxUSD         float64         `json:"max_usd,omitempty"`
+	MaxTurns       int64           `json:"max_turns,omitempty"`
+	MaxTokens      int64           `json:"max_tokens,omitempty"`
+	MaxHours       float64         `json:"max_hours,omitempty"`
+	AllowRollover  bool            `json:"allow_rollover,omitempty"`
+	Private        bool            `json:"private,omitempty"`
+	Reason         string          `json:"reason,omitempty"`
+	RequestedModel string          `json:"requested_model,omitempty"`
+	WorkdirHint    string          `json:"workdir_hint,omitempty"`
 	// Mode is ModeProxy or ModeChat; empty means chat (older borrowers).
 	Mode string `json:"mode,omitempty"`
 }
 
 // LeaseApproval carries the lender's approval or denial of a LeaseRequest.
 type LeaseApproval struct {
-	USDVersion             int          `json:"usd_version,omitempty"`
-	Budget                 apiproxy.USD `json:"budget_pico,omitempty"`
-	RequestID              string       `json:"request_id"`
-	LeaseID                string       `json:"lease_id,omitempty"`
-	Agent                  string       `json:"agent,omitempty"`
-	Approved               bool         `json:"approved"`
-	Reason                 string       `json:"reason,omitempty"`
-	GrantedDurationSeconds int64        `json:"granted_duration_seconds,omitempty"`
-	ExpiresAt              *time.Time   `json:"expires_at,omitempty"`
-	ResetsAt               *time.Time   `json:"resets_at,omitempty"`
-	AllowedModels          []string     `json:"allowed_models,omitempty"`
+	USDVersion             int             `json:"usd_version,omitempty"`
+	Budget                 proxypolicy.USD `json:"budget_pico,omitempty"`
+	RequestID              string          `json:"request_id"`
+	LeaseID                string          `json:"lease_id,omitempty"`
+	Agent                  string          `json:"agent,omitempty"`
+	Approved               bool            `json:"approved"`
+	Reason                 string          `json:"reason,omitempty"`
+	GrantedDurationSeconds int64           `json:"granted_duration_seconds,omitempty"`
+	ExpiresAt              *time.Time      `json:"expires_at,omitempty"`
+	ResetsAt               *time.Time      `json:"resets_at,omitempty"`
+	AllowedModels          []string        `json:"allowed_models,omitempty"`
 	// Model is the model the lender picked for the lease when the request
 	// named none (agy picks the quota group with the most headroom).
 	Model string `json:"model,omitempty"`

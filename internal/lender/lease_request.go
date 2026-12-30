@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/platform"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
@@ -85,7 +85,7 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{RequestID: req.RequestID, Agent: agent, Reason: err.Error(), ResetsAt: reset})
 			return
 		}
-		leaseModel = strings.TrimPrefix(strings.TrimSpace(req.RequestedModel), apiproxy.OpenCodeGoProvider+"/")
+		leaseModel = strings.TrimPrefix(strings.TrimSpace(req.RequestedModel), proxypolicy.OpenCodeGoProvider+"/")
 	} else if agent == "claude" {
 		if req.MaxTokens > 0 {
 			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
@@ -198,7 +198,7 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		return
 	}
 	if agent == "opencode" && protocol.UsesUSD(agent, req.Mode) {
-		if minBudget, err := apiproxy.MinUSDBudget(req.Provider, leaseModel); err == nil && req.Budget < minBudget {
+		if minBudget, err := proxypolicy.MinUSDBudget(req.Provider, leaseModel); err == nil && req.Budget < minBudget {
 			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
 				RequestID: req.RequestID,
 				Agent:     agent,
@@ -416,7 +416,7 @@ func buildApprovalPopup(peerName, agent string, experimental bool, req protocol.
 	}
 	approveLabel := "Approve Lease"
 	if agent == openCodeGo {
-		if m := strings.TrimPrefix(strings.TrimSpace(req.RequestedModel), apiproxy.OpenCodeGoProvider+"/"); m != "" {
+		if m := strings.TrimPrefix(strings.TrimSpace(req.RequestedModel), proxypolicy.OpenCodeGoProvider+"/"); m != "" {
 			fmt.Fprintf(&b, "OpenCode Go subscription model: %s\n", m)
 		} else {
 			b.WriteString("OpenCode Go subscription (all Go models)\n")

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 const liteLabel = "Gemini 3.1 Flash-Lite"
@@ -18,14 +18,14 @@ const liteLabel = "Gemini 3.1 Flash-Lite"
 // built-in auxiliary model but needs a custom label for explicit selection.
 func AgyModel(model string) (string, string, error) {
 	switch model {
-	case "", apiproxy.GeminiLite, liteLabel:
-		return apiproxy.GeminiLite, liteLabel, nil
-	case apiproxy.GeminiFlash, "gemini-3.6-flash-low", "gemini-3.6-flash-medium", "gemini-3.6-flash-high":
-		return apiproxy.GeminiFlash, model, nil
-	case apiproxy.GeminiPro, "gemini-3.1-pro":
-		return apiproxy.GeminiPro, "gemini-3.1-pro", nil
+	case "", proxypolicy.GeminiLite, liteLabel:
+		return proxypolicy.GeminiLite, liteLabel, nil
+	case proxypolicy.GeminiFlash, "gemini-3.6-flash-low", "gemini-3.6-flash-medium", "gemini-3.6-flash-high":
+		return proxypolicy.GeminiFlash, model, nil
+	case proxypolicy.GeminiPro, "gemini-3.1-pro":
+		return proxypolicy.GeminiPro, "gemini-3.1-pro", nil
 	case "gemini-3.1-pro-low", "gemini-3.1-pro-high":
-		return apiproxy.GeminiPro, model, nil
+		return proxypolicy.GeminiPro, model, nil
 	}
 	return "", "", errors.New("unsupported Gemini model: choose gemini-3.1-flash-lite, gemini-3.6-flash or gemini-3.1-pro-preview")
 }
@@ -93,11 +93,11 @@ func agyLaunch(path string, p LaunchParams) (LaunchSpec, error) {
 		"modelProvider": "gemini",
 		"customModelsConfig": map[string]any{
 			"customModels": map[string]any{
-				"agent-lend-lite": map[string]string{"modelName": "gemini-api://" + apiproxy.GeminiLite, "label": liteLabel},
+				"agent-lend-lite": map[string]string{"modelName": "gemini-api://" + proxypolicy.GeminiLite, "label": liteLabel},
 			},
 		},
 	})
-	spec := LaunchSpec{Path: path, Wire: apiproxy.WireGemini, Args: append([]string{"--settings", string(settings), "--model", native}, args...)}
+	spec := LaunchSpec{Path: path, Wire: proxypolicy.WireGemini, Args: append([]string{"--settings", string(settings), "--model", native}, args...)}
 	for _, kv := range p.BaseEnv {
 		k, _, _ := strings.Cut(kv, "=")
 		switch strings.ToUpper(k) {

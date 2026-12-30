@@ -7,8 +7,8 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 // Badge is the borrowed-session marker shown in every display layer.
@@ -169,13 +169,13 @@ func (b *StatusBoard) ApplyRevoke(reason string) {
 
 // ApplyRefusal records a pause learned from a 429 before lease.pause arrives.
 func (b *StatusBoard) ApplyRefusal(kind string, resetsAt time.Time) {
-	if kind != apiproxy.RefusalReserve && kind != apiproxy.RefusalCap {
+	if kind != proxypolicy.RefusalReserve && kind != proxypolicy.RefusalCap {
 		return
 	}
 	b.update(func(st *ProxyStatus) {
 		st.Paused = true
 		st.Reason = "lender reserve"
-		if kind == apiproxy.RefusalCap {
+		if kind == proxypolicy.RefusalCap {
 			st.Reason = "lease 5h cap"
 		}
 		if !resetsAt.IsZero() {
@@ -255,7 +255,7 @@ func FormatStatusLine(st ProxyStatus, now time.Time) string {
 			pause += " · " + CleanText(st.Reason, 80)
 		}
 		if st.ResetsAt.After(now) {
-			pause += fmt.Sprintf(" · resumes %s (in %s)", clock(st.ResetsAt, now), apiproxy.Countdown(st.ResetsAt.Sub(now)))
+			pause += fmt.Sprintf(" · resumes %s (in %s)", clock(st.ResetsAt, now), proxypolicy.Countdown(st.ResetsAt.Sub(now)))
 		}
 		if st.Reason != "" {
 			parts = append(parts, pause)

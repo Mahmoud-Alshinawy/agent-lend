@@ -6,11 +6,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/apiproxy"
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 func TestNaNAndInfFlagsRejected(t *testing.T) {
@@ -84,13 +84,13 @@ func TestLendRejectsBogusFlagEvenWhenDaemonRunning(t *testing.T) {
 func TestProviderZenCanonicalization(t *testing.T) {
 	t.Parallel()
 	for _, raw := range []string{"zen", "ZEN", "opencode-zen", "opencode", " zen "} {
-		if got := canonicalProvider(raw); got != apiproxy.OpenCodeConsoleProvider {
-			t.Errorf("canonicalProvider(%q) = %q, want %q", raw, got, apiproxy.OpenCodeConsoleProvider)
+		if got := canonicalProvider(raw); got != proxypolicy.OpenCodeConsoleProvider {
+			t.Errorf("canonicalProvider(%q) = %q, want %q", raw, got, proxypolicy.OpenCodeConsoleProvider)
 		}
 	}
 	for _, raw := range []string{"go", "opencode-go", "GO"} {
-		if got := canonicalProvider(raw); got != apiproxy.OpenCodeGoProvider {
-			t.Errorf("canonicalProvider(%q) = %q, want %q", raw, got, apiproxy.OpenCodeGoProvider)
+		if got := canonicalProvider(raw); got != proxypolicy.OpenCodeGoProvider {
+			t.Errorf("canonicalProvider(%q) = %q, want %q", raw, got, proxypolicy.OpenCodeGoProvider)
 		}
 	}
 
@@ -98,8 +98,8 @@ func TestProviderZenCanonicalization(t *testing.T) {
 		Name:           "opencode",
 		Available:      true,
 		Modes:          []string{protocol.ModeProxy},
-		Providers:      []string{apiproxy.OpenCodeConsoleProvider},
-		ProxyProviders: []string{apiproxy.OpenCodeConsoleProvider},
+		Providers:      []string{proxypolicy.OpenCodeConsoleProvider},
+		ProxyProviders: []string{proxypolicy.OpenCodeConsoleProvider},
 	}}
 	if err := list.check("opencode", "zen"); err != nil {
 		t.Fatalf("list.check(opencode, zen) error = %v", err)
