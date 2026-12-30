@@ -76,7 +76,7 @@ func TestInstaller_Linux(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(unit), `ExecStart="`+in.Exe+`" daemon`) {
+	if !strings.Contains(string(unit), `ExecStart="`+strings.ReplaceAll(in.Exe, `\`, `\\`)+`" daemon`) {
 		t.Errorf("unit ExecStart wrong:\n%s", unit)
 	}
 	if !in.Installed(ctx) {

@@ -131,6 +131,15 @@ func checkConfigDir(env DoctorEnv) Check {
 			Detail: fmt.Sprintf("%s is %v; other users could read tokens", env.Paths.ConfigDir, info.Mode().Perm()),
 			Fix:    "chmod 700 " + shellQuote(env.Paths.ConfigDir)}
 	}
+	if env.GOOS == "windows" {
+		for _, dir := range []string{env.Paths.ConfigDir, env.Paths.DataDir} {
+			if private, err := config.DirIsPrivate(dir); err == nil && !private {
+				return Check{Name: "config dir", Severity: Fail,
+					Detail: dir + " is open to other accounts, which could read tokens",
+					Fix:    "in the folder's Properties > Security > Advanced, disable inheritance and keep only your account, SYSTEM and Administrators"}
+			}
+		}
+	}
 	return Check{Name: "config dir", Severity: OK, Detail: env.Paths.ConfigDir}
 }
 

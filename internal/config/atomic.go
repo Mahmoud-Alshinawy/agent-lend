@@ -2,7 +2,9 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -83,6 +85,17 @@ func renameAtomic(src, dst string) error {
 	return err
 }
 
+// readFileRetry retries briefly on Windows, where a file cannot be opened while
+// another process is replacing it.
+func readFileRetry(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	for i := 0; i < 8 && err != nil && runtime.GOOS == "windows" && !errors.Is(err, fs.ErrNotExist); i++ {
+		time.Sleep(time.Duration(i+1) * 10 * time.Millisecond)
+		data, err = os.ReadFile(path)
+	}
+	return data, err
+}
+
 // WriteSecretFileAtomic writes data atomically with 0600 permissions.
 func WriteSecretFileAtomic(path string, data []byte) error {
 	return WriteFileAtomic(path, data, SecretFilePerm)
@@ -100,7 +113,7 @@ func WriteJSONAtomic(path string, v any) error {
 
 // ReadJSON reads and unmarshals JSON from path into dst.
 func ReadJSON(path string, dst any) error {
-	data, err := os.ReadFile(path)
+	data, err := readFileRetry(path)
 	if err != nil {
 		return err
 	}

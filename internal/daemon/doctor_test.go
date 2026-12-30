@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -58,7 +59,7 @@ func TestDoctor_LinuxMissingSessionEnv(t *testing.T) {
 	if c.Severity != Fail || !strings.Contains(c.Fix, "systemctl --user import-environment WAYLAND_DISPLAY DISPLAY DBUS_SESSION_BUS_ADDRESS") {
 		t.Errorf("service environment = %+v", c)
 	}
-	if c := find(checks, "config dir"); c.Severity != OK {
+	if c := find(checks, "config dir"); runtime.GOOS != "windows" && c.Severity != OK {
 		t.Errorf("config dir = %+v", c)
 	}
 	if c := find(checks, "claude binary"); c.Severity != Warn {

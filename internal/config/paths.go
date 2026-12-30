@@ -97,12 +97,12 @@ func resolveDataBase(
 	}
 }
 
-// EnsureDirs creates ConfigDir and DataDir with 0700 permissions if missing.
+// EnsureDirs creates ConfigDir and DataDir if missing, for the current user only.
 func (p Paths) EnsureDirs() error {
-	if err := os.MkdirAll(p.ConfigDir, DirPerm); err != nil {
+	if err := makePrivateDir(p.ConfigDir); err != nil {
 		return fmt.Errorf("create config dir %q: %w", p.ConfigDir, err)
 	}
-	if err := os.MkdirAll(p.DataDir, DirPerm); err != nil {
+	if err := makePrivateDir(p.DataDir); err != nil {
 		return fmt.Errorf("create data dir %q: %w", p.DataDir, err)
 	}
 	return nil
