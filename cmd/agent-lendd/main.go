@@ -69,7 +69,10 @@ func run(args []string, stdin io.Reader, stdout io.Writer) int {
 		return 1
 	}
 	logger.Printf("%s lending on %s", version, d.Addr())
-	<-ctx.Done()
+	select {
+	case <-ctx.Done():
+	case <-d.ShutdownRequested():
+	}
 	if err := d.Stop(); err != nil {
 		logger.Printf("stop: %v", err)
 	}
