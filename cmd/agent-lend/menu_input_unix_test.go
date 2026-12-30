@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/creack/pty"
 )
 
@@ -20,7 +20,7 @@ func TestPickerPTY(t *testing.T) {
 	}
 	defer master.Close()
 	defer slave.Close()
-	term := &client.OSTerminal{In: slave, Out: slave}
+	term := &borrower.OSTerminal{In: slave, Out: slave}
 	restore, err := term.MakeRaw()
 	if err != nil {
 		t.Fatal(err)

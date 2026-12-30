@@ -17,7 +17,7 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
 	"github.com/agent-lend/agent-lend/internal/apiproxy"
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
@@ -136,13 +136,13 @@ esac
 			t.Cleanup(func() { _ = d.Stop() })
 			w.daemon = d
 			peer := w.join(t)
-			borrower := cli{bin: bin, root: borrowerRoot}
-			stdout, stderr, code := borrower.run(t, "", "use", "--source", "subscription", "--peer-id", peer.ID,
+			borrowerSide := cli{bin: bin, root: borrowerRoot}
+			stdout, stderr, code := borrowerSide.run(t, "", "use", "--source", "subscription", "--peer-id", peer.ID,
 				"--project", t.TempDir(), "--no-bar", tc.flag, tc.cap, "opencode", "--", "run", "--model", "opencode-go/glm-5.4", "--format", "json", "--title", "OpenCode Go test", "Say hello")
 			if code != 0 || !strings.Contains(stdout, "Go test answer") || strings.Contains(stdout+stderr, goLenderKey) {
 				t.Fatalf("native OpenCode Go exit %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
 			}
-			leases, err := client.NewLeaseBook(w.borrowerPaths.DataDir).List()
+			leases, err := borrower.NewLeaseBook(w.borrowerPaths.DataDir).List()
 			if err != nil || len(leases) != 1 {
 				t.Fatalf("borrowed leases = %+v, error = %v", leases, err)
 			}
@@ -151,7 +151,7 @@ esac
 				t.Fatalf("unexpected OpenCode Go launch lease: %+v", lease)
 			}
 
-			conn, err := client.Connect(t.Context(), peer, client.DialOptions{})
+			conn, err := borrower.Connect(t.Context(), peer, borrower.DialOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -175,7 +175,7 @@ esac
 	}
 }
 
-func assertOpenCodeGoRefusal(t *testing.T, conn *client.Conn, leaseID string, want int) {
+func assertOpenCodeGoRefusal(t *testing.T, conn *borrower.Conn, leaseID string, want int) {
 	t.Helper()
 	px := leaseProxy(t, conn, leaseID, apiproxy.WireOpenAI)
 	defer px.Close()

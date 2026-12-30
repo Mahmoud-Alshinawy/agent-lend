@@ -10,14 +10,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/gate"
 	"github.com/agent-lend/agent-lend/internal/mcp"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
 
-func (a *app) dialOptions(b config.BorrowerConfig) client.DialOptions {
+func (a *app) dialOptions(b config.BorrowerConfig) borrower.DialOptions {
 	o := a.dial
 	if o.Timeout == 0 {
 		o.Timeout = b.ConnectTimeout.Std()
@@ -114,7 +114,7 @@ func cmdRequest(ctx context.Context, a *app, args []string) error {
 		RequestedModel: *sf.model,
 		WorkdirHint:    env.project,
 	}
-	conn, err := client.Connect(ctx, env.peer, a.dialOptions(env.bcfg))
+	conn, err := borrower.Connect(ctx, env.peer, a.dialOptions(env.bcfg))
 	if err != nil {
 		return err
 	}
@@ -130,7 +130,7 @@ func cmdRequest(ctx context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := env.book.Add(client.BorrowedLease{
+	if err := env.book.Add(borrower.BorrowedLease{
 		LeaseID:   approval.LeaseID,
 		PeerID:    env.peer.ID,
 		PeerName:  env.peer.Name,
@@ -195,7 +195,7 @@ func cmdOpen(ctx context.Context, a *app, args []string) error {
 		}
 		env.sessionID = l.SessionID
 	}
-	conn, err := client.Connect(ctx, env.peer, a.dialOptions(env.bcfg))
+	conn, err := borrower.Connect(ctx, env.peer, a.dialOptions(env.bcfg))
 	if err != nil {
 		return err
 	}
@@ -207,7 +207,7 @@ type sessionEnv struct {
 	paths   config.Paths
 	bcfg    config.BorrowerConfig
 	peer    config.Peer
-	book    *client.LeaseBook
+	book    *borrower.LeaseBook
 	project string
 	mode    gate.Mode
 	// sessionID re-attaches to an earlier session of the lease.
@@ -235,7 +235,7 @@ func (a *app) baseSessionEnv(sf *sessionFlags) (sessionEnv, error) {
 	if env.bcfg, err = loadBorrower(env.paths); err != nil {
 		return env, err
 	}
-	env.book = client.NewLeaseBook(env.paths.DataDir)
+	env.book = borrower.NewLeaseBook(env.paths.DataDir)
 	return env, nil
 }
 
@@ -252,7 +252,7 @@ func (a *app) sessionEnv(sf *sessionFlags) (sessionEnv, error) {
 
 func mcpOptions() mcp.Options { return mcp.Options{Version: version} }
 
-func (a *app) runSession(ctx context.Context, conn *client.Conn, env sessionEnv, leaseID string, sf *sessionFlags) error {
+func (a *app) runSession(ctx context.Context, conn *borrower.Conn, env sessionEnv, leaseID string, sf *sessionFlags) error {
 	if *sf.exec == "" {
 		fmt.Fprintf(a.err, "Connected to %s via %s. Type /exit to leave, /help for commands.\n", env.peer.Name, conn.Endpoint())
 	}
@@ -270,17 +270,17 @@ func (a *app) runSession(ctx context.Context, conn *client.Conn, env sessionEnv,
 		if st.Balance.Version != protocol.USDVersion || st.Balance.Limit != l.Balance.Limit || !strings.EqualFold(st.Provider, l.Provider) {
 			return errors.New("incompatible USD lease; request a new lease with --new")
 		}
-		board := client.NewStatusBoard(l.PeerName, l.Agent)
+		board := borrower.NewStatusBoard(l.PeerName, l.Agent)
 		board.ApplyLeaseStatus(st)
 		defer func() {
-			a.printProxySummary(ctx, conn, l, board, client.ProxyStats{})
+			a.printProxySummary(ctx, conn, l, board, borrower.ProxyStats{})
 			_ = env.book.SetBalance(leaseID, board.Get().Balance)
 		}()
 	}
 	startedAt := time.Now().UTC()
-	hb := client.NewHistoryBook(paths.DataDir)
+	hb := borrower.NewHistoryBook(paths.DataDir)
 	leaseRec, hasLease, _ := env.book.Find(leaseID)
-	histEntry := client.BorrowedSession{
+	histEntry := borrower.BorrowedSession{
 		ID:             env.historyID,
 		Agent:          leaseRec.EffectiveAgent(),
 		Provider:       leaseRec.Provider,
@@ -295,17 +295,17 @@ func (a *app) runSession(ctx context.Context, conn *client.Conn, env sessionEnv,
 		LeaseExpiresAt: leaseRec.ExpiresAt,
 		LeaseState:     "active",
 		AgentSessionID: sessionID,
-		ResumeKind:     client.ResumeLeaseOnly,
+		ResumeKind:     borrower.ResumeLeaseOnly,
 	}
 	if histEntry.Agent == "claude" {
-		histEntry.ResumeKind = client.ResumeChatSession
+		histEntry.ResumeKind = borrower.ResumeChatSession
 	}
 	if !hasLease {
 		histEntry.Agent = "claude"
-		histEntry.ResumeKind = client.ResumeChatSession
+		histEntry.ResumeKind = borrower.ResumeChatSession
 	}
 
-	res, err := client.RunSession(ctx, conn, client.SessionOptions{
+	res, err := borrower.RunSession(ctx, conn, borrower.SessionOptions{
 		LeaseID:   leaseID,
 		PeerName:  env.peer.Name,
 		SessionID: sessionID,
@@ -363,7 +363,7 @@ func untilText(t *time.Time) string {
 	return " until " + t.Local().Format("Mon 15:04")
 }
 
-func releaseBorrowedLease(ctx context.Context, a *app, paths config.Paths, bcfg config.BorrowerConfig, book *client.LeaseBook, lease client.BorrowedLease, summary bool) error {
+func releaseBorrowedLease(ctx context.Context, a *app, paths config.Paths, bcfg config.BorrowerConfig, book *borrower.LeaseBook, lease borrower.BorrowedLease, summary bool) error {
 	notified, err := releaseLeaseQuietly(ctx, a, paths, bcfg, book, lease, "released by borrower", summary)
 	if err != nil {
 		return err
@@ -377,21 +377,21 @@ func releaseBorrowedLease(ctx context.Context, a *app, paths config.Paths, bcfg 
 }
 
 // releaseLeaseQuietly ends a borrowed lease on its lender and forgets it here.
-func releaseLeaseQuietly(ctx context.Context, a *app, paths config.Paths, bcfg config.BorrowerConfig, book *client.LeaseBook, lease client.BorrowedLease, reason string, summary bool) (notified bool, err error) {
+func releaseLeaseQuietly(ctx context.Context, a *app, paths config.Paths, bcfg config.BorrowerConfig, book *borrower.LeaseBook, lease borrower.BorrowedLease, reason string, summary bool) (notified bool, err error) {
 	forget := func() error {
 		if err := book.Remove(lease.LeaseID); err != nil {
 			return err
 		}
-		_ = client.NewHistoryBook(paths.DataDir).MarkLeaseEnded(lease.LeaseID, time.Now())
+		_ = borrower.NewHistoryBook(paths.DataDir).MarkLeaseEnded(lease.LeaseID, time.Now())
 		return nil
 	}
-	peer, err := client.FindLender(paths.PeersPath(), lease.PeerID, "")
+	peer, err := borrower.FindLender(paths.PeersPath(), lease.PeerID, "")
 	if err != nil {
 		return false, err
 	}
-	conn, err := client.Connect(ctx, peer, a.dialOptions(bcfg))
+	conn, err := borrower.Connect(ctx, peer, a.dialOptions(bcfg))
 	if err != nil {
-		if errors.Is(err, client.ErrLenderUnreachable) {
+		if errors.Is(err, borrower.ErrLenderUnreachable) {
 			// An offline lender must not trap a lease here. Its side ends
 			// on its own when the lease expires.
 			return false, forget()
@@ -424,9 +424,9 @@ func cmdRelease(ctx context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
-	book := client.NewLeaseBook(paths.DataDir)
+	book := borrower.NewLeaseBook(paths.DataDir)
 
-	var lease client.BorrowedLease
+	var lease borrower.BorrowedLease
 	if len(pos) == 1 {
 		var ok bool
 		lease, ok, err = book.Find(pos[0])
@@ -439,7 +439,7 @@ func cmdRelease(ctx context.Context, a *app, args []string) error {
 	} else {
 		filterPeerID := ""
 		if *peerName != "" {
-			peer, err := client.FindLender(paths.PeersPath(), *peerName, "")
+			peer, err := borrower.FindLender(paths.PeersPath(), *peerName, "")
 			if err != nil {
 				return err
 			}

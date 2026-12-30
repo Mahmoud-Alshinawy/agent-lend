@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/apiproxy"
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
 
@@ -30,16 +30,16 @@ const (
 )
 
 type apiReadyEvent struct {
-	Type            string               `json:"type"`
-	Lease           client.BorrowedLease `json:"lease"`
-	ProxyURL        string               `json:"proxy_url"`
-	Secret          string               `json:"secret"`
-	Wire            apiproxy.Wire        `json:"wire"`
-	DriverEnv       map[string]string    `json:"driver_env"`
-	DriverUnsetEnv  []string             `json:"driver_unset_env"`
-	CodexLaunchArgs []string             `json:"codex_launch_args,omitempty"`
-	LaunchArgs      []string             `json:"launch_args"`
-	Status          protocol.LeaseStatus `json:"status"`
+	Type            string                 `json:"type"`
+	Lease           borrower.BorrowedLease `json:"lease"`
+	ProxyURL        string                 `json:"proxy_url"`
+	Secret          string                 `json:"secret"`
+	Wire            apiproxy.Wire          `json:"wire"`
+	DriverEnv       map[string]string      `json:"driver_env"`
+	DriverUnsetEnv  []string               `json:"driver_unset_env"`
+	CodexLaunchArgs []string               `json:"codex_launch_args,omitempty"`
+	LaunchArgs      []string               `json:"launch_args"`
+	Status          protocol.LeaseStatus   `json:"status"`
 }
 
 type apiStatusEvent struct {
@@ -98,12 +98,12 @@ func apiProxyServe(ctx context.Context, a *app, stdin io.Reader, args []string) 
 		return err
 	}
 	cwd, _ := os.Getwd()
-	env := sessionEnv{paths: paths, bcfg: bcfg, book: client.NewLeaseBook(paths.DataDir), project: cwd}
+	env := sessionEnv{paths: paths, bcfg: bcfg, book: borrower.NewLeaseBook(paths.DataDir), project: cwd}
 	out := &ndjson{w: a.out}
 
 	var (
-		conn  *client.Conn
-		lease client.BorrowedLease
+		conn  *borrower.Conn
+		lease borrower.BorrowedLease
 		st    protocol.LeaseStatus
 	)
 	if *resume != "" {
@@ -120,7 +120,7 @@ func apiProxyServe(ctx context.Context, a *app, stdin io.Reader, args []string) 
 		if *peerID == "" {
 			return usagef("--peer is required")
 		}
-		env.peer, err = client.FindLenderByID(paths.PeersPath(), *peerID)
+		env.peer, err = borrower.FindLenderByID(paths.PeersPath(), *peerID)
 		if err != nil {
 			return err
 		}
@@ -195,8 +195,8 @@ func proxyServeRequest(agentName, provider, model, rawUSD string, fiveHour, week
 }
 
 // resumeServedLease reconnects to a proxy lease in the local lease book.
-func (a *app) resumeServedLease(ctx context.Context, env sessionEnv, leaseID, peerID string) (*client.Conn, client.BorrowedLease, protocol.LeaseStatus, error) {
-	var none client.BorrowedLease
+func (a *app) resumeServedLease(ctx context.Context, env sessionEnv, leaseID, peerID string) (*borrower.Conn, borrower.BorrowedLease, protocol.LeaseStatus, error) {
+	var none borrower.BorrowedLease
 	l, ok, err := env.book.Find(leaseID)
 	if err != nil {
 		return nil, none, protocol.LeaseStatus{}, err
@@ -207,12 +207,12 @@ func (a *app) resumeServedLease(ctx context.Context, env sessionEnv, leaseID, pe
 	if peerID != "" && l.PeerID != peerID {
 		return nil, none, protocol.LeaseStatus{}, fmt.Errorf("lease %q is not from peer %q", leaseID, peerID)
 	}
-	peer, err := client.FindLenderByID(env.paths.PeersPath(), l.PeerID)
+	peer, err := borrower.FindLenderByID(env.paths.PeersPath(), l.PeerID)
 	if err != nil {
 		return nil, none, protocol.LeaseStatus{}, err
 	}
 	l.PeerName = peer.Name
-	conn, err := client.Connect(ctx, peer, a.dialOptions(env.bcfg))
+	conn, err := borrower.Connect(ctx, peer, a.dialOptions(env.bcfg))
 	if err != nil {
 		return nil, none, protocol.LeaseStatus{}, err
 	}
@@ -234,9 +234,9 @@ func (a *app) resumeServedLease(ctx context.Context, env sessionEnv, leaseID, pe
 // serveProxyLease runs the loopback proxy for a driver and streams lease
 // events until the lease ends, a stdin command stops it, stdin closes or
 // ctx is cancelled (SIGTERM).
-func (a *app) serveProxyLease(ctx context.Context, conn *client.Conn, env sessionEnv, lease client.BorrowedLease, st protocol.LeaseStatus, model string, stdin io.Reader, out *ndjson) error {
+func (a *app) serveProxyLease(ctx context.Context, conn *borrower.Conn, env sessionEnv, lease borrower.BorrowedLease, st protocol.LeaseStatus, model string, stdin io.Reader, out *ndjson) error {
 	agent := lease.EffectiveAgent()
-	board := client.NewStatusBoard(lease.PeerName, agent)
+	board := borrower.NewStatusBoard(lease.PeerName, agent)
 	board.ApplyLeaseStatus(st)
 	if st.ExpiresAt != nil {
 		lease.ExpiresAt = st.ExpiresAt
@@ -251,18 +251,18 @@ func (a *app) serveProxyLease(ctx context.Context, conn *client.Conn, env sessio
 	if model == "" && (agent == "opencode" || lease.Balance.Version != 0 && agent != "agy") {
 		model = lease.Model
 	}
-	wire, err := client.LaunchWire(launchAgent, lease.Provider)
+	wire, err := borrower.LaunchWire(launchAgent, lease.Provider)
 	if err != nil {
 		return err
 	}
-	px, err := client.StartAPIProxy(client.APIProxyOptions{Conn: conn, LeaseID: lease.LeaseID, Agent: launchAgent, Wire: wire, Board: board})
+	px, err := borrower.StartLocalProxy(borrower.LocalProxyOptions{Conn: conn, LeaseID: lease.LeaseID, Agent: launchAgent, Wire: wire, Board: board})
 	if err != nil {
 		return err
 	}
 	defer func() { _ = px.Close() }()
 
 	base := os.Environ()
-	spec, err := client.BuildLaunch(client.LaunchParams{
+	spec, err := borrower.BuildLaunch(borrower.LaunchParams{
 		Agent:         launchAgent,
 		Provider:      lease.Provider,
 		ProxyURL:      px.URL(),
@@ -304,7 +304,7 @@ func (a *app) serveProxyLease(ctx context.Context, conn *client.Conn, env sessio
 	ended := func(reason string, forget bool) error {
 		if forget {
 			_ = env.book.Remove(lease.LeaseID)
-			_ = client.NewHistoryBook(env.paths.DataDir).MarkLeaseEnded(lease.LeaseID, time.Now())
+			_ = borrower.NewHistoryBook(env.paths.DataDir).MarkLeaseEnded(lease.LeaseID, time.Now())
 		}
 		out.emit(apiEndedEvent{Type: evEnded, Reason: reason})
 		return nil
@@ -341,7 +341,7 @@ func (a *app) serveProxyLease(ctx context.Context, conn *client.Conn, env sessio
 				err := conn.ReleaseLease(rctx, lease.LeaseID, reason, false)
 				cancel()
 				if err != nil {
-					if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, client.ErrClosed) {
+					if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, borrower.ErrClosed) {
 						// The lender stopped answering: forget the lease here
 						// anyway. Its side ends when the lease expires.
 						return ended(reason+" (lender offline)", true)

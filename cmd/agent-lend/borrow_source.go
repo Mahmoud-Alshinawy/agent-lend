@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"github.com/agent-lend/agent-lend/internal/apiproxy"
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
 
@@ -248,7 +248,7 @@ func (a *app) prepareProxyRequest(ctx context.Context, src lendableSource, peer 
 
 // borrowedSource distinguishes previously saved leases using the local CLI,
 // provider and the existing versioned USD balance.
-func borrowedSource(l client.BorrowedLease) (borrowSource, bool) {
+func borrowedSource(l borrower.BorrowedLease) (borrowSource, bool) {
 	agent := l.EffectiveAgent()
 	if l.Balance == (protocol.Balance{}) {
 		switch agent {

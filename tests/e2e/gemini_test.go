@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/apiproxy"
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
@@ -91,9 +91,9 @@ func geminiWorld(t *testing.T) (*world, *geminiTransport, config.Peer) {
 	return w, up, w.join(t)
 }
 
-func geminiBorrow(t *testing.T, peer config.Peer, budget apiproxy.USD) (*client.Conn, string, *client.APIProxy) {
+func geminiBorrow(t *testing.T, peer config.Peer, budget apiproxy.USD) (*borrower.Conn, string, *borrower.LocalProxy) {
 	ctx := context.Background()
-	conn, err := client.Connect(ctx, peer, client.DialOptions{})
+	conn, err := borrower.Connect(ctx, peer, borrower.DialOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func geminiBorrow(t *testing.T, peer config.Peer, budget apiproxy.USD) (*client.
 	if err != nil {
 		t.Fatal(err)
 	}
-	px, err := client.StartAPIProxy(client.APIProxyOptions{Conn: conn, LeaseID: appr.LeaseID, Wire: apiproxy.WireGemini, Board: client.NewStatusBoard("lender", "agy")})
+	px, err := borrower.StartLocalProxy(borrower.LocalProxyOptions{Conn: conn, LeaseID: appr.LeaseID, Wire: apiproxy.WireGemini, Board: borrower.NewStatusBoard("lender", "agy")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +205,7 @@ func TestGeminiBorrow(t *testing.T) {
 	}
 }
 
-func geminiPost(t *testing.T, px *client.APIProxy, prompt string) *http.Response {
+func geminiPost(t *testing.T, px *borrower.LocalProxy, prompt string) *http.Response {
 	t.Helper()
 	req, _ := http.NewRequestWithContext(t.Context(), "POST", px.URL()+apiproxy.GeminiPath(apiproxy.GeminiLite)+"?alt=sse", strings.NewReader(fmt.Sprintf(`{"contents":[{"parts":[{"text":%q}]}]}`, prompt)))
 	req.Header.Set("X-Goog-Api-Key", px.Secret())

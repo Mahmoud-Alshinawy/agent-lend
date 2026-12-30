@@ -5,7 +5,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
@@ -68,11 +68,11 @@ func (d *Daemon) requestPeerSync() {
 
 // SyncPeers runs one pass of StartPeerSync.
 func (d *Daemon) SyncPeers(ctx context.Context) {
-	opts := client.DialOptions{Timeout: peerSyncDialTimeout}
-	if err := client.FlushUnpairs(ctx, d.paths, opts); err != nil {
+	opts := borrower.DialOptions{Timeout: peerSyncDialTimeout}
+	if err := borrower.FlushUnpairs(ctx, d.paths, opts); err != nil {
 		d.logf("sending unpair notices failed: %v", err)
 	}
-	lenders, err := client.ListLenders(d.paths.PeersPath())
+	lenders, err := borrower.ListLenders(d.paths.PeersPath())
 	if err != nil {
 		return
 	}
@@ -80,12 +80,12 @@ func (d *Daemon) SyncPeers(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		c, err := client.Connect(ctx, p, opts)
+		c, err := borrower.Connect(ctx, p, opts)
 		if err == nil {
 			_ = c.Close()
 			continue
 		}
-		if errors.Is(err, client.ErrUnpaired) {
+		if errors.Is(err, borrower.ErrUnpaired) {
 			d.forgetLender(p)
 		}
 	}
@@ -93,7 +93,7 @@ func (d *Daemon) SyncPeers(ctx context.Context) {
 
 func (d *Daemon) forgetLender(p config.Peer) {
 	d.peersMu.Lock()
-	err := client.ForgetLender(d.paths, p.ID)
+	err := borrower.ForgetLender(d.paths, p.ID)
 	if fresh, lerr := config.LoadPeers(d.paths.PeersPath()); lerr == nil {
 		d.peers = fresh
 	}

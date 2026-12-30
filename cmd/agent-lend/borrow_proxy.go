@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
@@ -67,19 +67,19 @@ type proxyRun struct {
 // useProxy creates or resumes a proxy lease and runs the agent CLI.
 func (a *app) useProxy(ctx context.Context, env sessionEnv, r proxyRun) error {
 	if r.agent == "opencode" {
-		if err := client.ValidateOpenCodeArgs(r.agentArgs); err != nil {
+		if err := borrower.ValidateOpenCodeArgs(r.agentArgs); err != nil {
 			return err
 		}
 	}
 	if r.agentSpecified {
-		if _, err := client.FindAgentCLI(r.agent); err != nil {
+		if _, err := borrower.FindAgentCLI(r.agent); err != nil {
 			return a.notInstalled(r.agent)
 		}
 	}
 
 	var (
-		conn  *client.Conn
-		lease client.BorrowedLease
+		conn  *borrower.Conn
+		lease borrower.BorrowedLease
 		st    protocol.LeaseStatus
 		err   error
 	)
@@ -90,7 +90,7 @@ func (a *app) useProxy(ctx context.Context, env sessionEnv, r proxyRun) error {
 		}
 		if conn == nil && lease.LeaseID != "" {
 			// A stale lease can only be replaced on its own lender and source.
-			env.peer, err = client.FindLenderByID(env.paths.PeersPath(), lease.PeerID)
+			env.peer, err = borrower.FindLenderByID(env.paths.PeersPath(), lease.PeerID)
 			if err != nil {
 				return err
 			}
@@ -122,9 +122,9 @@ func (a *app) useProxy(ctx context.Context, env sessionEnv, r proxyRun) error {
 // acquireProxyLease connects to peer and requests a new proxy-mode lease,
 // verifying the granted billing source and saving it in the lease book.
 // waiting runs once the request is about to be sent for approval.
-func (a *app) acquireProxyLease(ctx context.Context, env sessionEnv, peer config.Peer, r proxyRun, waiting func(protocol.LeaseRequest, string)) (*client.Conn, client.BorrowedLease, protocol.LeaseStatus, error) {
-	var none client.BorrowedLease
-	conn, err := client.Connect(ctx, peer, a.dialOptions(env.bcfg))
+func (a *app) acquireProxyLease(ctx context.Context, env sessionEnv, peer config.Peer, r proxyRun, waiting func(protocol.LeaseRequest, string)) (*borrower.Conn, borrower.BorrowedLease, protocol.LeaseStatus, error) {
+	var none borrower.BorrowedLease
+	conn, err := borrower.Connect(ctx, peer, a.dialOptions(env.bcfg))
 	if err != nil {
 		return nil, none, protocol.LeaseStatus{}, err
 	}
@@ -138,11 +138,11 @@ func (a *app) acquireProxyLease(ctx context.Context, env sessionEnv, peer config
 	}
 	if !r.agentSpecified {
 		if agent == "opencode" {
-			if err := client.ValidateOpenCodeArgs(r.agentArgs); err != nil {
+			if err := borrower.ValidateOpenCodeArgs(r.agentArgs); err != nil {
 				return nil, none, protocol.LeaseStatus{}, fail(err)
 			}
 		}
-		if _, err := client.FindAgentCLI(agent); err != nil {
+		if _, err := borrower.FindAgentCLI(agent); err != nil {
 			return nil, none, protocol.LeaseStatus{}, fail(a.notInstalled(agent))
 		}
 	}
@@ -168,7 +168,7 @@ func (a *app) acquireProxyLease(ctx context.Context, env sessionEnv, peer config
 		_ = conn.ReleaseLease(ctx, approval.LeaseID, "unexpected billing source", false)
 		return nil, none, protocol.LeaseStatus{}, fail(errProxyBilling)
 	}
-	lease := client.BorrowedLease{
+	lease := borrower.BorrowedLease{
 		LeaseID:   approval.LeaseID,
 		PeerID:    peer.ID,
 		PeerName:  peer.Name,
@@ -198,7 +198,7 @@ func (a *app) acquireProxyLease(ctx context.Context, env sessionEnv, peer config
 }
 
 func (a *app) notInstalled(agent string) error {
-	fmt.Fprintf(a.err, "%s is not installed on this machine. Install it with:\n  %s\nor run the lender's copy headless with: agent-lend use %s --chat\n", agent, client.InstallHint(agent), agent)
+	fmt.Fprintf(a.err, "%s is not installed on this machine. Install it with:\n  %s\nor run the lender's copy headless with: agent-lend use %s --chat\n", agent, borrower.InstallHint(agent), agent)
 	return exitStatus{1}
 }
 
@@ -233,7 +233,7 @@ func containsFold(list []string, want string) bool {
 }
 
 // resumeProxyLease reconnects to the selected active proxy lease.
-func (a *app) resumeProxyLease(ctx context.Context, env sessionEnv, r proxyRun) (*client.Conn, client.BorrowedLease, protocol.LeaseStatus, error) {
+func (a *app) resumeProxyLease(ctx context.Context, env sessionEnv, r proxyRun) (*borrower.Conn, borrower.BorrowedLease, protocol.LeaseStatus, error) {
 	var noStatus protocol.LeaseStatus
 	peerID := env.peer.ID
 	agent := ""
@@ -242,7 +242,7 @@ func (a *app) resumeProxyLease(ctx context.Context, env sessionEnv, r proxyRun) 
 	}
 	candidates, err := env.book.Active(peerID, agent)
 	if err != nil {
-		return nil, client.BorrowedLease{}, noStatus, err
+		return nil, borrower.BorrowedLease{}, noStatus, err
 	}
 	eligible := candidates[:0]
 	for _, l := range candidates {
@@ -250,7 +250,7 @@ func (a *app) resumeProxyLease(ctx context.Context, env sessionEnv, r proxyRun) 
 			continue
 		}
 		if !r.agentSpecified {
-			if _, err := client.FindAgentCLI(l.EffectiveAgent()); err != nil {
+			if _, err := borrower.FindAgentCLI(l.EffectiveAgent()); err != nil {
 				continue
 			}
 		}
@@ -258,40 +258,40 @@ func (a *app) resumeProxyLease(ctx context.Context, env sessionEnv, r proxyRun) 
 	}
 	chosen, err := a.chooseSession(env.paths.PeersPath(), peerID, eligible, true)
 	if err != nil || chosen == nil {
-		return nil, client.BorrowedLease{}, noStatus, err
+		return nil, borrower.BorrowedLease{}, noStatus, err
 	}
 	l := *chosen
-	peer, err := client.FindLenderByID(env.paths.PeersPath(), l.PeerID)
+	peer, err := borrower.FindLenderByID(env.paths.PeersPath(), l.PeerID)
 	if err != nil {
-		return nil, client.BorrowedLease{}, noStatus, err
+		return nil, borrower.BorrowedLease{}, noStatus, err
 	}
 	l.PeerName = peer.Name
-	conn, err := client.Connect(ctx, peer, a.dialOptions(env.bcfg))
+	conn, err := borrower.Connect(ctx, peer, a.dialOptions(env.bcfg))
 	if err != nil {
-		return nil, client.BorrowedLease{}, noStatus, err
+		return nil, borrower.BorrowedLease{}, noStatus, err
 	}
 	st, err := conn.LeaseStatus(ctx, l.LeaseID)
 	if err == nil && (st.State == protocol.LeaseActive || st.State == protocol.LeasePaused) {
 		if err := validateProxyBilling(l, st); err != nil {
 			_ = conn.Close()
-			return nil, client.BorrowedLease{}, noStatus, err
+			return nil, borrower.BorrowedLease{}, noStatus, err
 		}
 		fmt.Fprintf(a.err, "Resuming %s lease %s on %s.\n", l.EffectiveAgent(), sanitizeMenuText(l.LeaseID), sanitizeMenuText(peer.Name))
 		return conn, l, st, nil
 	}
 	_ = conn.Close()
 	if ctx.Err() != nil {
-		return nil, client.BorrowedLease{}, noStatus, ctx.Err()
+		return nil, borrower.BorrowedLease{}, noStatus, ctx.Err()
 	}
 	if err != nil && !strings.Contains(strings.ToLower(err.Error()), "lease not found") {
-		return nil, client.BorrowedLease{}, noStatus, err
+		return nil, borrower.BorrowedLease{}, noStatus, err
 	}
 	_ = env.book.Remove(l.LeaseID)
 	fmt.Fprintf(a.err, "Previous %s lease on %s has ended; starting a new one.\n", l.EffectiveAgent(), sanitizeMenuText(peer.Name))
 	return nil, l, noStatus, nil
 }
 
-func (r proxyRun) matchesLease(l client.BorrowedLease) bool {
+func (r proxyRun) matchesLease(l borrower.BorrowedLease) bool {
 	if !l.IsProxy() || r.agentSpecified && r.agent != l.EffectiveAgent() ||
 		r.req.Provider != "" && !strings.EqualFold(l.Provider, r.req.Provider) {
 		return false
@@ -306,7 +306,7 @@ func (r proxyRun) matchesLease(l client.BorrowedLease) bool {
 
 var errProxyBilling = errors.New("lender lease billing source does not match the requested source")
 
-func validateProxyBilling(l client.BorrowedLease, st protocol.LeaseStatus) error {
+func validateProxyBilling(l borrower.BorrowedLease, st protocol.LeaseStatus) error {
 	source, ok := borrowedSource(l)
 	if !ok {
 		return errProxyBilling
@@ -326,9 +326,9 @@ func validateProxyBilling(l client.BorrowedLease, st protocol.LeaseStatus) error
 }
 
 // runProxy starts the loopback proxy and runs the agent CLI on a lease.
-func (a *app) runProxy(ctx context.Context, conn *client.Conn, env sessionEnv, lease client.BorrowedLease, st protocol.LeaseStatus, r proxyRun) error {
+func (a *app) runProxy(ctx context.Context, conn *borrower.Conn, env sessionEnv, lease borrower.BorrowedLease, st protocol.LeaseStatus, r proxyRun) error {
 	agent := lease.EffectiveAgent()
-	board := client.NewStatusBoard(lease.PeerName, agent)
+	board := borrower.NewStatusBoard(lease.PeerName, agent)
 	board.ApplyLeaseStatus(st)
 	if st.ExpiresAt != nil {
 		lease.ExpiresAt = st.ExpiresAt
@@ -342,18 +342,18 @@ func (a *app) runProxy(ctx context.Context, conn *client.Conn, env sessionEnv, l
 		launchAgent = openCodeGo
 	}
 	if agent == "agy" {
-		if err := client.CheckAgy(ctx); err != nil {
+		if err := borrower.CheckAgy(ctx); err != nil {
 			return err
 		}
 	}
 	if r.req.RequestedModel == "" && (agent == "opencode" || lease.Balance.Version != 0 && agent != "agy") {
 		r.req.RequestedModel = lease.Model
 	}
-	wire, err := client.LaunchWire(launchAgent, lease.Provider)
+	wire, err := borrower.LaunchWire(launchAgent, lease.Provider)
 	if err != nil {
 		return err
 	}
-	px, err := client.StartAPIProxy(client.APIProxyOptions{Conn: conn, LeaseID: lease.LeaseID, Agent: launchAgent, Wire: wire, Board: board})
+	px, err := borrower.StartLocalProxy(borrower.LocalProxyOptions{Conn: conn, LeaseID: lease.LeaseID, Agent: launchAgent, Wire: wire, Board: board})
 	if err != nil {
 		return err
 	}
@@ -370,17 +370,17 @@ func (a *app) runProxy(ctx context.Context, conn *client.Conn, env sessionEnv, l
 	sessionID := r.historySession
 	resumeKind := ""
 	if sessionID != "" {
-		resumeKind = client.ResumeSessionID
+		resumeKind = borrower.ResumeSessionID
 	}
 	switch agent {
 	case "claude":
 		recOK, inject, existing, kind := claudeSessionMode(agentArgs)
 		recordHistory = recOK
 		if inject {
-			if uuid, err := client.NewUUIDv4(); err == nil {
+			if uuid, err := borrower.NewUUIDv4(); err == nil {
 				agentArgs = append([]string{"--session-id", uuid}, agentArgs...)
 				sessionID = uuid
-				resumeKind = client.ResumeSessionID
+				resumeKind = borrower.ResumeSessionID
 			}
 		} else {
 			if existing != "" {
@@ -393,16 +393,16 @@ func (a *app) runProxy(ctx context.Context, conn *client.Conn, env sessionEnv, l
 	case "opencode":
 		if id := extractFlagArg(agentArgs, "--session", "-s"); id != "" {
 			sessionID = id
-			resumeKind = client.ResumeSessionID
+			resumeKind = borrower.ResumeSessionID
 		}
 	case "agy":
 		if id := extractFlagArg(agentArgs, "--conversation", "--resume"); id != "" {
 			sessionID = id
-			resumeKind = client.ResumeSessionID
+			resumeKind = borrower.ResumeSessionID
 		}
 	}
 
-	params := client.LaunchParams{
+	params := borrower.LaunchParams{
 		Agent:         launchAgent,
 		Provider:      lease.Provider,
 		ProxyURL:      px.URL(),
@@ -420,10 +420,10 @@ func (a *app) runProxy(ctx context.Context, conn *client.Conn, env sessionEnv, l
 		BaseEnv:       os.Environ(),
 	}
 	if agent == "claude" {
-		params.StatusLine = client.DecideClaudeStatusLine(cwd, agentArgs, os.Getenv)
+		params.StatusLine = borrower.DecideClaudeStatusLine(cwd, agentArgs, os.Getenv)
 	}
-	spec, err := client.BuildLaunch(params)
-	if errors.Is(err, client.ErrAgentNotInstalled) {
+	spec, err := borrower.BuildLaunch(params)
+	if errors.Is(err, borrower.ErrAgentNotInstalled) {
 		return a.notInstalled(agent)
 	}
 	if err != nil {
@@ -440,13 +440,13 @@ func (a *app) runProxy(ctx context.Context, conn *client.Conn, env sessionEnv, l
 	if r.noBar {
 		showBar = false
 	}
-	term := client.StdTerminal()
+	term := borrower.StdTerminal()
 	a.printProxyBanner(lease, board.Get(), px, spec, showBar && term.IsTerminal())
 
 	startedAt := time.Now().UTC()
-	hb := client.NewHistoryBook(env.paths.DataDir)
+	hb := borrower.NewHistoryBook(env.paths.DataDir)
 	source, _ := borrowedSource(lease)
-	histEntry := client.BorrowedSession{
+	histEntry := borrower.BorrowedSession{
 		ID:             firstNonEmpty(r.historyID, env.historyID),
 		Agent:          agent,
 		Provider:       lease.Provider,
@@ -470,7 +470,7 @@ func (a *app) runProxy(ctx context.Context, conn *client.Conn, env sessionEnv, l
 		}
 	}
 
-	code, runErr := client.RunWrapped(ctx, client.WrapOptions{
+	code, runErr := borrower.RunWrapped(ctx, borrower.WrapOptions{
 		Term:  term,
 		Spec:  spec,
 		Dir:   cwd,
@@ -492,7 +492,7 @@ func (a *app) runProxy(ctx context.Context, conn *client.Conn, env sessionEnv, l
 			histEntry.LeaseState = "ended"
 			histEntry.EndedAt = &finishedAt
 		}
-		histEntry.Usage = client.SessionUsage{
+		histEntry.Usage = borrower.SessionUsage{
 			Requests:     stats.Requests,
 			InputTokens:  stats.InputTokens,
 			OutputTokens: stats.OutputTokens,
@@ -502,25 +502,25 @@ func (a *app) runProxy(ctx context.Context, conn *client.Conn, env sessionEnv, l
 		}
 		switch agent {
 		case "codex":
-			if captured := client.CaptureCodexRollout(envLookup(spec.Env, "CODEX_HOME"), startedAt); captured != "" {
+			if captured := borrower.CaptureCodexRollout(envLookup(spec.Env, "CODEX_HOME"), startedAt); captured != "" {
 				histEntry.AgentSessionID = captured
-				histEntry.ResumeKind = client.ResumeSessionID
+				histEntry.ResumeKind = borrower.ResumeSessionID
 			} else if histEntry.ResumeKind == "" {
-				histEntry.ResumeKind = client.ResumeCWDLatest
+				histEntry.ResumeKind = borrower.ResumeCWDLatest
 			}
 		case "opencode":
-			if capturedID, capturedTitle := client.CaptureOpenCodeSession(ctx, spec.Path, spec.Env, cwd, startedAt); capturedID != "" {
+			if capturedID, capturedTitle := borrower.CaptureOpenCodeSession(ctx, spec.Path, spec.Env, cwd, startedAt); capturedID != "" {
 				histEntry.AgentSessionID = capturedID
-				histEntry.ResumeKind = client.ResumeSessionID
+				histEntry.ResumeKind = borrower.ResumeSessionID
 				if capturedTitle != "" {
 					histEntry.Title = capturedTitle
 				}
 			} else if histEntry.ResumeKind == "" {
-				histEntry.ResumeKind = client.ResumeCWDLatest
+				histEntry.ResumeKind = borrower.ResumeCWDLatest
 			}
 		case "agy":
 			if histEntry.ResumeKind == "" {
-				histEntry.ResumeKind = client.ResumeCWDLatest
+				histEntry.ResumeKind = borrower.ResumeCWDLatest
 			}
 		}
 		_, _ = hb.Upsert(histEntry)
@@ -535,7 +535,7 @@ func (a *app) runProxy(ctx context.Context, conn *client.Conn, env sessionEnv, l
 }
 
 // followLeaseEvents folds the lender's lease messages into the board.
-func followLeaseEvents(ctx context.Context, conn *client.Conn, leaseID string, board *client.StatusBoard) {
+func followLeaseEvents(ctx context.Context, conn *borrower.Conn, leaseID string, board *borrower.StatusBoard) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -569,17 +569,17 @@ func followLeaseEvents(ctx context.Context, conn *client.Conn, leaseID string, b
 	}
 }
 
-func (a *app) printProxyBanner(lease client.BorrowedLease, st client.ProxyStatus, px *client.APIProxy, spec client.LaunchSpec, bar bool) {
+func (a *app) printProxyBanner(lease borrower.BorrowedLease, st borrower.ProxyStatus, px *borrower.LocalProxy, spec borrower.LaunchSpec, bar bool) {
 	agent := lease.EffectiveAgent()
-	fmt.Fprintf(a.err, "\n%s %s from %s\n", client.Badge, agent, st.Lender)
-	fmt.Fprintf(a.err, "  %s\n", client.FormatStatusLine(st, time.Now()))
+	fmt.Fprintf(a.err, "\n%s %s from %s\n", borrower.Badge, agent, st.Lender)
+	fmt.Fprintf(a.err, "  %s\n", borrower.FormatStatusLine(st, time.Now()))
 	fmt.Fprintf(a.err, "  Your %s runs here; its API calls go through %s to %s's account.\n", agent, px.Addr(), st.Lender)
 	if agent == "agy" {
 		fmt.Fprintln(a.err, "  Gemini Developer API billing. The lender sees prompts, replies and any file contents sent by tools.")
 	} else {
 		fmt.Fprintf(a.err, "  Your own %s login is not used. The lender sees prompts, replies and any history or file contents sent by the agent.\n", agent)
 	}
-	fmt.Fprintf(a.err, "  Resuming a lease alone loads no history. The latest local conversation may be personal. If continued, its history may be shared with %s (ID %s).\n", st.Lender, client.CleanText(lease.PeerID, 80))
+	fmt.Fprintf(a.err, "  Resuming a lease alone loads no history. The latest local conversation may be personal. If continued, its history may be shared with %s (ID %s).\n", st.Lender, borrower.CleanText(lease.PeerID, 80))
 	if st.MaxTokens > 0 {
 		fmt.Fprintln(a.err, "  Input is estimated from encoded text. Provider overhead can push final usage over the token limit.")
 	}
@@ -597,12 +597,12 @@ func (a *app) printProxyBanner(lease client.BorrowedLease, st client.ProxyStatus
 		fmt.Fprintf(a.err, "  Quota shows in the bottom bar (--no-bar hides it).\n")
 	}
 	for _, n := range spec.Notes {
-		fmt.Fprintf(a.err, "  %s\n", client.CleanText(n, 200))
+		fmt.Fprintf(a.err, "  %s\n", borrower.CleanText(n, 200))
 	}
 	fmt.Fprintln(a.err)
 }
 
-func (a *app) printProxySummary(ctx context.Context, conn *client.Conn, lease client.BorrowedLease, board *client.StatusBoard, s client.ProxyStats) {
+func (a *app) printProxySummary(ctx context.Context, conn *borrower.Conn, lease borrower.BorrowedLease, board *borrower.StatusBoard, s borrower.ProxyStats) {
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 	fresh := false
@@ -619,11 +619,11 @@ func (a *app) printProxySummary(ctx context.Context, conn *client.Conn, lease cl
 	a.writeProxySummary(lease, board.Get(), s, fresh, time.Now())
 }
 
-func (a *app) writeProxySummary(lease client.BorrowedLease, st client.ProxyStatus, s client.ProxyStats, fresh bool, now time.Time) {
+func (a *app) writeProxySummary(lease borrower.BorrowedLease, st borrower.ProxyStatus, s borrower.ProxyStats, fresh bool, now time.Time) {
 	if st.Balance.Version != 0 {
-		fmt.Fprint(a.err, client.USDReport(st, fresh))
+		fmt.Fprint(a.err, borrower.USDReport(st, fresh))
 	} else {
-		fmt.Fprintf(a.err, "\n%s session ended: %d requests", client.Badge, s.Requests)
+		fmt.Fprintf(a.err, "\n%s session ended: %d requests", borrower.Badge, s.Requests)
 		if s.Refused > 0 {
 			fmt.Fprintf(a.err, " (%d refused)", s.Refused)
 		}
@@ -637,8 +637,8 @@ func (a *app) writeProxySummary(lease client.BorrowedLease, st client.ProxyStatu
 		default:
 			fmt.Fprintf(a.err, ", %d in / %d out tokens (partial).\n", s.InputTokens, s.OutputTokens)
 		}
-		fmt.Fprintf(a.err, "  %s\n", client.FormatStatusLine(st, now))
-		if report := client.TokenReport(st); report != "" {
+		fmt.Fprintf(a.err, "  %s\n", borrower.FormatStatusLine(st, now))
+		if report := borrower.TokenReport(st); report != "" {
 			fmt.Fprint(a.err, report)
 		} else if s.Generations > 0 {
 			fmt.Fprintln(a.err, "  Lease token usage unavailable.")
@@ -678,7 +678,7 @@ func (a *app) writeProxySummary(lease client.BorrowedLease, st client.ProxyStatu
 
 var shellSafePeer = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
 
-func proxyResumeCommand(lease client.BorrowedLease) string {
+func proxyResumeCommand(lease borrower.BorrowedLease) string {
 	agent := lease.EffectiveAgent()
 	if !proxyCapable(agent) || !shellSafePeer.MatchString(lease.PeerID) {
 		return ""
@@ -700,7 +700,7 @@ func proxyResumeCommand(lease client.BorrowedLease) string {
 	return cmd
 }
 
-func (a *app) printConversationHint(lease client.BorrowedLease) {
+func (a *app) printConversationHint(lease borrower.BorrowedLease) {
 	cmd := proxyResumeCommand(lease)
 	if cmd == "" {
 		return
@@ -721,5 +721,5 @@ func (a *app) printConversationHint(lease client.BorrowedLease) {
 
 // cmdStatusLine is Claude Code's status-line command in proxy mode.
 func cmdStatusLine(_ context.Context, a *app, _ []string) error {
-	return client.RunStatusLine(a.in, a.out, os.Getenv)
+	return borrower.RunStatusLine(a.in, a.out, os.Getenv)
 }

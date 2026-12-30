@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
@@ -26,19 +26,19 @@ func TestClaudeSessionMode(t *testing.T) {
 		existingID string
 		resumeKind string
 	}{
-		{"empty interactive", nil, true, true, "", client.ResumeSessionID},
-		{"print prompt", []string{"-p", "hello"}, true, true, "", client.ResumeSessionID},
+		{"empty interactive", nil, true, true, "", borrower.ResumeSessionID},
+		{"print prompt", []string{"-p", "hello"}, true, true, "", borrower.ResumeSessionID},
 		{"print with no-session-persistence", []string{"-p", "--no-session-persistence", "hello"}, false, false, "", ""},
 		{"help flag", []string{"--help"}, false, false, "", ""},
 		{"short help", []string{"-h"}, false, false, "", ""},
 		{"version flag", []string{"--version"}, false, false, "", ""},
 		{"subcommand doctor", []string{"doctor"}, false, false, "", ""},
 		{"subcommand after value flag", []string{"--model", "sonnet", "mcp"}, false, false, "", ""},
-		{"explicit session-id", []string{"--session-id", "abc-123"}, true, false, "abc-123", client.ResumeSessionID},
-		{"explicit resume id", []string{"--resume", "def-456"}, true, false, "def-456", client.ResumeSessionID},
-		{"explicit continue", []string{"--continue"}, true, false, "", client.ResumeCWDLatest},
-		{"fork session", []string{"--resume", "def-456", "--fork-session"}, true, false, "", client.ResumeCWDLatest},
-		{"bundled short -cp", []string{"-cp", "hi"}, true, false, "", client.ResumeCWDLatest},
+		{"explicit session-id", []string{"--session-id", "abc-123"}, true, false, "abc-123", borrower.ResumeSessionID},
+		{"explicit resume id", []string{"--resume", "def-456"}, true, false, "def-456", borrower.ResumeSessionID},
+		{"explicit continue", []string{"--continue"}, true, false, "", borrower.ResumeCWDLatest},
+		{"fork session", []string{"--resume", "def-456", "--fork-session"}, true, false, "", borrower.ResumeCWDLatest},
+		{"bundled short -cp", []string{"-cp", "hi"}, true, false, "", borrower.ResumeCWDLatest},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -54,17 +54,17 @@ func TestClaudeSessionMode(t *testing.T) {
 func TestHistoryResumeArgs(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		entry client.BorrowedSession
+		entry borrower.BorrowedSession
 		want  string
 	}{
-		{client.BorrowedSession{Agent: "claude", AgentSessionID: "u-1"}, "--resume u-1"},
-		{client.BorrowedSession{Agent: "claude"}, "--continue"},
-		{client.BorrowedSession{Agent: "codex", AgentSessionID: "u-2"}, "resume u-2"},
-		{client.BorrowedSession{Agent: "codex"}, "resume --last"},
-		{client.BorrowedSession{Agent: "opencode", AgentSessionID: "ses_1"}, "--session ses_1"},
-		{client.BorrowedSession{Agent: "opencode"}, "--continue"},
-		{client.BorrowedSession{Agent: "agy", AgentSessionID: "conv-1"}, "--conversation=conv-1"},
-		{client.BorrowedSession{Agent: "agy"}, "--continue"},
+		{borrower.BorrowedSession{Agent: "claude", AgentSessionID: "u-1"}, "--resume u-1"},
+		{borrower.BorrowedSession{Agent: "claude"}, "--continue"},
+		{borrower.BorrowedSession{Agent: "codex", AgentSessionID: "u-2"}, "resume u-2"},
+		{borrower.BorrowedSession{Agent: "codex"}, "resume --last"},
+		{borrower.BorrowedSession{Agent: "opencode", AgentSessionID: "ses_1"}, "--session ses_1"},
+		{borrower.BorrowedSession{Agent: "opencode"}, "--continue"},
+		{borrower.BorrowedSession{Agent: "agy", AgentSessionID: "conv-1"}, "--conversation=conv-1"},
+		{borrower.BorrowedSession{Agent: "agy"}, "--continue"},
 	}
 	for _, tc := range cases {
 		got := strings.Join(historyResumeArgs(tc.entry), " ")
@@ -82,9 +82,9 @@ func TestHistoryCLIFlagsAndSanitization(t *testing.T) {
 		t.Fatalf("empty history --list exited %d, out=%q err=%q", code, h.stdout.String(), h.stderr.String())
 	}
 
-	hb := client.NewHistoryBook(h.paths.DataDir)
+	hb := borrower.NewHistoryBook(h.paths.DataDir)
 	now := time.Now().UTC()
-	e1, err := hb.Upsert(client.BorrowedSession{
+	e1, err := hb.Upsert(borrower.BorrowedSession{
 		Agent:      "claude",
 		Mode:       protocol.ModeProxy,
 		PeerID:     "p-alice",
@@ -93,12 +93,12 @@ func TestHistoryCLIFlagsAndSanitization(t *testing.T) {
 		WorkingDir: "/tmp/proj-a",
 		LastUsedAt: now.Add(-10 * time.Minute),
 		LeaseState: "active",
-		Usage:      client.SessionUsage{Requests: 4},
+		Usage:      borrower.SessionUsage{Requests: 4},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	e2, err := hb.Upsert(client.BorrowedSession{
+	e2, err := hb.Upsert(borrower.BorrowedSession{
 		Agent:      "opencode",
 		Provider:   "deepseek",
 		Mode:       protocol.ModeProxy,
@@ -108,7 +108,7 @@ func TestHistoryCLIFlagsAndSanitization(t *testing.T) {
 		WorkingDir: "/tmp/proj-b",
 		LastUsedAt: now.Add(-2 * time.Minute),
 		LeaseState: "ended",
-		Usage:      client.SessionUsage{UsedUSD: 0.42},
+		Usage:      borrower.SessionUsage{UsedUSD: 0.42},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -211,7 +211,7 @@ exit 0
 	if err != nil || !strings.Contains(string(firstArgs), "--session-id ") {
 		t.Fatalf("expected --session-id injected on fresh claude launch, got %q (%v)", firstArgs, err)
 	}
-	hb := client.NewHistoryBook(u.paths.DataDir)
+	hb := borrower.NewHistoryBook(u.paths.DataDir)
 	entries, err := hb.List()
 	if err != nil || len(entries) != 1 || entries[0].AgentSessionID == "" {
 		t.Fatalf("expected 1 recorded session with AgentSessionID, got %+v (%v)", entries, err)
@@ -254,7 +254,7 @@ exit 0
 
 	// Case C: Missing saved directory in non-TTY mode returns actionable error.
 	missingDir := filepath.Join(t.TempDir(), "deleted-dir")
-	_, _ = hb.Upsert(client.BorrowedSession{
+	_, _ = hb.Upsert(borrower.BorrowedSession{
 		Agent:      "claude",
 		Mode:       protocol.ModeProxy,
 		PeerID:     entries[0].PeerID,

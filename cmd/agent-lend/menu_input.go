@@ -5,15 +5,15 @@ import (
 	"io"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 )
 
 // Read only one key at a time. A speculative stdin read can steal the next
 // menu's first arrow, the answer to a line prompt, or a child's terminal reply.
 type menuReader func(context.Context) (string, error)
 
-func newMenuReader(t client.Terminal) (menuReader, error) {
-	if term, ok := t.(*client.OSTerminal); ok {
+func newMenuReader(t borrower.Terminal) (menuReader, error) {
+	if term, ok := t.(*borrower.OSTerminal); ok {
 		return consoleMenuReader(term.In)
 	}
 	// In-memory terminals used in tests.

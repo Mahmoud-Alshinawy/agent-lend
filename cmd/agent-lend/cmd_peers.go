@@ -10,7 +10,7 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/service"
 )
@@ -232,7 +232,7 @@ const removeNotifyTimeout = 6 * time.Second
 // deleted; its machine drops us when it next checks in. A lender is
 // forgotten here and told to forget this machine, now or once reachable;
 // notified reports which.
-func removePeer(ctx context.Context, paths config.Paths, target config.Peer, reason string, opts client.DialOptions) (notified bool, err error) {
+func removePeer(ctx context.Context, paths config.Paths, target config.Peer, reason string, opts borrower.DialOptions) (notified bool, err error) {
 	if target.Role == config.RoleBorrower {
 		if err := revokeBorrower(ctx, paths, target, reason); err != nil {
 			return false, err
@@ -244,15 +244,15 @@ func removePeer(ctx context.Context, paths config.Paths, target config.Peer, rea
 		fresh.Remove(target.ID)
 		return false, config.SavePeers(paths.PeersPath(), fresh)
 	}
-	if err := client.ForgetLender(paths, target.ID); err != nil {
+	if err := borrower.ForgetLender(paths, target.ID); err != nil {
 		return false, err
 	}
 	nctx, cancel := context.WithTimeout(ctx, removeNotifyTimeout)
 	defer cancel()
-	if client.NotifyUnpaired(nctx, target, opts) == nil {
+	if borrower.NotifyUnpaired(nctx, target, opts) == nil {
 		return true, nil
 	}
-	return false, client.QueueUnpair(paths, target)
+	return false, borrower.QueueUnpair(paths, target)
 }
 
 // revokeBorrower asks a running daemon to end a borrower's leases and drop

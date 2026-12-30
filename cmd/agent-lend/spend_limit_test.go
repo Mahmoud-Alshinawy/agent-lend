@@ -10,7 +10,7 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
 	"github.com/agent-lend/agent-lend/internal/apiproxy"
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
@@ -122,18 +122,18 @@ case "$OPENCODE_CONFIG_CONTENT" in *127.0.0.1*deepseek*|*deepseek*127.0.0.1*) ex
 	}
 
 	path := u.paths.PeersPath()
-	peer, err := client.FindLender(path, "", "")
+	peer, err := borrower.FindLender(path, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	peer.Name = "renamed"
-	if err := client.SaveLender(path, peer); err != nil {
+	if err := borrower.SaveLender(path, peer); err != nil {
 		t.Fatal(err)
 	}
 	other := peer
 	other.ID, other.Name = "other", peer.ID
 	other.SPKIPin = "sha256:" + strings.Repeat("0", 64)
-	if err := client.SaveLender(path, other); err != nil {
+	if err := borrower.SaveLender(path, other); err != nil {
 		t.Fatal(err)
 	}
 	if u.run(t, "", "use", "opencode", "--continue") == exitOK || !strings.Contains(u.stderr.String(), "several lenders") {
@@ -142,7 +142,7 @@ case "$OPENCODE_CONFIG_CONTENT" in *127.0.0.1*deepseek*|*deepseek*127.0.0.1*) ex
 	if u.run(t, "", "use", "opencode", "--continue", "--peer", peer.ID) == exitOK || !strings.Contains(u.stderr.String(), "ambiguous") {
 		t.Fatal(u.stderr.String())
 	}
-	book := client.NewLeaseBook(u.paths.DataDir)
+	book := borrower.NewLeaseBook(u.paths.DataDir)
 	leases, err := book.Active(peer.ID, "opencode")
 	if err != nil || len(leases) != 2 {
 		t.Fatal(leases, err)

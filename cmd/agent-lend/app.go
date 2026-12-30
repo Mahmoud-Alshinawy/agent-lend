@@ -12,7 +12,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/platform"
 	"github.com/agent-lend/agent-lend/internal/service"
@@ -42,8 +42,8 @@ type streams struct {
 type app struct {
 	streams
 	paths     func() (config.Paths, error)
-	terminal  func() client.Terminal
-	dial      client.DialOptions
+	terminal  func() borrower.Terminal
+	dial      borrower.DialOptions
 	approver  platform.Approver
 	installer func() (*service.Installer, error)
 	// daemon adjusts daemon options before start (tests inject mocks).
@@ -60,7 +60,7 @@ func newApp(s streams) *app {
 	return &app{
 		streams:   s,
 		paths:     config.ResolvePaths,
-		terminal:  func() client.Terminal { return client.StdTerminal() },
+		terminal:  func() borrower.Terminal { return borrower.StdTerminal() },
 		installer: service.NewInstaller,
 	}
 }

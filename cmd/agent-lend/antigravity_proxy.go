@@ -8,19 +8,19 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/apiproxy"
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
 
 func (a *app) prepareAgyProxy(ctx context.Context, req *protocol.LeaseRequest, args []string) error {
-	if err := client.CheckAgy(ctx); err != nil {
+	if err := borrower.CheckAgy(ctx); err != nil {
 		return err
 	}
-	native, _, err := client.AgyArgs(req.RequestedModel, args)
+	native, _, err := borrower.AgyArgs(req.RequestedModel, args)
 	if err != nil {
 		return err
 	}
-	model, _, err := client.AgyModel(native)
+	model, _, err := borrower.AgyModel(native)
 	if err != nil {
 		return err
 	}

@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/gate"
 	"github.com/agent-lend/agent-lend/internal/lender"
@@ -92,26 +92,26 @@ func (w *world) join(t *testing.T) config.Peer {
 	if info.LAN != w.daemon.Addr() || info.SPKIPin != w.daemon.SPKIPin() {
 		t.Fatalf("pair info %+v does not match daemon %s %s", info, w.daemon.Addr(), w.daemon.SPKIPin())
 	}
-	ep := client.Endpoints{LAN: info.LAN, SPKIPin: info.SPKIPin}
-	peer, err := client.Join(ctx, ep, info.Code, "borrower-laptop", "", client.DialOptions{})
+	ep := borrower.Endpoints{LAN: info.LAN, SPKIPin: info.SPKIPin}
+	peer, err := borrower.Join(ctx, ep, info.Code, "borrower-laptop", "", borrower.DialOptions{})
 	if err != nil {
 		t.Fatalf("join: %v", err)
 	}
 	if peer.Name != "lender-box" || peer.Token == "" {
 		t.Fatalf("joined peer = %+v", peer)
 	}
-	if _, err := client.Join(ctx, ep, info.Code, "intruder", "", client.DialOptions{}); err == nil {
+	if _, err := borrower.Join(ctx, ep, info.Code, "intruder", "", borrower.DialOptions{}); err == nil {
 		t.Fatal("pairing code was accepted twice")
 	}
-	if err := client.SaveLender(w.borrowerPaths.PeersPath(), peer); err != nil {
+	if err := borrower.SaveLender(w.borrowerPaths.PeersPath(), peer); err != nil {
 		t.Fatal(err)
 	}
 	return peer
 }
 
-func (w *world) session(conn *client.Conn, leaseID string, term client.Terminal) client.SessionOptions {
+func (w *world) session(conn *borrower.Conn, leaseID string, term borrower.Terminal) borrower.SessionOptions {
 	paths := w.borrowerPaths
-	return client.SessionOptions{
+	return borrower.SessionOptions{
 		LeaseID:      leaseID,
 		PeerName:     "lender-box",
 		ProjectDir:   w.project,
@@ -124,20 +124,20 @@ func (w *world) session(conn *client.Conn, leaseID string, term client.Terminal)
 }
 
 type sessionOutcome struct {
-	res client.SessionResult
+	res borrower.SessionResult
 	err error
 }
 
-func startSession(conn *client.Conn, opts client.SessionOptions) <-chan sessionOutcome {
+func startSession(conn *borrower.Conn, opts borrower.SessionOptions) <-chan sessionOutcome {
 	ch := make(chan sessionOutcome, 1)
 	go func() {
-		res, err := client.RunSession(context.Background(), conn, opts)
+		res, err := borrower.RunSession(context.Background(), conn, opts)
 		ch <- sessionOutcome{res, err}
 	}()
 	return ch
 }
 
-func awaitSession(t *testing.T, ch <-chan sessionOutcome) client.SessionResult {
+func awaitSession(t *testing.T, ch <-chan sessionOutcome) borrower.SessionResult {
 	t.Helper()
 	select {
 	case out := <-ch:
@@ -148,11 +148,11 @@ func awaitSession(t *testing.T, ch <-chan sessionOutcome) client.SessionResult {
 	case <-time.After(stepTimeout):
 		t.Fatal("session did not end")
 	}
-	return client.SessionResult{}
+	return borrower.SessionResult{}
 }
 
 // awaitEvent reads borrower notifications until one matches.
-func awaitEvent(t *testing.T, conn *client.Conn, typ protocol.MessageType, leaseID string) protocol.Envelope {
+func awaitEvent(t *testing.T, conn *borrower.Conn, typ protocol.MessageType, leaseID string) protocol.Envelope {
 	t.Helper()
 	timeout := time.After(stepTimeout)
 	for {
@@ -210,7 +210,7 @@ func TestEndToEnd(t *testing.T) {
 	// pair -> join
 	peer := w.join(t)
 
-	conn, err := client.Connect(ctx, peer, client.DialOptions{})
+	conn, err := borrower.Connect(ctx, peer, borrower.DialOptions{})
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}

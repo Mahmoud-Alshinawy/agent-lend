@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/service"
@@ -26,14 +26,14 @@ func joinArgs(t *testing.T, inviteOut string) []string {
 	return strings.Fields(m[0][1])[1:]
 }
 
-// pairWith pairs borrower with lenderSide's running daemon in one paste.
-func pairWith(t *testing.T, lenderSide, borrower *harness) {
+// pairWith pairs borrowerSide with lenderSide's running daemon in one paste.
+func pairWith(t *testing.T, lenderSide, borrowerSide *harness) {
 	t.Helper()
 	if code := lenderSide.run(t, "", "invite"); code != exitOK {
 		t.Fatalf("invite: %s", lenderSide.stderr.String())
 	}
-	if code := borrower.run(t, "", joinArgs(t, lenderSide.stdout.String())...); code != exitOK {
-		t.Fatalf("join: %s", borrower.stderr.String())
+	if code := borrowerSide.run(t, "", joinArgs(t, lenderSide.stdout.String())...); code != exitOK {
+		t.Fatalf("join: %s", borrowerSide.stderr.String())
 	}
 }
 
@@ -165,19 +165,19 @@ func TestInviteJoin_OnePasteSingleUse(t *testing.T) {
 	args := joinArgs(t, out)
 
 	// A borrower that already has a lender keeps it.
-	borrower := newHarness(t)
+	borrowerSide := newHarness(t)
 	existing := config.Peer{ID: "peer-old", Name: "old lender", Role: config.RoleLender, Endpoints: config.PeerEndpoints{LAN: "10.0.0.9:7433"}, SPKIPin: "sha256:" + strings.Repeat("ef", 32), Token: "tok-old"}
-	if err := client.SaveLender(borrower.paths.PeersPath(), existing); err != nil {
+	if err := borrower.SaveLender(borrowerSide.paths.PeersPath(), existing); err != nil {
 		t.Fatal(err)
 	}
 	// Empty stdin: the join must not ask anything.
-	if code := borrower.run(t, "", args...); code != exitOK {
-		t.Fatalf("join exit %d: %s", code, borrower.stderr.String())
+	if code := borrowerSide.run(t, "", args...); code != exitOK {
+		t.Fatalf("join exit %d: %s", code, borrowerSide.stderr.String())
 	}
-	if s := borrower.stderr.String(); strings.Contains(s, ": ") || strings.Contains(strings.ToLower(s), "code") {
+	if s := borrowerSide.stderr.String(); strings.Contains(s, ": ") || strings.Contains(strings.ToLower(s), "code") {
 		t.Errorf("join prompted:\n%s", s)
 	}
-	peers, err := config.LoadPeers(borrower.paths.PeersPath())
+	peers, err := config.LoadPeers(borrowerSide.paths.PeersPath())
 	if err != nil || len(peers.Peers) != 2 {
 		t.Fatalf("borrower peers = %+v, %v", peers, err)
 	}

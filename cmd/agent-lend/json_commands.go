@@ -18,7 +18,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/crypto"
 	"github.com/agent-lend/agent-lend/internal/lender"
@@ -197,14 +197,14 @@ type apiCheck struct {
 }
 
 type apiOverviewReport struct {
-	Version        string                 `json:"version"`
-	Installed      bool                   `json:"installed"`
-	Daemon         apiDaemonInfo          `json:"daemon"`
-	LenderConfig   config.LenderConfig    `json:"lender_config"`
-	BorrowerConfig config.BorrowerConfig  `json:"borrower_config"`
-	Peers          []apiPeer              `json:"peers"`
-	BorrowedLeases []client.BorrowedLease `json:"borrowed_leases"`
-	Doctor         []apiCheck             `json:"doctor"`
+	Version        string                   `json:"version"`
+	Installed      bool                     `json:"installed"`
+	Daemon         apiDaemonInfo            `json:"daemon"`
+	LenderConfig   config.LenderConfig      `json:"lender_config"`
+	BorrowerConfig config.BorrowerConfig    `json:"borrower_config"`
+	Peers          []apiPeer                `json:"peers"`
+	BorrowedLeases []borrower.BorrowedLease `json:"borrowed_leases"`
+	Doctor         []apiCheck               `json:"doctor"`
 }
 
 func apiOverview(ctx context.Context, a *app, args []string) error {
@@ -217,7 +217,7 @@ func apiOverview(ctx context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
-	rep := apiOverviewReport{Version: version, Peers: []apiPeer{}, BorrowedLeases: []client.BorrowedLease{}, Doctor: []apiCheck{}}
+	rep := apiOverviewReport{Version: version, Peers: []apiPeer{}, BorrowedLeases: []borrower.BorrowedLease{}, Doctor: []apiCheck{}}
 	for _, p := range []string{paths.LenderConfigPath(), paths.BorrowerConfigPath(), paths.PeersPath(), paths.CertPath()} {
 		if _, err := os.Stat(p); err == nil {
 			rep.Installed = true
@@ -238,7 +238,7 @@ func apiOverview(ctx context.Context, a *app, args []string) error {
 	for _, p := range store.Peers {
 		rep.Peers = append(rep.Peers, sanitizePeer(p))
 	}
-	if leases, err := client.NewLeaseBook(paths.DataDir).List(); err == nil {
+	if leases, err := borrower.NewLeaseBook(paths.DataDir).List(); err == nil {
 		now := time.Now()
 		for _, l := range leases {
 			if !l.Expired(now) {
@@ -339,7 +339,7 @@ func apiPeersProbe(ctx context.Context, a *app, args []string) error {
 	wg.Wait()
 	for _, r := range results {
 		if r.Removed {
-			if err := client.ForgetLender(paths, r.PeerID); err != nil {
+			if err := borrower.ForgetLender(paths, r.PeerID); err != nil {
 				return err
 			}
 		}
@@ -347,15 +347,15 @@ func apiPeersProbe(ctx context.Context, a *app, args []string) error {
 	return writeJSON(a.out, map[string]any{"peers": results})
 }
 
-func probeLender(ctx context.Context, p config.Peer, opts client.DialOptions) apiProbeResult {
+func probeLender(ctx context.Context, p config.Peer, opts borrower.DialOptions) apiProbeResult {
 	res := apiProbeResult{PeerID: p.ID, Name: p.Name, Agents: []protocol.LendableAgent{}}
 	dialCtx, cancelDial := context.WithTimeout(ctx, apiProbeTimeout)
 	defer cancelDial()
 	start := time.Now()
-	conn, err := client.Connect(dialCtx, p, opts)
+	conn, err := borrower.Connect(dialCtx, p, opts)
 	if err != nil {
 		res.Error = err.Error()
-		res.Removed = errors.Is(err, client.ErrUnpaired)
+		res.Removed = errors.Is(err, borrower.ErrUnpaired)
 		return res
 	}
 	defer func() { _ = conn.Close() }()
@@ -422,7 +422,7 @@ func apiJoin(ctx context.Context, a *app, stdin io.Reader, args []string) error 
 			return usagef("empty invite on stdin")
 		}
 	}
-	ep := client.Endpoints{LAN: *host, Tailscale: *ts, SPKIPin: *pin}
+	ep := borrower.Endpoints{LAN: *host, Tailscale: *ts, SPKIPin: *pin}
 	pairCode := *code
 	if *invite != "" {
 		payload, err := decodeInviteToken(*invite)
@@ -471,7 +471,7 @@ func pairResult(peer config.Peer, reverseErr error) map[string]any {
 		switch {
 		case errors.Is(reverseErr, errNotLending):
 			code = "not_lending"
-		case errors.Is(reverseErr, client.ErrUnsupported):
+		case errors.Is(reverseErr, borrower.ErrUnsupported):
 			code = "friend_outdated"
 		}
 		out["mutual_code"], out["mutual_error"] = code, reverseErr.Error()
@@ -498,7 +498,7 @@ func apiPeerPairBack(ctx context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
-	peer, err := client.FindLenderByID(paths.PeersPath(), *id)
+	peer, err := borrower.FindLenderByID(paths.PeersPath(), *id)
 	if err != nil {
 		return err
 	}
@@ -510,7 +510,7 @@ func apiPeerPairBack(ctx context.Context, a *app, args []string) error {
 	if inv == nil {
 		return writeJSON(a.out, pairResult(peer, errNotLending))
 	}
-	conn, err := client.Connect(ctx, peer, a.dialOptions(bcfg))
+	conn, err := borrower.Connect(ctx, peer, a.dialOptions(bcfg))
 	if err != nil {
 		return err
 	}
@@ -934,7 +934,7 @@ func apiRelease(ctx context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
-	book := client.NewLeaseBook(paths.DataDir)
+	book := borrower.NewLeaseBook(paths.DataDir)
 	lease, ok, err := book.Find(*id)
 	if err != nil {
 		return err

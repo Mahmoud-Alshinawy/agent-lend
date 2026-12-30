@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 	"github.com/agent-lend/agent-lend/internal/service"
 )
@@ -186,13 +186,13 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 		}
 		switch {
 		case explicit["peer-id"]:
-			env.peer, err = client.FindLenderByID(env.paths.PeersPath(), *peerID)
+			env.peer, err = borrower.FindLenderByID(env.paths.PeersPath(), *peerID)
 		case *sf.peer != "":
-			env.peer, err = client.FindLender(env.paths.PeersPath(), *sf.peer, "")
+			env.peer, err = borrower.FindLender(env.paths.PeersPath(), *sf.peer, "")
 		case *continueLast || hasContinueEquivalentArg(agentName, agentSpecified, agentArgs):
 			// A picker default can be accepted on EOF. Require an explicit
 			// destination if more than one lender could receive history.
-			env.peer, err = client.FindLender(env.paths.PeersPath(), "", "")
+			env.peer, err = borrower.FindLender(env.paths.PeersPath(), "", "")
 		}
 		if err != nil {
 			return err
@@ -227,7 +227,7 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 	if !wantsFresh {
 		filterPeerID := ""
 		if *sf.peer != "" {
-			peer, err := client.FindLender(env.paths.PeersPath(), *sf.peer, "")
+			peer, err := borrower.FindLender(env.paths.PeersPath(), *sf.peer, "")
 			if err != nil {
 				return err
 			}
@@ -254,12 +254,12 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 				return err
 			}
 			if chosen != nil {
-				peer, pErr := client.FindLender(env.paths.PeersPath(), chosen.PeerID, "")
+				peer, pErr := borrower.FindLender(env.paths.PeersPath(), chosen.PeerID, "")
 				if pErr != nil {
 					// Orphaned lease for an unpaired lender; remove it cleanly.
 					_ = env.book.Remove(chosen.LeaseID)
 				} else {
-					conn, cErr := client.Connect(ctx, peer, a.dialOptions(env.bcfg))
+					conn, cErr := borrower.Connect(ctx, peer, a.dialOptions(env.bcfg))
 					if cErr != nil {
 						return cErr
 					}
@@ -309,7 +309,7 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 		RequestedModel: *sf.model,
 		WorkdirHint:    env.project,
 	}
-	conn, err := client.Connect(ctx, env.peer, a.dialOptions(env.bcfg))
+	conn, err := borrower.Connect(ctx, env.peer, a.dialOptions(env.bcfg))
 	if err != nil {
 		return err
 	}
@@ -325,7 +325,7 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := env.book.Add(client.BorrowedLease{
+	if err := env.book.Add(borrower.BorrowedLease{
 		LeaseID:   approval.LeaseID,
 		PeerID:    env.peer.ID,
 		PeerName:  env.peer.Name,
@@ -463,7 +463,7 @@ func cmdStop(ctx context.Context, a *app, args []string) error {
 		}
 		paths, err := a.resolvePaths()
 		if err == nil {
-			book := client.NewLeaseBook(paths.DataDir)
+			book := borrower.NewLeaseBook(paths.DataDir)
 			if _, ok, _ := book.Find(pos[0]); ok {
 				return cmdRelease(ctx, a, args)
 			}
@@ -479,10 +479,10 @@ func cmdStop(ctx context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
-	book := client.NewLeaseBook(paths.DataDir)
+	book := borrower.NewLeaseBook(paths.DataDir)
 
 	type stopItem struct {
-		borrowed *client.BorrowedLease
+		borrowed *borrower.BorrowedLease
 		lent     *service.LeaseSummary
 	}
 	var items []stopItem
@@ -491,7 +491,7 @@ func cmdStop(ctx context.Context, a *app, args []string) error {
 	if !explicit["reason"] {
 		filterPeerID := ""
 		if *peerName != "" {
-			peer, err := client.FindLender(paths.PeersPath(), *peerName, "")
+			peer, err := borrower.FindLender(paths.PeersPath(), *peerName, "")
 			if err != nil {
 				return err
 			}
@@ -551,7 +551,7 @@ func cmdStop(ctx context.Context, a *app, args []string) error {
 }
 
 // chatLeases drops leases that require the native CLI.
-func chatLeases(in []client.BorrowedLease) []client.BorrowedLease {
+func chatLeases(in []borrower.BorrowedLease) []borrower.BorrowedLease {
 	out := in[:0:0]
 	for _, l := range in {
 		if !l.IsProxy() && !(l.EffectiveAgent() == "opencode" && (isOpenCodeGo(l.Provider) || isOpenCodeZen(l.Provider))) {

@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/crypto"
 	"github.com/agent-lend/agent-lend/internal/protocol"
@@ -254,17 +254,17 @@ func (d *Daemon) pairBack(inv protocol.ReverseInvite) error {
 	defer cancel()
 	// A fresh pairing always replaces an existing record: the friend may
 	// have removed this machine since, which would leave a dead token.
-	ep := client.Endpoints{LAN: inv.LAN, Tailscale: inv.Tailscale, SPKIPin: pin}
-	lenderPeer, err := client.Join(ctx, ep, inv.Code, d.cfg.DisplayName, inv.Name, client.DialOptions{})
+	ep := borrower.Endpoints{LAN: inv.LAN, Tailscale: inv.Tailscale, SPKIPin: pin}
+	lenderPeer, err := borrower.Join(ctx, ep, inv.Code, d.cfg.DisplayName, inv.Name, borrower.DialOptions{})
 	if err != nil {
 		d.logf("pairing back with %q failed: %v", inv.Name, err)
-		if errors.Is(err, client.ErrLenderUnreachable) || errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, borrower.ErrLenderUnreachable) || errors.Is(err, context.DeadlineExceeded) {
 			return fmt.Errorf("%s could not connect back to this device; check that its firewall allows agent-lend", d.cfg.DisplayName)
 		}
 		return fmt.Errorf("%s could not pair back: %v", d.cfg.DisplayName, err)
 	}
 	d.peersMu.Lock()
-	err = client.SaveLender(d.paths.PeersPath(), lenderPeer)
+	err = borrower.SaveLender(d.paths.PeersPath(), lenderPeer)
 	if fresh, lerr := config.LoadPeers(d.paths.PeersPath()); lerr == nil {
 		d.peers = fresh
 	}

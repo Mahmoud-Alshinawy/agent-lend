@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/platform"
@@ -490,7 +490,7 @@ func TestAPI_InAppApprovalAndProxyServeLifecycle(t *testing.T) {
 		t.Fatalf("ready = %v", ready)
 	}
 	for k := range denv {
-		if strings.HasPrefix(k, "AGENT_LEND_STATUS") || k == client.EnvChainStatusLine {
+		if strings.HasPrefix(k, "AGENT_LEND_STATUS") || k == borrower.EnvChainStatusLine {
 			t.Errorf("driver env injects the status line: %s", k)
 		}
 	}
@@ -503,7 +503,7 @@ func TestAPI_InAppApprovalAndProxyServeLifecycle(t *testing.T) {
 	if st := ready["status"].(map[string]any); st["lease_id"] != leaseID || st["state"] != "active" {
 		t.Errorf("ready status = %v", st)
 	}
-	if l, found, _ := client.NewLeaseBook(p.borrower.paths.DataDir).Find(leaseID); !found || !l.IsProxy() {
+	if l, found, _ := borrower.NewLeaseBook(p.borrower.paths.DataDir).Find(leaseID); !found || !l.IsProxy() {
 		t.Fatal("lease not saved in the lease book")
 	}
 
@@ -528,7 +528,7 @@ func TestAPI_InAppApprovalAndProxyServeLifecycle(t *testing.T) {
 	if code := proxyRequest(t, proxyURL, secret); code != -1 {
 		t.Errorf("proxy still serving after stop: %d", code)
 	}
-	if _, found, _ := client.NewLeaseBook(p.borrower.paths.DataDir).Find(leaseID); !found {
+	if _, found, _ := borrower.NewLeaseBook(p.borrower.paths.DataDir).Find(leaseID); !found {
 		t.Fatal("stop dropped the lease")
 	}
 
@@ -547,7 +547,7 @@ func TestAPI_InAppApprovalAndProxyServeLifecycle(t *testing.T) {
 	if c := serve.exit(); c != exitOK {
 		t.Fatalf("release exit %d", c)
 	}
-	if _, found, _ := client.NewLeaseBook(p.borrower.paths.DataDir).Find(leaseID); found {
+	if _, found, _ := borrower.NewLeaseBook(p.borrower.paths.DataDir).Find(leaseID); found {
 		t.Error("released lease still in the lease book")
 	}
 	var status service.ControlResponse
@@ -598,7 +598,7 @@ func TestAPI_ProxyServeLenderRevokeAndEOF(t *testing.T) {
 	if c := serve.exit(); c != exitOK {
 		t.Fatalf("exit %d", c)
 	}
-	if _, found, _ := client.NewLeaseBook(p.borrower.paths.DataDir).Find(leaseID); found {
+	if _, found, _ := borrower.NewLeaseBook(p.borrower.paths.DataDir).Find(leaseID); found {
 		t.Error("revoked lease still in the lease book")
 	}
 
@@ -646,7 +646,7 @@ func TestAPI_ReleaseWithLenderOffline(t *testing.T) {
 	if !rel["released"] || rel["lender_notified"] {
 		t.Fatalf("release = %v", rel)
 	}
-	if _, found, _ := client.NewLeaseBook(p.borrower.paths.DataDir).Find(leaseID); found {
+	if _, found, _ := borrower.NewLeaseBook(p.borrower.paths.DataDir).Find(leaseID); found {
 		t.Error("released lease still in the lease book")
 	}
 }

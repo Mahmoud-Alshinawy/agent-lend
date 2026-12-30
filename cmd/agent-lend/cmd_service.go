@@ -10,7 +10,7 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/platform"
@@ -208,7 +208,7 @@ func agentPathNote(agent, selected string, installations []string) string {
 		if path == selected || (info != nil && lenderInfo != nil && os.SameFile(info, lenderInfo)) {
 			continue
 		}
-		alternatives = append(alternatives, client.CleanText(path, 512))
+		alternatives = append(alternatives, borrower.CleanText(path, 512))
 	}
 	if len(alternatives) == 0 {
 		return ""
@@ -220,5 +220,5 @@ func agentPathNote(agent, selected string, installations []string) string {
 	if key == "agy" {
 		key = "antigravity"
 	}
-	return fmt.Sprintf("[warn] %-19s lender selected %s. Other PATH matches: %s\n       To pin a version, run agent-lend config set lender.%s_binary \"<absolute path>\" then agent-lend service restart", agent+" paths", client.CleanText(selected, 512), strings.Join(alternatives, ", "), key)
+	return fmt.Sprintf("[warn] %-19s lender selected %s. Other PATH matches: %s\n       To pin a version, run agent-lend config set lender.%s_binary \"<absolute path>\" then agent-lend service restart", agent+" paths", borrower.CleanText(selected, 512), strings.Join(alternatives, ", "), key)
 }

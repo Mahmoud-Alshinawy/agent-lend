@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
@@ -32,7 +32,7 @@ func cmdHistory(ctx context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
-	hb := client.NewHistoryBook(paths.DataDir)
+	hb := borrower.NewHistoryBook(paths.DataDir)
 
 	if *clearAll {
 		if a.canUseRawPicker() {
@@ -70,7 +70,7 @@ func cmdHistory(ctx context.Context, a *app, args []string) error {
 		return nil
 	}
 
-	book := client.NewLeaseBook(paths.DataDir)
+	book := borrower.NewLeaseBook(paths.DataDir)
 	activeLeases := activeLeaseSet(book, time.Now())
 
 	if *listOnly {
@@ -93,7 +93,7 @@ func cmdHistory(ctx context.Context, a *app, args []string) error {
 	return a.continueHistorySession(ctx, paths, book, entries[idx])
 }
 
-func activeLeaseSet(book *client.LeaseBook, now time.Time) map[string]bool {
+func activeLeaseSet(book *borrower.LeaseBook, now time.Time) map[string]bool {
 	out := make(map[string]bool)
 	leases, err := book.List()
 	if err != nil {
@@ -107,7 +107,7 @@ func activeLeaseSet(book *client.LeaseBook, now time.Time) map[string]bool {
 	return out
 }
 
-func filterHistoryEntries(entries []client.BorrowedSession, agentFilter, peerFilter string) []client.BorrowedSession {
+func filterHistoryEntries(entries []borrower.BorrowedSession, agentFilter, peerFilter string) []borrower.BorrowedSession {
 	agentFilter = strings.TrimSpace(agentFilter)
 	if agentFilter != "" {
 		agentFilter = canonicalAgent(agentFilter)
@@ -116,7 +116,7 @@ func filterHistoryEntries(entries []client.BorrowedSession, agentFilter, peerFil
 	if agentFilter == "" && peerFilter == "" {
 		return entries
 	}
-	out := make([]client.BorrowedSession, 0, len(entries))
+	out := make([]borrower.BorrowedSession, 0, len(entries))
 	for _, e := range entries {
 		if agentFilter != "" && canonicalAgent(e.Agent) != agentFilter {
 			continue
@@ -129,7 +129,7 @@ func filterHistoryEntries(entries []client.BorrowedSession, agentFilter, peerFil
 	return out
 }
 
-func formatHistoryOption(e client.BorrowedSession, leaseActive bool, now time.Time) string {
+func formatHistoryOption(e borrower.BorrowedSession, leaseActive bool, now time.Time) string {
 	agent := sanitizeMenuText(e.Agent)
 	if agent == "" {
 		agent = "claude"
@@ -172,7 +172,7 @@ func formatHistoryOption(e client.BorrowedSession, leaseActive bool, now time.Ti
 	return strings.Join(parts, " · ")
 }
 
-func formatHistoryUsage(u client.SessionUsage) string {
+func formatHistoryUsage(u borrower.SessionUsage) string {
 	switch {
 	case u.UsedUSD > 0:
 		return fmt.Sprintf("$%.2f", u.UsedUSD)
@@ -231,8 +231,8 @@ func formatRelativeTime(d time.Duration, at time.Time) string {
 	}
 }
 
-func (a *app) continueHistorySession(ctx context.Context, paths config.Paths, book *client.LeaseBook, entry client.BorrowedSession) error {
-	peer, err := client.FindLenderByID(paths.PeersPath(), entry.PeerID)
+func (a *app) continueHistorySession(ctx context.Context, paths config.Paths, book *borrower.LeaseBook, entry borrower.BorrowedSession) error {
+	peer, err := borrower.FindLenderByID(paths.PeersPath(), entry.PeerID)
 	if err != nil {
 		return fmt.Errorf("lender %q is no longer paired; run `agent-lend join` or remove this entry with `agent-lend history --delete %s`",
 			sanitizeMenuText(firstNonEmpty(entry.PeerName, entry.PeerID)), sanitizeMenuText(entry.ID))
@@ -290,7 +290,7 @@ func (a *app) resolveHistoryWorkDir(saved string) (string, error) {
 	return cwd, nil
 }
 
-func historyResumeArgs(entry client.BorrowedSession) []string {
+func historyResumeArgs(entry borrower.BorrowedSession) []string {
 	agent := canonicalAgent(entry.Agent)
 	id := strings.TrimSpace(entry.AgentSessionID)
 	switch agent {
@@ -319,9 +319,9 @@ func historyResumeArgs(entry client.BorrowedSession) []string {
 	}
 }
 
-func (a *app) continueHistoryProxy(ctx context.Context, env sessionEnv, entry client.BorrowedSession) error {
+func (a *app) continueHistoryProxy(ctx context.Context, env sessionEnv, entry borrower.BorrowedSession) error {
 	agent := canonicalAgent(entry.Agent)
-	if _, err := client.FindAgentCLI(agent); err != nil {
+	if _, err := borrower.FindAgentCLI(agent); err != nil {
 		return a.notInstalled(agent)
 	}
 	resumeArgs := historyResumeArgs(entry)
@@ -354,7 +354,7 @@ func (a *app) continueHistoryProxy(ctx context.Context, env sessionEnv, entry cl
 	if entry.LeaseID != "" {
 		if lease, ok, err := env.book.Find(entry.LeaseID); err == nil && ok && !lease.Expired(time.Now()) {
 			lease.PeerName = env.peer.Name
-			conn, err := client.Connect(ctx, env.peer, a.dialOptions(env.bcfg))
+			conn, err := borrower.Connect(ctx, env.peer, a.dialOptions(env.bcfg))
 			if err != nil {
 				return err
 			}
@@ -376,7 +376,7 @@ func (a *app) continueHistoryProxy(ctx context.Context, env sessionEnv, entry cl
 				return err
 			}
 			_ = env.book.Remove(lease.LeaseID)
-			_ = client.NewHistoryBook(env.paths.DataDir).MarkLeaseEnded(lease.LeaseID, time.Now())
+			_ = borrower.NewHistoryBook(env.paths.DataDir).MarkLeaseEnded(lease.LeaseID, time.Now())
 		}
 	}
 
@@ -386,9 +386,9 @@ func (a *app) continueHistoryProxy(ctx context.Context, env sessionEnv, entry cl
 	return a.useProxy(ctx, env, r)
 }
 
-func (a *app) continueHistoryChat(ctx context.Context, env sessionEnv, entry client.BorrowedSession) error {
+func (a *app) continueHistoryChat(ctx context.Context, env sessionEnv, entry borrower.BorrowedSession) error {
 	agent := canonicalAgent(entry.Agent)
-	if entry.ResumeKind == client.ResumeLeaseOnly {
+	if entry.ResumeKind == borrower.ResumeLeaseOnly {
 		fmt.Fprintf(a.err, "Note: headless --chat for %s does not persist conversation turns across disconnects.\n", agent)
 	}
 	empty := ""
@@ -406,7 +406,7 @@ func (a *app) continueHistoryChat(ctx context.Context, env sessionEnv, entry cli
 	// Case A: Original lease still active -> reconnect directly.
 	if entry.LeaseID != "" {
 		if lease, ok, err := env.book.Find(entry.LeaseID); err == nil && ok && !lease.Expired(time.Now()) {
-			conn, err := client.Connect(ctx, env.peer, a.dialOptions(env.bcfg))
+			conn, err := borrower.Connect(ctx, env.peer, a.dialOptions(env.bcfg))
 			if err != nil {
 				return err
 			}
@@ -425,14 +425,14 @@ func (a *app) continueHistoryChat(ctx context.Context, env sessionEnv, entry cli
 				return err
 			}
 			_ = env.book.Remove(lease.LeaseID)
-			_ = client.NewHistoryBook(env.paths.DataDir).MarkLeaseEnded(lease.LeaseID, time.Now())
+			_ = borrower.NewHistoryBook(env.paths.DataDir).MarkLeaseEnded(lease.LeaseID, time.Now())
 		}
 	}
 
 	// Case B: Original chat lease ended -> remote workspace expired; start a fresh lease in saved WorkingDir.
 	fmt.Fprintf(a.err, "Previous remote --chat lease on %s has ended (remote workspace expired); requesting a fresh lease in %s.\n",
 		sanitizeMenuText(env.peer.Name), sanitizeMenuText(shortHistoryDir(env.project)))
-	conn, err := client.Connect(ctx, env.peer, a.dialOptions(env.bcfg))
+	conn, err := borrower.Connect(ctx, env.peer, a.dialOptions(env.bcfg))
 	if err != nil {
 		return err
 	}
@@ -453,7 +453,7 @@ func (a *app) continueHistoryChat(ctx context.Context, env sessionEnv, entry cli
 	if err != nil {
 		return err
 	}
-	if err := env.book.Add(client.BorrowedLease{
+	if err := env.book.Add(borrower.BorrowedLease{
 		LeaseID:   approval.LeaseID,
 		PeerID:    env.peer.ID,
 		PeerName:  env.peer.Name,
@@ -566,14 +566,14 @@ func claudeSessionMode(args []string) (recordable bool, inject bool, existingID 
 
 	if hasExisting {
 		if hasFork {
-			return true, false, "", client.ResumeCWDLatest
+			return true, false, "", borrower.ResumeCWDLatest
 		}
 		if existingID != "" {
-			return true, false, existingID, client.ResumeSessionID
+			return true, false, existingID, borrower.ResumeSessionID
 		}
-		return true, false, "", client.ResumeCWDLatest
+		return true, false, "", borrower.ResumeCWDLatest
 	}
-	return true, true, "", client.ResumeSessionID
+	return true, true, "", borrower.ResumeSessionID
 }
 
 // extractFlagArg returns the value of flag (e.g. "--conversation") from args before "--".

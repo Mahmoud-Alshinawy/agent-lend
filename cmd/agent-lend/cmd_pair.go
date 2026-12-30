@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/crypto"
 	"github.com/agent-lend/agent-lend/internal/protocol"
@@ -103,7 +103,7 @@ func cmdJoin(ctx context.Context, a *app, args []string) error {
 	if *alias == "" {
 		*alias = payload.Name
 	}
-	peer, reverseErr, err := a.joinLender(ctx, client.Endpoints{LAN: *lan, Tailscale: *ts, SPKIPin: *pin}, payload.Code, *alias, *as)
+	peer, reverseErr, err := a.joinLender(ctx, borrower.Endpoints{LAN: *lan, Tailscale: *ts, SPKIPin: *pin}, payload.Code, *alias, *as)
 	if err != nil {
 		return err
 	}
@@ -120,7 +120,7 @@ func cmdJoin(ctx context.Context, a *app, args []string) error {
 // borrower.json so new borrowers never have to run `init`. When this machine
 // lends too, the lender is handed an invite back, so one pairing lets both
 // machines borrow from each other; reverseErr says why that half failed.
-func (a *app) joinLender(ctx context.Context, ep client.Endpoints, code, alias, as string) (peer config.Peer, reverseErr, err error) {
+func (a *app) joinLender(ctx context.Context, ep borrower.Endpoints, code, alias, as string) (peer config.Peer, reverseErr, err error) {
 	paths, err := a.resolvePaths()
 	if err != nil {
 		return config.Peer{}, nil, err
@@ -143,7 +143,7 @@ func (a *app) joinLender(ctx context.Context, ep client.Endpoints, code, alias, 
 		}
 		myName = reverse.Name
 	}
-	peer, reverseErr, err = client.JoinMutual(ctx, ep, code, myName, alias, reverse, a.dialOptions(bcfg))
+	peer, reverseErr, err = borrower.JoinMutual(ctx, ep, code, myName, alias, reverse, a.dialOptions(bcfg))
 	if err != nil {
 		if reason, ok := strings.CutPrefix(err.Error(), "pairing rejected: "); ok {
 			return config.Peer{}, nil, fmt.Errorf("the lender refused this invite (%s); each invite works once, so ask the lender for a new one", reason)
@@ -153,7 +153,7 @@ func (a *app) joinLender(ctx context.Context, ep client.Endpoints, code, alias, 
 	if reverse == nil {
 		reverseErr = errNotLending
 	}
-	if err := client.SaveLender(paths.PeersPath(), peer); err != nil {
+	if err := borrower.SaveLender(paths.PeersPath(), peer); err != nil {
 		return config.Peer{}, nil, err
 	}
 	changed := false

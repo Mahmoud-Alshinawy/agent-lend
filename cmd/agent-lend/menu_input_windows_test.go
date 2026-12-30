@@ -9,7 +9,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"golang.org/x/sys/windows"
 )
 
@@ -34,7 +34,7 @@ func TestWindowsPicker(t *testing.T) {
 		t.Cleanup(func() { f.Close() })
 		return f
 	}
-	term := &client.OSTerminal{In: open("CONIN$"), Out: open("CONOUT$")}
+	term := &borrower.OSTerminal{In: open("CONIN$"), Out: open("CONOUT$")}
 	h := windows.Handle(term.In.Fd())
 	var initial, final uint32
 	if err := windows.GetConsoleMode(h, &initial); err != nil {

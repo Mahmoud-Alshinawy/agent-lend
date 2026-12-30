@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/apiproxy"
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 	"github.com/agent-lend/agent-lend/internal/service"
@@ -113,7 +113,7 @@ func TestContinueEquivalentArgsRequireExplicitLender(t *testing.T) {
 		{ID: "peer-a", Name: "alice", Role: config.RoleLender, Token: "tok-a", SPKIPin: "sha256:00", AddedAt: time.Now()},
 		{ID: "peer-b", Name: "bob", Role: config.RoleLender, Token: "tok-b", SPKIPin: "sha256:01", AddedAt: time.Now()},
 	} {
-		if err := client.SaveLender(h.paths.PeersPath(), p); err != nil {
+		if err := borrower.SaveLender(h.paths.PeersPath(), p); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -139,8 +139,8 @@ func TestStatusSanitizesLenderEscapeSequences(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
 	exp := time.Now().Add(time.Hour)
-	book := client.NewLeaseBook(h.paths.DataDir)
-	if err := book.Add(client.BorrowedLease{
+	book := borrower.NewLeaseBook(h.paths.DataDir)
+	if err := book.Add(borrower.BorrowedLease{
 		LeaseID:   "\x1b]52;c;cHduZWQ=\x07lease-1",
 		PeerID:    "peer-1",
 		PeerName:  "evil\x1b[31mlender",

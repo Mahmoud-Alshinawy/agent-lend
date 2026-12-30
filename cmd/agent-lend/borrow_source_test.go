@@ -10,7 +10,7 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
 	"github.com/agent-lend/agent-lend/internal/apiproxy"
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
@@ -96,17 +96,17 @@ func TestBorrowSourcePicker(t *testing.T) {
 
 func TestBorrowSourceLeaseMatching(t *testing.T) {
 	usd := protocol.Balance{Version: protocol.USDVersion, Limit: 200 * apiproxy.Cent}
-	sub := client.BorrowedLease{Mode: protocol.ModeProxy, Agent: "claude"}
-	paid := client.BorrowedLease{Mode: protocol.ModeProxy, Agent: "claude", Provider: "anthropic", Balance: usd}
-	legacy := client.BorrowedLease{Mode: protocol.ModeProxy, Agent: "opencode", Provider: "anthropic", Balance: usd}
-	goLease := client.BorrowedLease{Mode: protocol.ModeProxy, Agent: "opencode", Provider: openCodeGo}
+	sub := borrower.BorrowedLease{Mode: protocol.ModeProxy, Agent: "claude"}
+	paid := borrower.BorrowedLease{Mode: protocol.ModeProxy, Agent: "claude", Provider: "anthropic", Balance: usd}
+	legacy := borrower.BorrowedLease{Mode: protocol.ModeProxy, Agent: "opencode", Provider: "anthropic", Balance: usd}
+	goLease := borrower.BorrowedLease{Mode: protocol.ModeProxy, Agent: "opencode", Provider: openCodeGo}
 	mislabelledGo := goLease
 	mislabelledGo.Balance = usd
 	tests := []struct {
 		name  string
 		agent string
 		use   borrowSource
-		lease client.BorrowedLease
+		lease borrower.BorrowedLease
 		want  bool
 	}{
 		{"Claude default", "claude", "", sub, true},
@@ -147,7 +147,7 @@ func TestBorrowSourceLeaseMatching(t *testing.T) {
 	goLease.PeerID = "peer"
 	legacy.PeerID = "peer"
 	for _, tc := range []struct {
-		lease client.BorrowedLease
+		lease borrower.BorrowedLease
 		want  string
 	}{
 		{paid, "agent-lend use claude --peer-id peer --source api-key"},
@@ -259,7 +259,7 @@ func TestNativeAPIKeyBorrowAndResume(t *testing.T) {
 			if u.run(t, "", append(args, "--usd", "2", "--no-bar")...) != exitOK {
 				t.Fatal(u.stderr.String())
 			}
-			book := client.NewLeaseBook(u.paths.DataDir)
+			book := borrower.NewLeaseBook(u.paths.DataDir)
 			leases, err := book.Active("", tc.agent)
 			if err != nil || len(leases) != 1 || leases[0].Provider != tc.provider || leases[0].Balance.Version != protocol.USDVersion {
 				t.Fatalf("saved leases %+v, %v", leases, err)

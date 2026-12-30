@@ -11,7 +11,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 	"github.com/agent-lend/agent-lend/internal/service"
@@ -60,11 +60,11 @@ func (a *app) canUseRawPicker() bool {
 	return t != nil && t.IsTerminal()
 }
 
-func (a *app) pickRaw(t client.Terminal, header string, options []string, defaultIdx int) (int, error) {
+func (a *app) pickRaw(t borrower.Terminal, header string, options []string, defaultIdx int) (int, error) {
 	return a.pickRawSome(t, header, options, nil, defaultIdx)
 }
 
-func (a *app) pickRawSome(t client.Terminal, header string, options []string, disabled []bool, defaultIdx int) (int, error) {
+func (a *app) pickRawSome(t borrower.Terminal, header string, options []string, disabled []bool, defaultIdx int) (int, error) {
 	ctx := a.ctx
 	if ctx == nil {
 		ctx = context.Background()
@@ -346,9 +346,9 @@ func (a *app) pickLineSome(header, promptText string, options []string, disabled
 
 // sanitizeMenuText strips terminal escapes and control characters from
 // untrusted text before it is shown in a menu.
-func sanitizeMenuText(s string) string { return client.PlainText(s) }
+func sanitizeMenuText(s string) string { return borrower.PlainText(s) }
 
-func formatBorrowedOption(l client.BorrowedLease, tag bool) string {
+func formatBorrowedOption(l borrower.BorrowedLease, tag bool) string {
 	agent := sanitizeMenuText(l.EffectiveAgent())
 	peer := l.PeerName
 	if peer == "" {
@@ -361,7 +361,7 @@ func formatBorrowedOption(l client.BorrowedLease, tag bool) string {
 	}
 	var details []string
 	if l.Balance.Version != 0 {
-		details = append(details, client.USDStatus(l.Provider, l.Balance))
+		details = append(details, borrower.USDStatus(l.Provider, l.Balance))
 	} else if l.IsProxy() && l.Provider == openCodeGo {
 		details = append(details, "OpenCode Go subscription")
 	}
@@ -393,7 +393,7 @@ func formatLentOption(l service.LeaseSummary, tag bool) string {
 		details = append(details, state)
 	}
 	if l.Proxy {
-		status := client.ProxyStatus{TokenUsage: l.TokenUsage, MaxTokens: l.MaxTokens, CapPct: l.FiveHourCapPct, WeeklyCapPct: l.WeeklyCapPct}
+		status := borrower.ProxyStatus{TokenUsage: l.TokenUsage, MaxTokens: l.MaxTokens, CapPct: l.FiveHourCapPct, WeeklyCapPct: l.WeeklyCapPct}
 		if status.GenerationBlocked() && (l.State == string(protocol.LeaseActive) || l.State == string(protocol.LeasePaused)) {
 			details = append(details, "generation blocked")
 		}
@@ -403,20 +403,20 @@ func formatLentOption(l service.LeaseSummary, tag bool) string {
 			l.WeeklyKnown = l.WeeklyKnown && l.UsedWeeklyPct > 0
 		}
 	}
-	if progress := client.TokenProgress(l.TokenUsage, l.MaxTokens); l.Proxy && progress != "" {
+	if progress := borrower.TokenProgress(l.TokenUsage, l.MaxTokens); l.Proxy && progress != "" {
 		details = append(details, progress)
 	}
 	if l.Proxy && (l.UsedFiveHourPct > 0 || l.UsedWeeklyPct > 0) {
 		details = append(details, "estimated usage")
 	}
 	if l.FiveHourCapPct > 0 || l.UsedFiveHourPct > 0 || l.FiveHourKnown || (l.Proxy && agent == "claude") {
-		details = append(details, client.LeaseWindowText("5h", l.UsedFiveHourPct, l.FiveHourCapPct, !l.Proxy || l.FiveHourKnown || l.UsedFiveHourPct > 0, l.TokenUsage.Requests > 0))
+		details = append(details, borrower.LeaseWindowText("5h", l.UsedFiveHourPct, l.FiveHourCapPct, !l.Proxy || l.FiveHourKnown || l.UsedFiveHourPct > 0, l.TokenUsage.Requests > 0))
 	}
 	if l.WeeklyCapPct > 0 || l.UsedWeeklyPct > 0 || l.WeeklyKnown {
-		details = append(details, client.LeaseWindowText("wk", l.UsedWeeklyPct, l.WeeklyCapPct, !l.Proxy || l.WeeklyKnown || l.UsedWeeklyPct > 0, l.TokenUsage.Requests > 0))
+		details = append(details, borrower.LeaseWindowText("wk", l.UsedWeeklyPct, l.WeeklyCapPct, !l.Proxy || l.WeeklyKnown || l.UsedWeeklyPct > 0, l.TokenUsage.Requests > 0))
 	}
 	if l.Balance.Version != 0 {
-		details = append(details, client.USDStatus(l.Provider, l.Balance), l.Balance.Source())
+		details = append(details, borrower.USDStatus(l.Provider, l.Balance), l.Balance.Source())
 	} else if l.MaxUSD > 0 {
 		details = append(details, fmt.Sprintf("$%.2f/$%.2f", l.UsedUSD, l.MaxUSD))
 	} else if l.UsedUSD > 0 {
@@ -449,9 +449,9 @@ func formatLenderOption(p config.Peer) string {
 // instead of failing.
 func (a *app) resolveOrPickLender(peersPath, name, fallback string, interactive bool) (config.Peer, error) {
 	if name != "" || !interactive {
-		return client.FindLender(peersPath, name, fallback)
+		return borrower.FindLender(peersPath, name, fallback)
 	}
-	lenders, err := client.ListLenders(peersPath)
+	lenders, err := borrower.ListLenders(peersPath)
 	if err != nil {
 		return config.Peer{}, err
 	}
@@ -642,7 +642,7 @@ func (a *app) promptInt(question string, minVal, maxVal int64) (int64, error) {
 
 // chooseSession returns nil to start a new session. Even one lease needs a
 // choice if it would otherwise hide another paired lender.
-func (a *app) chooseSession(path, peer string, leases []client.BorrowedLease, interactive bool) (*client.BorrowedLease, error) {
+func (a *app) chooseSession(path, peer string, leases []borrower.BorrowedLease, interactive bool) (*borrower.BorrowedLease, error) {
 	if len(leases) == 0 {
 		return nil, nil
 	}
@@ -653,7 +653,7 @@ func (a *app) chooseSession(path, peer string, leases []client.BorrowedLease, in
 		if peer != "" {
 			return &leases[0], nil
 		}
-		lenders, err := client.ListLenders(path)
+		lenders, err := borrower.ListLenders(path)
 		if err != nil {
 			return nil, err
 		}

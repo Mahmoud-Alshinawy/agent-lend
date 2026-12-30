@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/crypto"
 	"github.com/agent-lend/agent-lend/internal/protocol"
@@ -317,7 +317,7 @@ func TestAPIContract_Live(t *testing.T) {
 
 func TestAPIContract_PairResultCodes(t *testing.T) {
 	t.Parallel()
-	for want, err := range map[string]error{"not_lending": errNotLending, "friend_outdated": client.ErrUnsupported, "failed": errors.New("boom")} {
+	for want, err := range map[string]error{"not_lending": errNotLending, "friend_outdated": borrower.ErrUnsupported, "failed": errors.New("boom")} {
 		if got := pairResult(config.Peer{}, err); got["mutual_code"] != want || got["mutual_error"] != err.Error() || got["mutual"] != false {
 			t.Errorf("pairResult(%v) = %v, want code %s", err, got, want)
 		}

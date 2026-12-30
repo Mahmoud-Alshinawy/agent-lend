@@ -8,7 +8,7 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/service"
 )
@@ -79,8 +79,8 @@ func cmdRevoke(ctx context.Context, a *app, args []string) error {
 }
 
 type statusReport struct {
-	Borrowed []client.BorrowedLease `json:"borrowed"`
-	Lender   *service.DaemonStatus  `json:"lender"`
+	Borrowed []borrower.BorrowedLease `json:"borrowed"`
+	Lender   *service.DaemonStatus    `json:"lender"`
 }
 
 func cmdStatus(ctx context.Context, a *app, args []string) error {
@@ -93,11 +93,11 @@ func cmdStatus(ctx context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
-	borrowed, err := client.NewLeaseBook(paths.DataDir).List()
+	borrowed, err := borrower.NewLeaseBook(paths.DataDir).List()
 	if err != nil {
 		return err
 	}
-	report := statusReport{Borrowed: []client.BorrowedLease{}}
+	report := statusReport{Borrowed: []borrower.BorrowedLease{}}
 	now := time.Now()
 	for _, l := range borrowed {
 		if !l.Expired(now) {

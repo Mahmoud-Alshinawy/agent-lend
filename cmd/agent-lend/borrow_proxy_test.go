@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
 
@@ -88,7 +88,7 @@ func TestConversationContinuation(t *testing.T) {
 				t.Fatalf("native continuation = %q, want %q", got, tc.latest)
 			}
 			a, out := lineApp("")
-			lease := client.BorrowedLease{Agent: tc.agent, PeerName: "fedora-pc", PeerID: "paired-123"}
+			lease := borrower.BorrowedLease{Agent: tc.agent, PeerName: "fedora-pc", PeerID: "paired-123"}
 			a.printConversationHint(lease)
 			base := "agent-lend use " + tc.agent + " --peer-id paired-123"
 			if !strings.Contains(out.String(), base+" --continue") || tc.picker != "" && !strings.Contains(out.String(), base+" -- "+tc.picker) {

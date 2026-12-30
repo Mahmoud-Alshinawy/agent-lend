@@ -17,7 +17,7 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
 	"github.com/agent-lend/agent-lend/internal/apiproxy"
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
@@ -88,7 +88,7 @@ esac
 	defer d.Stop()
 	w.daemon = d
 	peer := w.join(t)
-	conn, err := client.Connect(ctx, peer, client.DialOptions{})
+	conn, err := borrower.Connect(ctx, peer, borrower.DialOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,14 +97,14 @@ esac
 	if err != nil {
 		t.Fatal(err)
 	}
-	board := client.NewStatusBoard("lender", "opencode")
-	px, err := client.StartAPIProxy(client.APIProxyOptions{Conn: conn, LeaseID: a.LeaseID, Wire: apiproxy.WireOpenAI, Board: board})
+	board := borrower.NewStatusBoard("lender", "opencode")
+	px, err := borrower.StartLocalProxy(borrower.LocalProxyOptions{Conn: conn, LeaseID: a.LeaseID, Wire: apiproxy.WireOpenAI, Board: board})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer px.Close()
 	home := t.TempDir()
-	spec, err := client.BuildLaunch(client.LaunchParams{Agent: "opencode", Provider: "deepseek", Model: a.Model, ProxyURL: px.URL(), Secret: px.Secret(), AgentArgs: []string{"run", "--format", "json", "--title", "OpenCode USD test", "say hello"}, BaseEnv: []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1", "OPENCODE_DISABLE_AUTOUPDATE=1", "OPENCODE_DISABLE_PROJECT_CONFIG=1"}})
+	spec, err := borrower.BuildLaunch(borrower.LaunchParams{Agent: "opencode", Provider: "deepseek", Model: a.Model, ProxyURL: px.URL(), Secret: px.Secret(), AgentArgs: []string{"run", "--format", "json", "--title", "OpenCode USD test", "say hello"}, BaseEnv: []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1", "OPENCODE_DISABLE_AUTOUPDATE=1", "OPENCODE_DISABLE_PROJECT_CONFIG=1"}})
 	if err != nil {
 		t.Fatal(err)
 	}

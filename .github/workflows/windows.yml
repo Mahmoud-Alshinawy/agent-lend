@@ -10,7 +10,7 @@ on:
       - 'internal/lender/**'
       - 'internal/apiproxy/**'
       - 'internal/service/**'
-      - 'internal/client/**'
+      - 'internal/borrower/**'
       - 'internal/protocol/**'
       - 'cmd/agent-lend/**'
       - 'cmd/agent-lendd/**'
@@ -35,4 +35,4 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Check console input, discovery, background probes, pairing and terminal cleanup
-        run: go test -count=1 -v -run '^(TestWindowsPicker.*|TestWindowsApproval.*|TestPackTaskDialog.*|TestCodexProxyWindowPicker|TestControlAgentDeadline|TestPicker.*|TestBackgroundCommand.*|TestWindowsRestart.*|TestWindowsInstall.*|TestPreferRoute|TestDialErrorsStayDistinct|TestBorrowedTerminalHandoff|TestNativeConsoleHandoff|TestAgentPath.*|TestAgentHelper.*|TestAgentExtensions|TestContinuationPeerReplacement|TestProxySummaryAvailability|TestOpenCodeProbeEnvironment|TestRecovery.*|TestQuotaDurableBorrowerSplit|TestQuotaImpossibleLegacyTotals|TestTokenLeaseRestart|TestTokenRequestBound|TestCleanupPreservesShellCursor|TestNativeUsePicksBeforeDial)$' ./internal/adapters ./internal/platform ./internal/service ./internal/protocol ./internal/client ./internal/lender ./cmd/agent-lend
+        run: go test -count=1 -v -run '^(TestWindowsPicker.*|TestWindowsApproval.*|TestPackTaskDialog.*|TestCodexProxyWindowPicker|TestControlAgentDeadline|TestPicker.*|TestBackgroundCommand.*|TestWindowsRestart.*|TestWindowsInstall.*|TestPreferRoute|TestDialErrorsStayDistinct|TestBorrowedTerminalHandoff|TestNativeConsoleHandoff|TestAgentPath.*|TestAgentHelper.*|TestAgentExtensions|TestContinuationPeerReplacement|TestProxySummaryAvailability|TestOpenCodeProbeEnvironment|TestRecovery.*|TestQuotaDurableBorrowerSplit|TestQuotaImpossibleLegacyTotals|TestTokenLeaseRestart|TestTokenRequestBound|TestCleanupPreservesShellCursor|TestNativeUsePicksBeforeDial)$' ./internal/adapters ./internal/platform ./internal/service ./internal/protocol ./internal/borrower ./internal/lender ./cmd/agent-lend

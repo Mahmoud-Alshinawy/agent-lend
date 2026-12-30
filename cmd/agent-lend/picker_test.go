@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
@@ -75,7 +75,7 @@ func TestUse_PickerListsMultipleActiveLeasesAndLenders(t *testing.T) {
 	now := time.Now().UTC()
 	exp := now.Add(2 * time.Hour)
 
-	if err := client.SaveLender(h.paths.PeersPath(), config.Peer{
+	if err := borrower.SaveLender(h.paths.PeersPath(), config.Peer{
 		ID:        "peer-alice",
 		Name:      "alice",
 		Role:      config.RoleLender,
@@ -84,7 +84,7 @@ func TestUse_PickerListsMultipleActiveLeasesAndLenders(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.SaveLender(h.paths.PeersPath(), config.Peer{
+	if err := borrower.SaveLender(h.paths.PeersPath(), config.Peer{
 		ID:        "peer-bob",
 		Name:      "bob",
 		Role:      config.RoleLender,
@@ -94,8 +94,8 @@ func TestUse_PickerListsMultipleActiveLeasesAndLenders(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	book := client.NewLeaseBook(h.paths.DataDir)
-	if err := book.Add(client.BorrowedLease{
+	book := borrower.NewLeaseBook(h.paths.DataDir)
+	if err := book.Add(borrower.BorrowedLease{
 		LeaseID:   "lease-claude",
 		PeerID:    "peer-alice",
 		PeerName:  "alice",
@@ -105,7 +105,7 @@ func TestUse_PickerListsMultipleActiveLeasesAndLenders(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := book.Add(client.BorrowedLease{
+	if err := book.Add(borrower.BorrowedLease{
 		LeaseID:   "lease-codex",
 		PeerID:    "peer-bob",
 		PeerName:  "bob",
@@ -324,7 +324,7 @@ func TestPickLeaseRequest(t *testing.T) {
 	t.Run("request asks the lender before showing the picker", func(t *testing.T) {
 		t.Parallel()
 		h := newHarness(t)
-		if err := client.SaveLender(h.paths.PeersPath(), config.Peer{
+		if err := borrower.SaveLender(h.paths.PeersPath(), config.Peer{
 			ID:        "peer-alice",
 			Name:      "alice",
 			Role:      config.RoleLender,
@@ -357,13 +357,13 @@ func TestNativeUsePicksBeforeDial(t *testing.T) {
 	t.Setenv("PATH", bin)
 	h := newHarness(t)
 	for _, name := range []string{"alice", "bob"} {
-		if err := client.SaveLender(h.paths.PeersPath(), config.Peer{ID: name + "-id", Name: name, Role: config.RoleLender, Token: "fake", Endpoints: config.PeerEndpoints{LAN: "127.0.0.1:1"}}); err != nil {
+		if err := borrower.SaveLender(h.paths.PeersPath(), config.Peer{ID: name + "-id", Name: name, Role: config.RoleLender, Token: "fake", Endpoints: config.PeerEndpoints{LAN: "127.0.0.1:1"}}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	book := client.NewLeaseBook(h.paths.DataDir)
+	book := borrower.NewLeaseBook(h.paths.DataDir)
 	for i, agent := range []string{"claude", "codex"} {
-		if err := book.Add(client.BorrowedLease{LeaseID: agent, Agent: agent, PeerID: "alice-id", PeerName: "alice", Mode: protocol.ModeProxy, GrantedAt: time.Now().Add(time.Duration(i) * time.Minute)}); err != nil {
+		if err := book.Add(borrower.BorrowedLease{LeaseID: agent, Agent: agent, PeerID: "alice-id", PeerName: "alice", Mode: protocol.ModeProxy, GrantedAt: time.Now().Add(time.Duration(i) * time.Minute)}); err != nil {
 			t.Fatal(err)
 		}
 	}

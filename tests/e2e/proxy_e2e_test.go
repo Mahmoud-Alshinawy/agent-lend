@@ -15,7 +15,7 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
 	"github.com/agent-lend/agent-lend/internal/apiproxy"
-	"github.com/agent-lend/agent-lend/internal/client"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
@@ -57,7 +57,7 @@ func (u *e2eUpstream) RoundTrip(r *http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(sse)), Request: r}, nil
 }
 
-func proxyWorld(t *testing.T, up http.RoundTripper, registry *adapters.Registry) (*world, config.Peer, func() *client.Conn) {
+func proxyWorld(t *testing.T, up http.RoundTripper, registry *adapters.Registry) (*world, config.Peer, func() *borrower.Conn) {
 	t.Helper()
 	root := shortTempDir(t)
 	credDir := filepath.Join(root, "claude-creds")
@@ -108,14 +108,14 @@ func proxyWorld(t *testing.T, up http.RoundTripper, registry *adapters.Registry)
 	}
 	start()
 	peer := w.join(t)
-	restart := func() *client.Conn {
+	restart := func() *borrower.Conn {
 		t.Helper()
 		if err := w.daemon.Stop(); err != nil {
 			t.Fatal(err)
 		}
 		start()
 		peer.Endpoints.LAN = w.daemon.Addr()
-		conn, err := client.Connect(context.Background(), peer, client.DialOptions{})
+		conn, err := borrower.Connect(context.Background(), peer, borrower.DialOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -129,7 +129,7 @@ func TestProxyModeEndToEnd(t *testing.T) {
 	up := &e2eUpstream{reset: time.Now().Add(90 * time.Minute).Truncate(time.Second)}
 	w, peer, restart := proxyWorld(t, up, noAdapters)
 	ctx := context.Background()
-	conn, err := client.Connect(ctx, peer, client.DialOptions{})
+	conn, err := borrower.Connect(ctx, peer, borrower.DialOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,8 +160,8 @@ func TestProxyModeEndToEnd(t *testing.T) {
 		t.Errorf("approval dialog doesn't mention proxy mode: %q", w.plat.lastRequest().Body)
 	}
 
-	board := client.NewStatusBoard(peer.Name, "claude")
-	px, err := client.StartAPIProxy(client.APIProxyOptions{Conn: conn, LeaseID: appr.LeaseID, Wire: apiproxy.WireAnthropic, Board: board})
+	board := borrower.NewStatusBoard(peer.Name, "claude")
+	px, err := borrower.StartLocalProxy(borrower.LocalProxyOptions{Conn: conn, LeaseID: appr.LeaseID, Wire: apiproxy.WireAnthropic, Board: board})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,15 +182,15 @@ func TestProxyModeEndToEnd(t *testing.T) {
 		t.Errorf("lease.usage = %+v", st)
 	}
 	board.ApplyLeaseStatus(st)
-	got, err := client.FetchStatus(px.Addr(), px.StatusKey(), time.Second)
-	if err != nil || !strings.HasPrefix(client.FormatStatusLine(got, time.Now()), "◈ BORROWED from lender-box · 14 tok · 5h no change/30% · lender 5h 42%") {
-		t.Errorf("status line = %q (%v)", client.FormatStatusLine(got, time.Now()), err)
+	got, err := borrower.FetchStatus(px.Addr(), px.StatusKey(), time.Second)
+	if err != nil || !strings.HasPrefix(borrower.FormatStatusLine(got, time.Now()), "◈ BORROWED from lender-box · 14 tok · 5h no change/30% · lender 5h 42%") {
+		t.Errorf("status line = %q (%v)", borrower.FormatStatusLine(got, time.Now()), err)
 	}
 
 	px.Close()
 	conn.Close()
 	// A new borrower connection must receive the same cumulative usage.
-	reconnected, err := client.Connect(ctx, peer, client.DialOptions{})
+	reconnected, err := borrower.Connect(ctx, peer, borrower.DialOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +229,7 @@ func TestProxyModeEndToEnd(t *testing.T) {
 	}
 }
 
-func assertTotals(t *testing.T, c *client.Conn, id string, n int64) protocol.LeaseStatus {
+func assertTotals(t *testing.T, c *borrower.Conn, id string, n int64) protocol.LeaseStatus {
 	t.Helper()
 	st, err := c.LeaseStatus(context.Background(), id)
 	if err != nil {
@@ -241,9 +241,9 @@ func assertTotals(t *testing.T, c *client.Conn, id string, n int64) protocol.Lea
 	return st
 }
 
-func leaseProxy(t *testing.T, c *client.Conn, id string, wire apiproxy.Wire) *client.APIProxy {
+func leaseProxy(t *testing.T, c *borrower.Conn, id string, wire apiproxy.Wire) *borrower.LocalProxy {
 	t.Helper()
-	px, err := client.StartAPIProxy(client.APIProxyOptions{Conn: c, LeaseID: id, Wire: wire})
+	px, err := borrower.StartLocalProxy(borrower.LocalProxyOptions{Conn: c, LeaseID: id, Wire: wire})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +251,7 @@ func leaseProxy(t *testing.T, c *client.Conn, id string, wire apiproxy.Wire) *cl
 	return px
 }
 
-func claudeGeneration(t *testing.T, px *client.APIProxy, want int) {
+func claudeGeneration(t *testing.T, px *borrower.LocalProxy, want int) {
 	t.Helper()
 	body := `{"model":"claude-haiku-4-5","max_tokens":5,"stream":true,"metadata":{"user_id":"{\"device_id\":\"borrower-laptop-device\",\"account_uuid\":\"\",\"session_id\":\"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\"}"},"messages":[{"role":"user","content":"say PONG"}]}`
 	req, err := http.NewRequest(http.MethodPost, px.URL()+"/v1/messages?beta=true", strings.NewReader(body))
@@ -282,7 +282,7 @@ func TestProxyUntimedReserveRestart(t *testing.T) {
 	up := &e2eUpstream{}
 	_, peer, restart := proxyWorld(t, up, noAdapters)
 	ctx := context.Background()
-	c, err := client.Connect(ctx, peer, client.DialOptions{})
+	c, err := borrower.Connect(ctx, peer, borrower.DialOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -343,7 +343,7 @@ func TestProxyPendingRestart(t *testing.T) {
 	up := &ambiguousUpstream{}
 	_, peer, restart := proxyWorld(t, up, reg)
 	ctx := context.Background()
-	c, err := client.Connect(ctx, peer, client.DialOptions{})
+	c, err := borrower.Connect(ctx, peer, borrower.DialOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +352,7 @@ func TestProxyPendingRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	send := func(c *client.Conn, want int) {
+	send := func(c *borrower.Conn, want int) {
 		t.Helper()
 		px := leaseProxy(t, c, appr.LeaseID, apiproxy.WireCodex)
 		req, err := http.NewRequest(http.MethodPost, px.URL()+"/responses", strings.NewReader(`{"model":"gpt-5","input":"hi","max_output_tokens":20}`))
@@ -371,7 +371,7 @@ func TestProxyPendingRestart(t *testing.T) {
 			t.Fatalf("status %d: %s", resp.StatusCode, data)
 		}
 	}
-	check := func(c *client.Conn) {
+	check := func(c *borrower.Conn) {
 		t.Helper()
 		st, err := c.LeaseStatus(ctx, appr.LeaseID)
 		if err != nil {
