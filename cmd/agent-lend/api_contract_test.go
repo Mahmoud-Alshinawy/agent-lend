@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"os"
@@ -9,9 +10,12 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/agent-lend/agent-lend/internal/client"
 	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/crypto"
+	"github.com/agent-lend/agent-lend/internal/protocol"
 )
 
 // T3 Code parses this output. Expected JSON is literal on purpose, so that a
@@ -253,7 +257,7 @@ func TestAPIContract_Live(t *testing.T) {
 	borrow := func() string {
 		t.Helper()
 		serve := bor.stream(t, ctx, "api", "proxy-serve", "--peer", lenderID, "--agent", "claude", "--5h", "20", "--weekly", "10", "--hours", "1")
-		serve.expect("awaiting_approval")
+		golden(t, "awaiting_approval", serve.next(), `{"type":"awaiting_approval","peer_id":"<peer>","peer_name":"friend","agent":"claude"}`, subs)
 		ev := watch.next()
 		id := str(ev["approval"].(map[string]any)["id"])
 		subs[id] = "<approval>"
@@ -263,10 +267,20 @@ func TestAPIContract_Live(t *testing.T) {
 			"approve_label":"Approve Lease"}}`, subs)
 		golden(t, "decide", lend.api(t, "approvals", "decide", "--id", id, "--approve=true"), `{"ok":true}`, nil)
 		golden(t, "resolved", watch.next(), `{"type":"resolved","id":"<approval>","outcome":"approved_once"}`, subs)
-		lease := str(serve.expect("ready")["lease"].(map[string]any)["lease_id"])
+		ready := serve.expect("ready")
+		lease := str(ready["lease"].(map[string]any)["lease_id"])
 		subs[lease] = "<lease>"
+		status := ready["status"].(map[string]any)
+		if left, _ := status["remaining_seconds"].(float64); left <= 0 || left > 3600 {
+			t.Errorf("remaining_seconds = %v", status["remaining_seconds"])
+		}
+		status["remaining_seconds"] = 0
+		golden(t, "claude ready", maskReady(t, ready), `{"type":"ready","proxy_url":"<url>","secret":"<secret>","wire":"anthropic","launch_args":[],"driver_unset_env":[],
+			"driver_env":{"ANTHROPIC_BASE_URL":"<url>","ANTHROPIC_AUTH_TOKEN":"<secret>"},
+			"lease":{"lease_id":"<lease>","peer_id":"<peer>","peer_name":"friend","agent":"claude","granted_at":"<time>","expires_at":"<time>","mode":"proxy"},
+			"status":{"lease_id":"<lease>","agent":"claude","state":"active","mode":"proxy","expires_at":"<time>","remaining_seconds":0,"weekly_cap_pct":10,"five_hour_cap_pct":20,"reserve_pct":25}}`, subs)
 		serve.send(`{"cmd":"stop"}`)
-		serve.expect("stopped")
+		golden(t, "stopped", serve.next(), `{"type":"stopped"}`, nil)
 		if c := serve.exit(); c != exitOK {
 			t.Fatalf("proxy-serve exit %d", c)
 		}
@@ -307,5 +321,198 @@ func TestAPIContract_PairResultCodes(t *testing.T) {
 		if got := pairResult(config.Peer{}, err); got["mutual_code"] != want || got["mutual_error"] != err.Error() || got["mutual"] != false {
 			t.Errorf("pairResult(%v) = %v, want code %s", err, got, want)
 		}
+	}
+}
+
+// maskReady hides the proxy address and secret wherever they appear in a ready
+// event, and the parts of the driver environment that depend on this machine.
+func maskReady(t *testing.T, ev map[string]any) map[string]any {
+	t.Helper()
+	url, _ := ev["proxy_url"].(string)
+	secret, _ := ev["secret"].(string)
+	if !regexp.MustCompile(`^http://127\.0\.0\.1:\d+$`).MatchString(url) || secret == "" {
+		t.Fatalf("ready = %v", ev)
+	}
+	raw, _ := json.Marshal(ev)
+	var out map[string]any
+	if err := json.Unmarshal([]byte(strings.NewReplacer(url, "<url>", secret, "<secret>").Replace(string(raw))), &out); err != nil {
+		t.Fatal(err)
+	}
+	// Only variables that differ from the current environment are listed.
+	env, _ := out["driver_env"].(map[string]any)
+	for k, want := range map[string]string{"NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost", "CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1"} {
+		if v, ok := env[k]; ok && v != want {
+			t.Errorf("driver_env %s = %v", k, v)
+		}
+		delete(env, k)
+	}
+	unset, ok := out["driver_unset_env"].([]any)
+	for _, k := range unset {
+		if _, isString := k.(string); !isString {
+			t.Errorf("driver_unset_env has %v", k)
+		}
+	}
+	if ok {
+		out["driver_unset_env"] = []any{}
+	}
+	return out
+}
+
+// Every field is set, so that all keys show up. The lender's status is passed
+// on as it came.
+const (
+	contractServeLease = `{"balance":{"version":1,"sequence":3,"limit":5000000000000,"confirmed":1,"calculated":2,"reserved":4,"uncertain":5},
+		"lease_id":"l1","peer_id":"p1","peer_name":"friend","agent":"codex","granted_at":"2026-01-02T03:04:05Z","expires_at":"2099-01-02T03:04:05Z",
+		"session_id":"s1","mode":"proxy","model":"m","provider":"openai","allowed_models":["m"]}`
+	contractServeStatus = `{"token_usage":{"aggregate":1,"sequence":2,"in_flight":true,"legacy":true,"requests":3,"input":4,"cached":5,"cache_write":6,"output":7,"reasoning":8,"incomplete":9,"pending":true},
+		"balance":{"version":1,"sequence":3,"limit":5000000000000,"confirmed":1,"calculated":2,"reserved":4,"uncertain":5},
+		"provider":"openai","lease_id":"l1","agent":"opencode","state":"active","expires_at":"2099-01-02T03:04:05Z","resets_at":"2098-01-02T03:04:05Z","remaining_seconds":60,"active_sessions":1,
+		"reason":"why","used_weekly_pct":1.5,"weekly_cap_pct":2.5,"used_five_hour_pct":3.5,"five_hour_cap_pct":4.5,"used_usd":0.5,"max_usd":5.5,"used_turns":1,"max_turns":2,"used_tokens":3,"max_tokens":4,
+		"five_hour_utilization":0.5,"reserve_pct":25,"mode":"proxy","five_hour_resets_at":"2097-01-02T03:04:05Z","five_hour_known":true,"weekly_known":true,"weekly_resets_at":"2096-01-02T03:04:05Z"}`
+	contractCodexArgs = `["-c","model_provider=\"agentlend_api\"",
+		"-c","model_providers.agentlend_api={name=\"agent-lend\",base_url=\"<url>\",wire_api=\"responses\",env_key=\"AGENT_LEND_PROXY_TOKEN\",requires_openai_auth=false,supports_websockets=false}",
+		"-c","cli_auth_credentials_store=\"ephemeral\"","-c","chatgpt_base_url=\"<url>\"","-c","model=\"m\"","-c","review_model=\"m\"","-c","service_tier=\"default\"",
+		"-c","web_search=\"disabled\"","-c","check_for_update_on_startup=false","-c","analytics.enabled=false","-c","feedback.enabled=false",
+		"-c","shell_environment_policy.filters={\"AGENT_LEND_PROXY_TOKEN\"=\"exclude\"}"]`
+)
+
+// scriptedLender accepts any borrower, reports contractServeStatus and refuses
+// a release that gives no reason of its own. Each connection is handed to the
+// test, which pushes events on it.
+type scriptedLender struct {
+	addr, pin string
+	conns     chan scriptedConn
+}
+
+type scriptedConn struct {
+	*protocol.ControlCodec
+	hangUp func()
+}
+
+func startScriptedLender(t *testing.T) *scriptedLender {
+	t.Helper()
+	_, _, cert, err := crypto.GenerateSelfSignedCert("lender", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin, err := crypto.SPKIFingerprintFromTLSCert(cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", crypto.NewServerTLSConfig(cert))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	l := &scriptedLender{addr: ln.Addr().String(), pin: pin, conns: make(chan scriptedConn, 4)}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer func() { _ = c.Close() }()
+				mux, err := protocol.NewServerSession(c, nil)
+				if err != nil {
+					return
+				}
+				defer func() { _ = mux.Close() }()
+				stream, _, err := protocol.AcceptTypedStream(mux)
+				if err != nil {
+					return
+				}
+				codec := protocol.NewControlCodec(stream)
+				for {
+					env, err := codec.ReadEnvelope()
+					if err != nil {
+						return
+					}
+					switch env.Type {
+					case protocol.MsgAuthRequest:
+						_ = codec.WriteMessage(protocol.MsgAuthResponse, env.ID, protocol.AuthResponse{Authenticated: true})
+					case protocol.MsgHeartbeat:
+						_ = codec.WriteMessage(protocol.MsgHeartbeatAck, env.ID, protocol.HeartbeatAck{})
+					case protocol.MsgLeaseStatus:
+						_ = codec.WriteMessage(protocol.MsgLeaseStatus, env.ID, json.RawMessage(contractServeStatus))
+						l.conns <- scriptedConn{codec, func() { _ = mux.Close() }}
+					case protocol.MsgLeaseRelease:
+						if r, _ := protocol.DecodePayload[protocol.LeaseRelease](env); r.Reason == "released by borrower" {
+							_ = codec.WriteMessage(protocol.MsgError, env.ID, protocol.ErrorMessage{Code: "no", Message: r.Reason})
+						}
+					}
+				}
+			}()
+		}
+	}()
+	return l
+}
+
+// What proxy-serve prints for everything a lender can push, and the commands
+// it reads. awaiting_approval and stopped are in TestAPIContract_Live.
+func TestAPIContract_ProxyServe(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	l := startScriptedLender(t)
+	h := newHarness(t)
+	h.write(t, h.paths.ConfigDir, "borrower.json", contractBorrower)
+	h.write(t, h.paths.ConfigDir, "peers.json", `{"version":1,"peers":[{"id":"p1","name":"friend","role":"lender","endpoints":{"lan":"`+l.addr+`"},"spki_pin":"`+l.pin+`","token":"secret","added_at":"2026-01-02T03:04:05Z","last_seen_at":"0001-01-01T00:00:00Z"}]}`)
+	h.write(t, h.paths.DataDir, "borrowed.json", `{"leases":[`+contractServeLease+`]}`)
+
+	// The fixture's times are fixed, so they are compared as they are.
+	times := map[string]string{}
+	for _, v := range regexp.MustCompile(`20\d\d-01-02T03:04:05Z`).FindAllString(contractServeLease+contractServeStatus, -1) {
+		times[v] = v
+	}
+	open := func() (*apiStream, scriptedConn) {
+		t.Helper()
+		s := h.stream(t, ctx, "api", "proxy-serve", "--resume", "l1")
+		golden(t, "codex ready", maskReady(t, s.next()), `{"type":"ready","proxy_url":"<url>","secret":"<secret>","wire":"openai",
+			"driver_env":{"AGENT_LEND_PROXY_TOKEN":"<secret>"},"driver_unset_env":[],
+			"launch_args":`+contractCodexArgs+`,"codex_launch_args":`+contractCodexArgs+`,
+			"lease":`+contractServeLease+`,"status":`+contractServeStatus+`}`, times)
+		return s, <-l.conns
+	}
+	event := func(s *apiStream, want string) {
+		t.Helper()
+		golden(t, "event", s.next(), want, times)
+	}
+
+	serve, lender := open()
+	push := func(typ protocol.MessageType, payload string) {
+		t.Helper()
+		if err := lender.WriteMessage(typ, "", json.RawMessage(payload)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	paused := strings.Replace(contractServeStatus, `"state":"active"`, `"state":"paused"`, 1)
+	push(protocol.MsgLeaseUsage, paused)
+	event(serve, `{"type":"usage","status":`+paused+`}`)
+	event(serve, `{"type":"paused","reason":"why","resets_at":"2098-01-02T03:04:05Z"}`)
+	push(protocol.MsgLeasePause, `{"lease_id":"l1","paused":false}`)
+	event(serve, `{"type":"resumed"}`)
+	push(protocol.MsgLeasePause, `{"lease_id":"l1","paused":true}`)
+	event(serve, `{"type":"paused"}`)
+	push(protocol.MsgLeaseUsage, contractServeStatus)
+	event(serve, `{"type":"usage","status":`+contractServeStatus+`}`)
+	event(serve, `{"type":"resumed"}`)
+	lender.hangUp()
+	event(serve, `{"type":"ended","reason":"lost the connection to the lender","resumable":true}`)
+	if c := serve.exit(); c != exitOK {
+		t.Errorf("exit %d after losing the lender", c)
+	}
+
+	serve, _ = open()
+	serve.send(`stop`)
+	event(serve, `{"type":"error","error":"stdin commands must be JSON objects"}`)
+	serve.send(`{"cmd":"dance"}`)
+	event(serve, `{"type":"error","error":"unknown command \"dance\""}`)
+	serve.send(`{"cmd":"release"}`)
+	event(serve, `{"type":"error","error":"release failed: release l1: released by borrower"}`)
+	serve.send(`{"cmd":"release","reason":"done"}`)
+	event(serve, `{"type":"ended","reason":"done"}`)
+	if c := serve.exit(); c != exitOK {
+		t.Errorf("exit %d after release", c)
 	}
 }
