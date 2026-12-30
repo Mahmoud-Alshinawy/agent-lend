@@ -11,9 +11,9 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
-	"github.com/agent-lend/agent-lend/internal/crypto"
 	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/trust"
 )
 
 func cmdPair(ctx context.Context, a *app, args []string) error {
@@ -87,8 +87,8 @@ func cmdJoin(ctx context.Context, a *app, args []string) error {
 		return usageError{err.Error()}
 	}
 	if *pin != "" {
-		want, err1 := crypto.NormalizeSPKIFingerprint(payload.Pin)
-		got, err2 := crypto.NormalizeSPKIFingerprint(*pin)
+		want, err1 := trust.NormalizeSPKIFingerprint(payload.Pin)
+		got, err2 := trust.NormalizeSPKIFingerprint(*pin)
 		if err1 != nil || err2 != nil || want != got {
 			return usagef("--pin does not match the certificate pin in the invite; ask the lender for a new invite")
 		}

@@ -10,15 +10,15 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/config"
-	"github.com/agent-lend/agent-lend/internal/crypto"
 	"github.com/agent-lend/agent-lend/internal/platform"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/trust"
 	"github.com/hashicorp/yamux"
 )
 
 func dialTestClient(t *testing.T, addr, spkiPin string) (*yamux.Session, *protocol.ControlCodec) {
 	t.Helper()
-	tlsCfg, err := crypto.NewClientTLSConfig(spkiPin)
+	tlsCfg, err := trust.NewClientTLSConfig(spkiPin)
 	if err != nil {
 		t.Fatalf("NewClientTLSConfig: %v", err)
 	}

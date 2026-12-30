@@ -18,9 +18,9 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
 	"github.com/agent-lend/agent-lend/internal/config"
-	"github.com/agent-lend/agent-lend/internal/crypto"
 	"github.com/agent-lend/agent-lend/internal/platform"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/trust"
 )
 
 const (
@@ -34,7 +34,7 @@ type DaemonOptions struct {
 	Config           config.LenderConfig
 	Paths            config.Paths
 	Platform         platform.Platform
-	Pairing          *crypto.PairingManager
+	Pairing          *trust.PairingManager
 	Peers            *config.PeerStore
 	TLSConfig        *tls.Config
 	LauncherOpts     []LauncherOption
@@ -62,7 +62,7 @@ type Daemon struct {
 	cfg              config.LenderConfig
 	paths            config.Paths
 	plat             platform.Platform
-	pairing          *crypto.PairingManager
+	pairing          *trust.PairingManager
 	tlsConfig        *tls.Config
 	spkiPin          string
 	quota            *QuotaEngine
@@ -161,7 +161,7 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 
 	pairing := opts.Pairing
 	if pairing == nil {
-		pairing = crypto.NewPairingManager()
+		pairing = trust.NewPairingManager()
 	}
 
 	peers := opts.Peers
@@ -180,14 +180,14 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 	tlsCfg := opts.TLSConfig
 	var spkiPin string
 	if tlsCfg == nil {
-		cert, pin, err := crypto.LoadOrGenerateCert(paths.CertPath(), paths.KeyPath(), cfg.DisplayName)
+		cert, pin, err := trust.LoadOrGenerateCert(paths.CertPath(), paths.KeyPath(), cfg.DisplayName)
 		if err != nil {
 			return nil, fmt.Errorf("load or generate TLS cert: %w", err)
 		}
-		tlsCfg = crypto.NewServerTLSConfig(cert)
+		tlsCfg = trust.NewServerTLSConfig(cert)
 		spkiPin = pin
 	} else if len(tlsCfg.Certificates) > 0 {
-		spkiPin, _ = crypto.SPKIFingerprintFromTLSCert(tlsCfg.Certificates[0])
+		spkiPin, _ = trust.SPKIFingerprintFromTLSCert(tlsCfg.Certificates[0])
 	}
 
 	hsTimeout := opts.HandshakeTimeout
@@ -947,7 +947,7 @@ func (d *Daemon) verifyPeerToken(req protocol.AuthRequest) (config.Peer, bool) {
 		if p.Revoked || p.Role != config.RoleBorrower || p.TokenHash == "" {
 			continue
 		}
-		if crypto.VerifyToken(req.Token, p.TokenHash) {
+		if trust.VerifyToken(req.Token, p.TokenHash) {
 			if req.PeerID != "" && req.PeerID != p.ID {
 				return config.Peer{}, false
 			}
@@ -958,7 +958,7 @@ func (d *Daemon) verifyPeerToken(req protocol.AuthRequest) (config.Peer, bool) {
 }
 
 func (d *Daemon) addPairedPeer(name, spki string, endpoints protocol.EndpointInfo) (peer config.Peer, plaintextToken string, err error) {
-	token, hash, err := crypto.GenerateToken()
+	token, hash, err := trust.GenerateToken()
 	if err != nil {
 		return config.Peer{}, "", err
 	}

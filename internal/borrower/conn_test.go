@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/crypto"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/trust"
 )
 
 // fakeLender answers heartbeats and rejects lease releases over the real
@@ -32,15 +32,15 @@ func startFakeLender(t *testing.T) *fakeLender {
 
 func startFakeLenderWithAgents(t *testing.T, agents *protocol.AgentsListResponse) *fakeLender {
 	t.Helper()
-	_, _, cert, err := crypto.GenerateSelfSignedCert("fake-lender", time.Hour)
+	_, _, cert, err := trust.GenerateSelfSignedCert("fake-lender", time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pin, err := crypto.SPKIFingerprintFromTLSCert(cert)
+	pin, err := trust.SPKIFingerprintFromTLSCert(cert)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", crypto.NewServerTLSConfig(cert))
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", trust.NewServerTLSConfig(cert))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,11 +222,11 @@ func TestDialErrorsStayDistinct(t *testing.T) {
 	t.Parallel()
 	_, err := Dial(t.Context(), Endpoints{LAN: "lan:1", Tailscale: "tail:2", SPKIPin: "sha256:" + strings.Repeat("a", 64)}, DialOptions{NetDialer: func(_ context.Context, _, addr string) (net.Conn, error) {
 		if addr == "lan:1" {
-			return nil, crypto.ErrSPKIMismatch
+			return nil, trust.ErrSPKIMismatch
 		}
 		return nil, errors.New("DNS failed")
 	}})
-	if !errors.Is(err, crypto.ErrSPKIMismatch) || !strings.Contains(err.Error(), " | tail:2: DNS failed") || !strings.Contains(err.Error(), "--peer") {
+	if !errors.Is(err, trust.ErrSPKIMismatch) || !strings.Contains(err.Error(), " | tail:2: DNS failed") || !strings.Contains(err.Error(), "--peer") {
 		t.Fatal(err)
 	}
 }

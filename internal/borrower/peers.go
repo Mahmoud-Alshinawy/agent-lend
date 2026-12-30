@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/config"
-	"github.com/agent-lend/agent-lend/internal/crypto"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/trust"
 )
 
 // handshakeTimeout bounds the pair or auth exchange after connecting.
@@ -35,7 +35,7 @@ func Join(ctx context.Context, ep Endpoints, code, myName, alias string, opts Di
 // reverseErr says why that half failed: ErrUnsupported for a lender that
 // predates it. It is nil when reverse is nil or was redeemed.
 func JoinMutual(ctx context.Context, ep Endpoints, code, myName, alias string, reverse *protocol.ReverseInvite, opts DialOptions) (peer config.Peer, reverseErr, err error) {
-	pin, err := crypto.NormalizeSPKIFingerprint(ep.SPKIPin)
+	pin, err := trust.NormalizeSPKIFingerprint(ep.SPKIPin)
 	if err != nil {
 		return config.Peer{}, nil, err
 	}

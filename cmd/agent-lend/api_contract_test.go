@@ -14,8 +14,8 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
-	"github.com/agent-lend/agent-lend/internal/crypto"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/trust"
 )
 
 // T3 Code parses this output. Expected JSON is literal on purpose, so that a
@@ -391,15 +391,15 @@ type scriptedConn struct {
 
 func startScriptedLender(t *testing.T) *scriptedLender {
 	t.Helper()
-	_, _, cert, err := crypto.GenerateSelfSignedCert("lender", time.Hour)
+	_, _, cert, err := trust.GenerateSelfSignedCert("lender", time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pin, err := crypto.SPKIFingerprintFromTLSCert(cert)
+	pin, err := trust.SPKIFingerprintFromTLSCert(cert)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", crypto.NewServerTLSConfig(cert))
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", trust.NewServerTLSConfig(cert))
 	if err != nil {
 		t.Fatal(err)
 	}

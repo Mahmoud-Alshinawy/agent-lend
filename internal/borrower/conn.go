@@ -16,8 +16,8 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/config"
-	"github.com/agent-lend/agent-lend/internal/crypto"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/trust"
 	"github.com/hashicorp/yamux"
 )
 
@@ -80,7 +80,7 @@ type Conn struct {
 // short timeout, then Tailscale, unless PreferTailscale reverses the order.
 // Each endpoint must present the pinned SPKI.
 func Dial(ctx context.Context, ep Endpoints, opts DialOptions) (*Conn, error) {
-	tlsCfg, err := crypto.NewClientTLSConfig(ep.SPKIPin)
+	tlsCfg, err := trust.NewClientTLSConfig(ep.SPKIPin)
 	if err != nil {
 		return nil, err
 	}
@@ -127,10 +127,10 @@ func Dial(ctx context.Context, ep Endpoints, opts DialOptions) (*Conn, error) {
 		}
 	}
 	hint := "check the lender address, daemon and firewall with agent-lend doctor"
-	if errors.Is(failures, crypto.ErrSPKIMismatch) {
+	if errors.Is(failures, trust.ErrSPKIMismatch) {
 		hint = "identity check failed; verify the lender and address with agent-lend peers and select the correct --peer"
 	}
-	if errors.Is(failures, crypto.ErrSPKIMismatch) {
+	if errors.Is(failures, trust.ErrSPKIMismatch) {
 		return nil, fmt.Errorf("could not reach lender: %w (%s)", failures, hint)
 	}
 	return nil, fmt.Errorf("%w: %w (%s)", ErrLenderUnreachable, failures, hint)

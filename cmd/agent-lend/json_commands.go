@@ -20,10 +20,10 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
-	"github.com/agent-lend/agent-lend/internal/crypto"
 	"github.com/agent-lend/agent-lend/internal/daemon"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/trust"
 )
 
 // `agent-lend api` is the machine-readable bridge for apps (such as T3 Code)
@@ -430,8 +430,8 @@ func apiJoin(ctx context.Context, a *app, stdin io.Reader, args []string) error 
 			return usageError{err.Error()}
 		}
 		if *pin != "" {
-			want, err1 := crypto.NormalizeSPKIFingerprint(payload.Pin)
-			got, err2 := crypto.NormalizeSPKIFingerprint(*pin)
+			want, err1 := trust.NormalizeSPKIFingerprint(payload.Pin)
+			got, err2 := trust.NormalizeSPKIFingerprint(*pin)
 			if err1 != nil || err2 != nil || want != got {
 				return usagef("--pin does not match the certificate pin in the invite")
 			}
@@ -742,7 +742,7 @@ func apiInit(a *app, args []string) error {
 	if err := config.SaveBorrowerConfig(paths.BorrowerConfigPath(), bcfg); err != nil {
 		return err
 	}
-	if _, _, err := crypto.LoadOrGenerateCert(paths.CertPath(), paths.KeyPath(), display); err != nil {
+	if _, _, err := trust.LoadOrGenerateCert(paths.CertPath(), paths.KeyPath(), display); err != nil {
 		return fmt.Errorf("create lender certificate: %w", err)
 	}
 	return writeJSON(a.out, map[string]any{"initialized": true, "lender_config": lcfg, "borrower_config": bcfg})

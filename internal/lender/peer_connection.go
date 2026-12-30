@@ -14,8 +14,8 @@ import (
 	"github.com/agent-lend/agent-lend/internal/adapters"
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
-	"github.com/agent-lend/agent-lend/internal/crypto"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/trust"
 	"github.com/hashicorp/yamux"
 )
 
@@ -246,7 +246,7 @@ const reversePairBudget = 15 * time.Second
 // machine now has that friend as a working lender. The error is shown on the
 // friend's machine; failing only costs the reverse direction.
 func (d *Daemon) pairBack(inv protocol.ReverseInvite) error {
-	pin, err := crypto.NormalizeSPKIFingerprint(inv.SPKIPin)
+	pin, err := trust.NormalizeSPKIFingerprint(inv.SPKIPin)
 	if err != nil || strings.TrimSpace(inv.Code) == "" || (inv.LAN == "" && inv.Tailscale == "") {
 		return errors.New("the invite back was incomplete")
 	}
