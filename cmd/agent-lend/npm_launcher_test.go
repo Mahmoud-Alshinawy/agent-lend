@@ -67,8 +67,9 @@ func launcherStatus(t *testing.T, err error) int {
 	return exit.ExitCode()
 }
 
+// The launcher tests are not parallel: a process being started briefly holds this one's open ports,
+// which other tests check are free.
 func TestNPMLauncher_ExitStatus(t *testing.T) {
-	t.Parallel()
 	for _, tt := range []struct {
 		name, platform, script string
 		want                   int
@@ -93,7 +94,6 @@ func TestNPMLauncher_ExitStatus(t *testing.T) {
 // Ctrl+C reaches both processes. The launcher must wait for the program, which
 // may treat it as an ordinary key, and then report the program's own status.
 func TestNPMLauncher_Signals(t *testing.T) {
-	t.Parallel()
 	for _, tt := range []struct {
 		name   string
 		sig    syscall.Signal

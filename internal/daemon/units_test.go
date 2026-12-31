@@ -12,7 +12,8 @@ import (
 )
 
 func TestSystemdExecPath(t *testing.T) {
-	t.Parallel()
+	// Not parallel: a process being started briefly holds this one's open ports,
+	// which other tests check are free.
 	tests := []struct{ name, in, want string }{
 		{"plain", "/usr/bin/agent-lend", `"/usr/bin/agent-lend"`},
 		{"space", "/opt/My Apps/agent-lend", `"/opt/My Apps/agent-lend"`},
