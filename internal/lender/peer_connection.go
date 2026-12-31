@@ -474,11 +474,7 @@ func (pc *peerConn) acceptDataStreams() {
 				_ = stream.Close()
 				continue
 			}
-			pc.daemon.wg.Add(1)
-			go func(st net.Conn, leaseID string) {
-				defer pc.daemon.wg.Done()
-				pc.daemon.proxy.handleStream(pc, st, leaseID)
-			}(stream, hdr.SessionID)
+			pc.daemon.proxy.startStream(pc, stream, hdr.SessionID)
 		case protocol.StreamChat:
 			_ = stream.SetWriteDeadline(time.Now().Add(time.Second))
 			_ = protocol.NewControlCodec(stream).WriteMessage(protocol.MsgError, "", chatRemovedError(""))

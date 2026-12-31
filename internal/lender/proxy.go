@@ -16,21 +16,34 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 // Proxy-mode timeouts.
 const (
-	proxyRequestReadTimeout = 60 * time.Second
-	proxyHeaderTimeout      = 5 * time.Minute
-	proxyIdleTimeout        = 5 * time.Minute
-	proxyWriteTimeout       = 60 * time.Second
-	proxySlotWait           = 30 * time.Second
-	proxyCredsTimeout       = 35 * time.Second
-	proxyUsagePushInterval  = time.Second
-	// proxyMaxHandlers caps StreamAPI handlers across all leases.
+	proxyRequestHeaderTimeout = 30 * time.Second
+	proxyRequestReadTimeout   = 60 * time.Second
+	proxyHeaderTimeout        = 5 * time.Minute
+	proxyIdleTimeout          = 5 * time.Minute
+	proxyWriteTimeout         = 60 * time.Second
+	proxySlotWait             = 30 * time.Second
+	proxyCredsTimeout         = 35 * time.Second
+	proxyUsagePushInterval    = time.Second
+	// proxyMaxHandlers caps StreamAPI handlers across all leases. Only a
+	// request for a live lease counts.
 	proxyMaxHandlers = 64
+	// proxyMaxPeerStreams caps one peer's StreamAPI streams in any phase. It
+	// fits four leases at proxypolicy.MaxQueued and leaves half the handlers
+	// to other peers.
+	proxyMaxPeerStreams = proxyMaxHandlers / 2
+	// proxyMaxRequestHeader caps a request line and headers. Agent CLIs send
+	// a few KiB.
+	proxyMaxRequestHeader = 256 << 10
+	proxyRequestBuffer    = 64 << 10
+	// proxyBusyWriteTimeout is short because the peer's accept loop waits.
+	proxyBusyWriteTimeout = 5 * time.Second
 )
 
 // apiProxy serves StreamAPI streams: one HTTP request each, forwarded to the
@@ -56,6 +69,7 @@ type apiProxy struct {
 
 	mu             sync.Mutex
 	leases         map[string]*proxyLease
+	peerStreams    map[string]int
 	lastCodexRead  time.Time
 	liveProbes     bool
 	claudeUsageURL string
@@ -111,6 +125,7 @@ func newAPIProxy(d *Server, rt http.RoundTripper) *apiProxy {
 		slotWait:       proxySlotWait,
 		idleLimit:      proxyIdleTimeout,
 		leases:         map[string]*proxyLease{},
+		peerStreams:    map[string]int{},
 		handlers:       make(chan struct{}, proxyMaxHandlers),
 		goSlot:         make(chan struct{}, 1),
 		liveProbes:     live,
@@ -210,34 +225,94 @@ func (r refusal) write(w io.Writer, wire proxypolicy.Wire) {
 	_, _ = w.Write(b.Bytes())
 }
 
-// handleStream serves one StreamAPI stream for leaseID.
-func (p *apiProxy) handleStream(pc *peerConn, stream net.Conn, leaseID string) {
-	peer := pc.peer
+// startStream serves a peer's StreamAPI stream in the background. A peer at
+// its limit is refused right here, without a goroutine, so opening streams
+// can't pile them up: only that peer's own accept loop waits for the write.
+func (p *apiProxy) startStream(pc *peerConn, stream net.Conn, leaseID string) {
+	id := pc.peer.ID
+	p.mu.Lock()
+	busy := p.peerStreams[id] >= proxyMaxPeerStreams
+	if !busy {
+		p.peerStreams[id]++
+	}
+	p.mu.Unlock()
+	if busy {
+		_ = stream.SetWriteDeadline(time.Now().Add(proxyBusyWriteTimeout))
+		refusal{status: http.StatusServiceUnavailable, kind: proxypolicy.RefusalBusy, message: fmt.Sprintf("agent-lend: too many requests open at once (at most %d); try again", proxyMaxPeerStreams)}.write(stream, proxypolicy.WireAnthropic)
+		_ = stream.Close()
+		return
+	}
+	p.d.wg.Add(1)
+	go func() {
+		defer p.d.wg.Done()
+		defer func() {
+			p.mu.Lock()
+			if p.peerStreams[id]--; p.peerStreams[id] == 0 {
+				delete(p.peerStreams, id)
+			}
+			p.mu.Unlock()
+		}()
+		p.serveStream(pc.peer, stream, leaseID)
+	}()
+}
+
+var errRequestHeader = errors.New("request headers are too large")
+
+// headerLimiter bounds what is read until the headers are parsed. left < 0
+// means no limit, for the body.
+type headerLimiter struct {
+	r    io.Reader
+	left int
+}
+
+func (l *headerLimiter) Read(b []byte) (int, error) {
+	if l.left < 0 {
+		return l.r.Read(b)
+	}
+	if l.left == 0 {
+		return 0, errRequestHeader
+	}
+	n, err := l.r.Read(b[:min(len(b), l.left)])
+	l.left -= n
+	return n, err
+}
+
+// readRequest reads the request line and headers within a size and time
+// limit. The body has its own limits, applied once the lease is known.
+func readRequest(stream net.Conn) (*http.Request, error) {
+	_ = stream.SetReadDeadline(time.Now().Add(proxyRequestHeaderTimeout))
+	// The buffer may read ahead into the body.
+	lim := &headerLimiter{r: stream, left: proxyMaxRequestHeader + proxyRequestBuffer}
+	req, err := http.ReadRequest(bufio.NewReaderSize(lim, proxyRequestBuffer))
+	if lim.left == 0 && err != nil {
+		return nil, errRequestHeader
+	}
+	lim.left = -1
+	_ = stream.SetReadDeadline(time.Now().Add(proxyRequestReadTimeout))
+	return req, err
+}
+
+func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID string) {
 	defer func() { _ = stream.Close() }()
 	start := time.Now()
 	wire := proxypolicy.WireAnthropic
 	logLine := func(method, path string, status int, n int64, model string) {
 		p.d.logf("proxy: peer=%s lease=%s %s %s -> %d %dB %s model=%q", peer.Name, leaseID, method, path, status, n, time.Since(start).Round(time.Millisecond), model)
 	}
-	select {
-	case p.handlers <- struct{}{}:
-		defer func() { <-p.handlers }()
-	default:
-		_ = stream.SetWriteDeadline(time.Now().Add(proxyWriteTimeout))
-		refusal{status: http.StatusServiceUnavailable, kind: proxypolicy.RefusalBusy, message: "agent-lend: the lender is handling too many requests; try again"}.write(stream, wire)
-		logLine("-", "-", http.StatusServiceUnavailable, 0, "")
-		return
-	}
-
-	_ = stream.SetReadDeadline(time.Now().Add(proxyRequestReadTimeout))
-	req, err := http.ReadRequest(bufio.NewReaderSize(stream, 64<<10))
+	req, err := readRequest(stream)
 	if err != nil {
-		refusal{status: http.StatusBadRequest, kind: proxypolicy.RefusalForbidden, message: "agent-lend: malformed request"}.write(stream, wire)
-		logLine("-", "-", http.StatusBadRequest, 0, "")
+		r := refusal{status: http.StatusBadRequest, kind: proxypolicy.RefusalForbidden, message: "agent-lend: malformed request"}
+		if errors.Is(err, errRequestHeader) {
+			r.status, r.message = http.StatusRequestHeaderFieldsTooLarge, "agent-lend: "+err.Error()
+		}
+		_ = stream.SetWriteDeadline(time.Now().Add(proxyWriteTimeout))
+		r.write(stream, wire)
+		logLine("-", "-", r.status, 0, "")
 		return
 	}
 	method, path := req.Method, req.URL.Path
 	refuse := func(r refusal) {
+		_ = stream.SetWriteDeadline(time.Now().Add(proxyWriteTimeout))
 		r.write(stream, wire)
 		logLine(method, path, r.status, 0, "")
 	}
@@ -263,6 +338,15 @@ func (p *apiProxy) handleStream(pc *peerConn, stream net.Conn, leaseID string) {
 	}
 	if rec.IsTerminal() {
 		refuse(refusal{status: http.StatusForbidden, kind: proxypolicy.RefusalEnded, message: "agent-lend: this is not an active proxy lease of yours"})
+		return
+	}
+	// Shared slots are only for live leases: a peer without one must not be
+	// able to hold them.
+	select {
+	case p.handlers <- struct{}{}:
+		defer func() { <-p.handlers }()
+	default:
+		refuse(refusal{status: http.StatusServiceUnavailable, kind: proxypolicy.RefusalBusy, message: "agent-lend: the lender is handling too many requests; try again"})
 		return
 	}
 	// Admit before reading the body, so one lease can't fill the lender's
@@ -334,11 +418,11 @@ func (p *apiProxy) handleStream(pc *peerConn, stream net.Conn, leaseID string) {
 			refuse(refusal{status: http.StatusForbidden, kind: proxypolicy.RefusalModel, message: fmt.Sprintf("agent-lend: the lender doesn't allow model %q (allowed: %s)", truncateUTF8(model, 80), strings.Join(p.d.cfg.AllowedModels, ", "))})
 			return
 		}
+		if rec.Agent == openCodeGo && rec.Model != "" && model != rec.Model {
+			refuse(refusal{status: http.StatusForbidden, kind: proxypolicy.RefusalModel, message: "this OpenCode Go lease only allows " + rec.Model})
+			return
+		}
 		if rec.Agent == openCodeGo {
-			if rec.Model != "" && model != rec.Model {
-				refuse(refusal{status: http.StatusForbidden, kind: proxypolicy.RefusalModel, message: "this OpenCode Go lease only allows " + rec.Model})
-				return
-			}
 			body, err = prepareOpenCodeGoStream(rt.Path, body)
 			if err != nil {
 				refuse(refusal{status: http.StatusBadRequest, kind: proxypolicy.RefusalModel, message: err.Error()})
