@@ -522,9 +522,9 @@ func apiPeerTrust(a *app, args []string) error {
 	fs := a.flags("api peer trust", "")
 	id := fs.String("peer", "", "borrower peer ID")
 	enabled := fs.Bool("enabled", true, "false removes the auto-approve rule")
-	maxHours := fs.Float64("max-hours", 0, "maximum lease hours (0 = no cap)")
-	max5h := fs.Float64("max-5h", 0, "maximum 5-hour quota % (0 = no cap)")
-	maxWeekly := fs.Float64("max-weekly", 0, "maximum weekly quota % (0 = no cap)")
+	maxHours := fs.Float64("max-hours", 0, "maximum hours left on all auto-approved leases together (0 = no cap)")
+	max5h := fs.Float64("max-5h", 0, "maximum 5-hour quota % per agent for all auto-approved leases together (0 = no cap)")
+	maxWeekly := fs.Float64("max-weekly", 0, "maximum weekly quota % per agent for all auto-approved leases together (0 = no cap)")
 	maxUSD := fs.Float64("max-usd", 0, "maximum USD budget (0 = no cap)")
 	maxTurns := fs.Int64("max-turns", 0, "maximum turns (0 = no cap)")
 	var agents listFlag

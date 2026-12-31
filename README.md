@@ -197,8 +197,25 @@ An Antigravity subscription can’t be lent. It was only available in chat mode,
 | Print one dashboard snapshot | `agent-lend watch --once` |
 | End a specific lease | `agent-lend stop <lease-id>` |
 | Review paired machines | `agent-lend peers list` |
+| Let a borrower have small leases without asking you | `agent-lend peers trust` |
 | Request fresh approval | `agent-lend use --new` |
 | Review available flags | `agent-lend use --help` |
+
+### Trust a borrower
+
+`agent-lend peers trust` lets one borrower have leases without asking you, up to limits you set:
+
+```sh
+agent-lend peers trust <name> --hours 2 --5h 10 --weekly 5
+```
+
+The limits cover **everything that borrower gets automatically**, not each request:
+
+- A running lease counts with its full cap, because the borrower can still use all of it. Percentages are counted separately for each agent. Hours are the time left on all its running automatic leases together.
+- An ended lease counts with the quota it really used, until that five-hour or weekly window resets. Counting nothing would let a borrower end and renew leases to use the limit again and again. Counting the full cap would block a borrower who reconnects after using very little. If some usage could not be measured, the full cap counts.
+- A renewal after partial use gets what is left of the limit, so its cap can be lower than requested. Once the limit is used up, or a request goes over it, you get the normal approval dialog.
+
+Leases you approve yourself don’t count. Metered and OpenCode Go requests always ask. A limit of 0 means no limit. `agent-lend peers untrust` turns this off.
 
 ### Run one prompt
 
@@ -318,6 +335,9 @@ Yes. In `agent-lend watch`, select the lease and press **r**. This stops new req
 | “Awaiting fresh usage” | The last reading expired or the provider hasn’t sent one yet. The first fresh reading sets the baseline. |
 | “Billed to paid usage credits” | The lender’s Claude plan doesn’t include that model. Choose another one. Claude fast mode and extra-cost 1M context are turned off on borrowed plans, and requests run at standard speed and context. |
 | “The lender doesn’t allow model …, which this request also names” | A tool such as Claude Code’s advisor uses a model outside `allowed_models`. Turn the tool off, or choose an allowed model for it. |
+| “The lender just declined a request from you” | After a decline, new requests from that borrower are refused for 30 seconds. |
+| “Too many requests waiting” | A borrower can have two requests waiting for an answer, and a lender six in all. Answer or cancel the open ones first. |
+| “Too many connections from this device” | One borrower can hold 32 connections. Close some agents and try again. |
 | No approval dialog | Check that the lender is signed in to a desktop session and notifications are available. |
 | Can’t install a service from a temporary path | Run `npm install -g agent-lend`, then `agent-lend init`. |
 

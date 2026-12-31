@@ -17,7 +17,7 @@ These are the words the code, CLI and docs use. [ARCHITECTURE.md](ARCHITECTURE.m
 - **Mutual pairing**: pairing in both directions from one invite, so each computer can borrow from the other.
 - **Pair back**: the second half of a mutual pairing, where the lender uses the borrower's reverse invite to pair with it.
 - **SPKI pin**: the SHA-256 fingerprint of a lender's public key, which the borrower checks on every connection.
-- **Trusted peer**: a borrower whose percentage-limited requests the lender may approve automatically, set per borrower.
+- **Trusted peer**: a borrower whose percentage-limited requests the lender may approve automatically, set per borrower. The limits cover all its automatic leases together.
 
 ## Leases and limits
 

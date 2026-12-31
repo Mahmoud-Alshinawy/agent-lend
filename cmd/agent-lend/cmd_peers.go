@@ -46,7 +46,7 @@ func printPeersHelp(a *app) {
 Subcommands:
   list                  Show all paired lenders and borrowers (default)
   remove [name|id]      Unpair a friend both ways, or one entry by ID (aliases: unpair, kick)
-  trust [name]          Auto-approve lease requests from a trusted borrower
+  trust [name]          Auto-approve a borrower's leases, up to limits on all of them together
   untrust [name]        Require popup approval again for a borrower`)
 }
 
@@ -265,9 +265,9 @@ func revokeBorrower(ctx context.Context, paths config.Paths, target config.Peer,
 
 func cmdPeersTrust(a *app, args []string) error {
 	fs := a.flags("peers trust", "[name]")
-	maxHours := fs.Float64("hours", 0, "maximum lease hours to auto-approve (0 = no cap)")
-	max5h := fs.Float64("5h", 0, "maximum 5-hour quota % to auto-approve (0 = no cap)")
-	maxWeekly := fs.Float64("weekly", 0, "maximum weekly quota % to auto-approve (0 = no cap)")
+	maxHours := fs.Float64("hours", 0, "maximum hours left on all auto-approved leases together (0 = no cap)")
+	max5h := fs.Float64("5h", 0, "maximum 5-hour quota % per agent for all auto-approved leases together; ended ones count what they used until the window resets (0 = no cap)")
+	maxWeekly := fs.Float64("weekly", 0, "maximum weekly quota % per agent, counted like --5h (0 = no cap)")
 	maxUSD := fs.Float64("usd", 0, "maximum USD budget to auto-approve (0 = no cap)")
 	var agents listFlag
 	fs.Var(&agents, "agents", "comma-separated allowed agents (default: any)")

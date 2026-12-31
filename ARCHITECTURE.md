@@ -48,6 +48,8 @@ The borrower dials the lender over TLS 1.3 and checks the lender's pinned key (`
 | API | one proxied HTTP request, tied to a lease |
 | chat, MCP | nothing now; the lender refuses these streams from older borrowers |
 
+The lender limits what one host or friend can hold. Before login, connections are limited per source address (`login_slots.go`). After it, connections, open streams and requests in progress are limited per friend (`peer_limits.go`).
+
 ## A borrowed request
 
 The code calls this proxy mode. It is the only lease mode left.
@@ -106,7 +108,7 @@ stateDiagram-v2
 "Ended" is drawn as one state here. In the code it is `released`, `revoked` or `expired`.
 
 - **Request**: `lease_request.go` limits the duration and checks the agent's login, quota and policy. It refuses chat requests, and any limit it can't enforce, before asking the lender.
-- **Approval**: some percentage-limited requests can be approved automatically. Otherwise the lender is asked, in an app watching for approvals or in a native dialog. Spend-limited and OpenCode Go requests always ask.
+- **Approval**: some percentage-limited requests can be approved automatically. `quota_trust.go` checks the trust limits against the borrower's other automatic leases and grants under one lock. Otherwise the lender is asked, in an app watching for approvals or in a native dialog. Spend-limited and OpenCode Go requests always ask. Text from the borrower is cleaned before it is shown, and `peer_limits.go` limits how many requests can wait.
 - **Pause**: the lease pauses when the lender's five-hour use reaches the reserve, or when the lease reaches its own five-hour cap.
 - **End**: weekly, token, spend and time limits end the lease. So does a weekly reset, unless rollover was allowed.
 - **Cleanup**: running requests are cut and the borrower is told.
