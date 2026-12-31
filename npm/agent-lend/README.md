@@ -4,7 +4,7 @@ Hit your limit halfway through a project? Borrow some of a friend’s unused quo
 
 The **borrower** requests a temporary session called a **lease**. The **lender** approves the budget and duration while keeping their login or API key private.
 
-**Native subscription borrowing currently supports only Claude Code, Codex and OpenCode Go.** Antigravity uses a Gemini API key in native mode. Its experimental `--chat` mode runs on the lender.
+**Native subscription borrowing currently supports only Claude Code, Codex and OpenCode Go.** Antigravity uses a Gemini API key.
 
 ## Install on both devices
 
@@ -29,6 +29,6 @@ Use the same local network or connect both devices to the same [Tailscale](https
 2. In your project folder, run `agent-lend use` and choose an agent and budget.
 3. Once the lender approves, work in your CLI. Run `agent-lend stop` to end the lease.
 
-In native mode, your files and terminal stay local. The lender’s dashboard shows usage statistics. Requests pass through the lender and can include code and chat history, so pair only with a device you trust.
+Your coding CLI runs on your machine. Its requests pass through the lender and can include code and conversation history. The replies pass through the lender too, so a dishonest lender could make your CLI read files or do anything it allows without asking. Pair only with someone you trust.
 
 [Setup and screenshots](https://github.com/Mahmoud-Alshinawy/agent-lend#quick-start) · [Responsible use](https://github.com/Mahmoud-Alshinawy/agent-lend#responsible-use) · [Troubleshooting](https://github.com/Mahmoud-Alshinawy/agent-lend#troubleshooting)

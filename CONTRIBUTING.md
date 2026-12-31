@@ -89,19 +89,13 @@ go test ./internal/lender -run TestName -v
 
 The release workflow runs these checks when a version tag is pushed. The whole suite also runs on Windows for every push and pull request. It does not run on Linux there, so your local results matter.
 
-Tests against real agent CLIs are off by default. They use your logins, and may use quota:
-
-```sh
-AGENT_LEND_AGENT_TESTS=1 go test -run Live -v ./internal/adapters/
-```
-
 Tests must pass on both Linux and Windows.
 
 ## Name files
 
 - Name a file after what it does, not when or why it was added.
 - In `cmd/agent-lend`, use `cmd_*.go` for commands people type, `json_*.go` for `agent-lend api`, and `borrow_*.go` for the steps of borrowing.
-- In `internal/lender`, use the prefixes `proxy_`, `quota_`, `chat_` and `helper_ipc` for those areas.
+- In `internal/lender`, use the prefixes `proxy_` and `quota_` for those areas.
 - In `internal/borrower`, use `launch_*.go` for starting an agent.
 - Write `antigravity` in file names. Keep `agy` for the ID, the binary and names that already use it.
 - Use `_unix.go`, `_windows.go` and `_other.go` for code that depends on the OS.
@@ -111,7 +105,7 @@ Use the glossary's words in names. In particular, `api` means the JSON commands 
 
 ## Add an agent
 
-There is no single place to register an agent. Decide first whether it supports chat mode, proxy mode or both, and how its use is limited. Then search for an existing agent to see every place that names one:
+There is no single place to register an agent. Decide first how its use is limited. The agent must run on the borrower's computer: never let a borrower's request start a process on the lender. Then search for an existing agent to see every place that names one:
 
 ```sh
 grep -rnE '"(codex|agy)"' cmd internal --include='*.go'
@@ -121,25 +115,15 @@ For every agent:
 
 1. **Names**: `cmd/agent-lend/agent_names.go`, and any alias in `internal/config/peers.go` and `internal/borrower/peers.go`.
 2. **Binary setting**: `internal/config/config.go`.
-3. **What the lender offers**: `internal/lender/agent_catalog.go`, including modes, sign-in command and usage summary.
+3. **What the lender offers**: `internal/lender/agent_catalog.go`, including the sign-in command and usage summary.
 4. **Lease checks**: `internal/lender/lease_request.go`.
-5. **CLI**: `cmd_session.go`, `agent_menu.go`, `borrow_source.go`, `picker.go` and `cmd_history.go` in `cmd/agent-lend`.
-
-For chat mode:
-
-6. **Adapter**: implement `Adapter` in `internal/adapters`, and add it to both `DefaultRegistry` and `buildAdapterRegistry` in `internal/lender/chat_adapter_turn.go`. Return true from `Experimental()` if you cannot prove that its local tools are locked down.
-
-For proxy mode:
-
+5. **CLI**: `borrow_proxy.go` (including `promptArgs`), `json_proxy_serve.go`, `agent_menu.go`, `borrow_source.go`, `picker.go` and `cmd_history.go` in `cmd/agent-lend`.
+6. **Adapter**: implement `Adapter` in `internal/adapters`, and add it to `buildAdapterRegistry` in `internal/lender/agent_catalog.go`.
 7. **Provider rules**: routes in `internal/proxypolicy/spec.go` and usage parsing in `usage.go`.
 8. **Lender**: `upstreamFor` in `internal/lender/proxy.go`, and the login in `credentials.go`.
 9. **Borrower**: arguments, environment and install hint in `internal/borrower/launch_agent.go`, and status text in `proxy_status.go`.
-10. **Commands**: `borrow_proxy.go` and `json_proxy_serve.go` in `cmd/agent-lend`.
-
-For its limits:
-
-11. **Quota windows**: `quota_window.go`, `quota_proxy.go` and `usage_probe.go` in `internal/lender`.
-12. **Spend limits**: `UsesUSD` in `internal/protocol/budget.go`, prices in `internal/proxypolicy`, and `spend_policy.go` in `internal/lender`.
+10. **Quota windows**: `quota_window.go`, `quota_proxy.go` and `usage_probe.go` in `internal/lender`.
+11. **Spend limits**: `UsesUSD` in `internal/protocol/budget.go`, prices in `internal/proxypolicy`, and `spend_policy.go` in `internal/lender`.
 
 Finish with tests and the README. The agent's ID is permanent once released, because it is saved in files and sent between computers.
 

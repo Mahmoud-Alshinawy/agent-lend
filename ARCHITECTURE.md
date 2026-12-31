@@ -2,6 +2,8 @@
 
 agent-lend lets one person use another person's coding-agent account without copying the login. The two computers pair once. After that the borrower asks for a lease, the lender approves it, and the lender enforces the time, quota and spend limits. The lender's credentials stay on the lender's computer. The borrower's project stays on the borrower's computer, although the prompts and file contents an agent reads do pass through the lender to the model provider.
 
+The agent always runs on the borrower's computer. Nothing a borrower sends may start a process on the lender. The lender runs agent CLIs only for its own fixed checks: versions, sign-in state, model lists, usage and login refresh. In the other direction, the lender relays the model's replies, so a dishonest lender can steer the borrower's agent as far as that agent's own permission settings allow.
+
 Terms are defined in [GLOSSARY.md](GLOSSARY.md). Setup and tests are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Packages
@@ -9,13 +11,11 @@ Terms are defined in [GLOSSARY.md](GLOSSARY.md). Setup and tests are in [CONTRIB
 | Package | Job | Internal packages it imports |
 |---|---|---|
 | `cmd/agent-lend` | The CLI: commands, menus and JSON output | everything except `adapters` |
-| `cmd/agent-lendd` | The Windows daemon without a console window | `config`, `daemon`, `lender` |
+| `cmd/agent-lendd` | The Windows daemon without a console window | `config`, `daemon` |
 | `internal/daemon` | Background process, control socket, OS service install, doctor checks | `config`, `lender`, `platform`, `protocol` |
-| `internal/lender` | Lender server: peers, leases, quota, proxying, chat sessions | `adapters`, `borrower`, `config`, `platform`, `protocol`, `proxypolicy`, `trust` |
-| `internal/borrower` | Connecting to lenders, local proxy, launching agents, chat UI, history | `config`, `gate`, `mcp`, `platform`, `protocol`, `proxypolicy`, `trust` |
-| `internal/adapters` | Codex, OpenCode and Antigravity in chat mode | `config`, `platform`, `protocol` |
-| `internal/mcp` | The tools a chat-mode agent uses on the borrower | `gate`, `platform`, `protocol` |
-| `internal/gate` | Decides whether a tool action is allowed; writes the audit log | `config`, `platform` |
+| `internal/lender` | Lender server: peers, leases, quota, proxying | `adapters`, `borrower`, `config`, `platform`, `protocol`, `proxypolicy`, `trust` |
+| `internal/borrower` | Connecting to lenders, local proxy, launching agents, history | `config`, `protocol`, `proxypolicy`, `trust` |
+| `internal/adapters` | Checks whether Codex and OpenCode are installed and signed in on the lender | `platform` |
 | `internal/protocol` | Messages, streams and framing between peers | `platform`, `proxypolicy` |
 | `internal/config` | Settings, peers, paths and atomic writes | `proxypolicy` |
 | `internal/proxypolicy` | Allowed routes, request rewriting, usage parsing, prices, secret scrubbing | none |
@@ -44,14 +44,13 @@ The borrower dials the lender over TLS 1.3 and checks the lender's pinned key (`
 
 | Stream | Carries |
 |---|---|
-| control | JSON messages for pairing, login, leases and sessions |
+| control | JSON messages for pairing, login and leases |
 | API | one proxied HTTP request, tied to a lease |
-| chat | prompts and turn events for one session |
-| MCP | the tool calls of one turn |
+| chat, MCP | nothing now; the lender refuses these streams from older borrowers |
 
-## A request in proxy mode
+## A borrowed request
 
-Proxy mode is what `agent-lend use` normally starts.
+The code calls this proxy mode. It is the only lease mode left.
 
 ```mermaid
 flowchart LR
@@ -68,7 +67,7 @@ flowchart LR
 
 1. `cmd/agent-lend/cmd_use.go` picks a lender, agent and lease. `borrow_proxy.go` runs the loan.
 2. `internal/borrower/local_proxy.go` listens on a random `127.0.0.1` port with a secret made for this run.
-3. `launch_agent.go` builds the agent's arguments and environment, and `terminal_wrapper.go` runs the real CLI. The borrower's own agent settings files are not changed.
+3. `launch_agent.go` builds the agent's arguments and environment, and `terminal_wrapper.go` runs the real CLI. The borrower's own agent settings files are not changed. For a one-off prompt, `promptArgs` picks the CLI's non-interactive command and adds no permission flags.
 4. Each model request opens an API stream. `internal/lender/peer_connection.go` accepts it and `proxy.go` handles it.
 5. The lender checks the peer, lease, route, model and limits. The routes come from `internal/proxypolicy/spec.go`, so a borrower cannot choose another host.
 6. `credentials.go` supplies the lender's login, and the lender forwards the request.
@@ -76,20 +75,7 @@ flowchart LR
 
 Spend-limited leases go through `proxy_spend.go`, which reserves the money before sending. OpenCode Go goes through `proxy_opencode_go.go`.
 
-A pause blocks new requests but lets running ones finish. Ending a lease cuts running requests.
-
-## A request in chat mode
-
-Chat mode is used by `agent-lend use --chat` and by `use` with a prompt.
-
-1. `internal/borrower/chat_session.go` sends `session.open`, opens a chat stream and starts the borrower's MCP server.
-2. Each prompt is a `turn.request`. The borrower also opens an MCP stream for that turn.
-3. `internal/lender/chat_session.go` runs the agent in a private folder on the lender. Claude is started directly; other agents go through `chat_adapter_turn.go` and `internal/adapters`.
-4. To use a tool, the agent calls the helper bridge, `agent-lend _mcp-bridge`. It reaches the lender server over local IPC (`helper_ipc*.go`), which passes the call along the MCP stream.
-5. On the borrower, `internal/mcp` runs the tool after `internal/gate` allows it. The gate mode is `ask`, `allowlist` or `auto`.
-6. Results return the same way, and text and usage arrive as turn events on the chat stream.
-
-Claude also keeps a few built-in tools on the lender: `Agent`, `TodoWrite` and `WebSearch`. Antigravity uses a second hidden command, `_agy-hook`, to check its tool calls.
+A pause blocks new requests but lets running ones finish. Ending a lease cuts running requests and refuses queued ones.
 
 ## Pairing
 
@@ -117,15 +103,15 @@ stateDiagram-v2
 
 "Ended" is drawn as one state here. In the code it is `released`, `revoked` or `expired`.
 
-- **Request**: `lease_request.go` limits the duration and checks the agent's login, quota and policy.
+- **Request**: `lease_request.go` limits the duration and checks the agent's login, quota and policy. It refuses chat requests, and any limit it can't enforce, before asking the lender.
 - **Approval**: some percentage-limited requests can be approved automatically. Otherwise the lender is asked, in an app watching for approvals or in a native dialog. Spend-limited and OpenCode Go requests always ask.
 - **Pause**: the lease pauses when the lender's five-hour use reaches the reserve, or when the lease reaches its own five-hour cap.
-- **End**: weekly, token, turn and time limits end the lease. So does a weekly reset, unless rollover was allowed.
-- **Cleanup**: sessions are closed, the private folder is deleted and the borrower is told.
+- **End**: weekly, token, spend and time limits end the lease. So does a weekly reset, unless rollover was allowed.
+- **Cleanup**: running requests are cut and the borrower is told.
 
 The reserve protects only the five-hour window, not the weekly one.
 
-Leases survive a daemon restart. If a borrower releases a lease while the lender is offline, the borrower forgets it at once and the lender's copy ends when it expires.
+Leases survive a daemon restart, except chat leases saved by an older version, which end when the daemon loads them. If a borrower releases a lease while the lender is offline, the borrower forgets it at once and the lender's copy ends when it expires.
 
 ## Saved state
 
@@ -145,9 +131,7 @@ Leases survive a daemon restart. If a borrower releases a lease while the lender
 | Config | `gemini.key` | the lender's Gemini API key, if set |
 | Data | `leases.json` | leases granted |
 | Data | `borrowed.json`, `borrowed_history.json` | leases borrowed, and past sessions |
-| Data | `conversations.json` | chat conversations that can be resumed |
 | Data | `ratelimits.json` | last known account usage |
-| Data | `audit.log` | tool actions checked by the gate |
 | Data | `cert.pem`, `key.pem` | this computer's identity |
 | Data | `control.json`, `control.sock` | how the CLI finds its daemon |
 
@@ -170,10 +154,8 @@ If the data path is too long for a Unix socket, `control.sock` goes in the temp 
 | Model prices | `internal/proxypolicy/pricing.json`, `pricing.go`, `gemini_billing.go`, `opencode_console.go` |
 | How a login is read | `internal/lender/credentials.go` |
 | How an agent starts on the borrower | `internal/borrower/launch_*.go` |
-| How an agent starts on the lender | `internal/lender/launcher.go` (Claude), `internal/adapters` (others) |
+| How the lender checks an agent | `internal/lender/agent_catalog.go`, `internal/adapters`, `internal/lender/usage_probe.go` |
 | Which agents a lender offers | `internal/lender/agent_catalog.go` |
-| Tools in chat mode | `internal/mcp/tools_*.go` |
-| What tools may touch | `internal/gate` |
 | Messages between peers | `internal/protocol/messages.go` |
 | Settings | `internal/config/config.go` |
 | Background service | `internal/daemon/installer.go`, `units.go` |
@@ -186,12 +168,13 @@ If the data path is too long for a Unix socket, `control.sock` goes in the temp 
 **Messages between peers.** Two paired computers can run different versions.
 
 - Do not change existing message names, field meanings or stream type numbers.
-- Make new fields optional, and make a missing value mean the old behaviour. An empty lease mode, for example, means chat.
+- Make new fields optional, and make a missing value mean the old behaviour. An empty lease mode, for example, means the removed chat mode, so the lender refuses it.
 - An older peer answers an unknown message with an `unsupported_message` error, so handle that reply.
-- If ignoring a new field would be unsafe, check that the other side confirmed it. The borrower does this for proxy mode and spend limits.
+- If ignoring a new field would be unsafe, check that the other side confirmed it. The borrower does this for proxy mode and spend limits. A lender must refuse a limit it can't enforce, such as an old borrower's turn cap.
+- Never reuse the names and numbers of removed messages and streams. `chat_removed_test.go` in `internal/lender` covers what older borrowers still send.
 
-**Saved files.** A new version must read files written by an older one. Keep file names, JSON fields and agent IDs.
+**Saved files.** A new version must read files written by an older one. Keep file names, JSON fields and agent IDs. Settings that only chat mode used are listed in `config.ChatOnlyLenderKeys` and ignored.
 
-**Names used outside Go.** Binary names, service names, environment variables, `_mcp-bridge` and `_agy-hook` are used by installed services, running agents or packages.
+**Names used outside Go.** Binary names, service names and environment variables are used by installed services, running agents or packages.
 
 **Windows tests.** `.github/workflows/windows.yml` runs the whole test suite. Windows ignores Unix file modes, so tests check private folders with `config.DirIsPrivate`.

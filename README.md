@@ -165,7 +165,7 @@ Go currently uses `kimi-k3`. Its monthly limit still applies even if you have fi
 agent-lend use opencode --source api-key --provider openrouter --usd 1.00
 ```
 
-The lender reserves money before forwarding a request. If you have $0.15 left and a request could cost $0.20, it won’t go through. Use `--usd` separately from `--5h`, `--weekly`, `--tokens`, `--turns` and `--allow-rollover`.
+The lender reserves money before forwarding a request. If you have $0.15 left and a request could cost $0.20, it won’t go through. Use `--usd` separately from `--5h`, `--weekly`, `--tokens` and `--allow-rollover`.
 
 <details>
 <summary>Check allowed providers or enable OpenCode Console (formerly Zen)</summary>
@@ -182,8 +182,9 @@ agent-lend config set lender.allowed_opencode_providers openrouter,opencode
 
 ### Antigravity
 
-- **Native mode** uses the Gemini Developer API. Enter the key privately with `agent-lend config gemini` on the lender. On the borrower, run `agent-lend use agy --usd 2.00` for a $2 budget.
-- **Experimental subscription mode** runs the agent on the lender. Enable `lender.allow_experimental_agents` there, then run `agent-lend use agy --chat` on the borrower.
+Antigravity uses the Gemini Developer API. Enter the key privately with `agent-lend config gemini` on the lender. On the borrower, run `agent-lend use agy --usd 2.00` for a $2 budget.
+
+An Antigravity subscription can’t be lent. It was only available in chat mode, which has been removed.
 
 ## Manage sessions
 
@@ -199,6 +200,16 @@ agent-lend config set lender.allowed_opencode_providers openrouter,opencode
 | Request fresh approval | `agent-lend use --new` |
 | Review available flags | `agent-lend use --help` |
 
+### Run one prompt
+
+Add a prompt to get one answer and return to your shell.
+
+```sh
+agent-lend use claude "explain what this project does"
+```
+
+This runs your own CLI’s non-interactive command: `claude --print`, `codex exec`, `opencode run` or `agy --print`. Your CLI’s permission settings still apply, so it may refuse actions it would normally ask about. Codex also refuses to run outside a Git repository. To add the CLI’s own flags, pass them after `--` instead of a prompt, for example `agent-lend use codex -- exec --skip-git-repo-check "explain this folder"`.
+
 ### Continue a conversation
 
 Run `agent-lend history` on the borrower. Check the project and title, then press **Enter**. Continuing a conversation can send earlier messages through the lender.
@@ -213,23 +224,23 @@ Use `agent-lend history --list` for plain text or `agent-lend history --agent co
 
 ![Native mode sends requests from the borrower to the lender over TLS 1.3. The lender checks limits, authenticates with the provider over HTTPS and relays the response.](assets/native-request.svg)
 
-In **native mode**, your project files and terminal stay on your machine. The lender’s dashboard shows usage statistics, not your code or conversations.
+Your coding CLI runs on your machine, in your project folder. The lender’s dashboard shows usage statistics, not your code or conversations.
 
-Your CLI sends requests to the lender over an encrypted TLS 1.3 connection. The lender’s software can read the contents before forwarding them to the provider. Pair only with a lender you trust.
+Your CLI sends requests to the lender over an encrypted TLS 1.3 connection. The lender’s software can read the contents before forwarding them to the provider.
+
+**Pair only with a lender you trust.** The model’s replies also come through the lender, and your CLI acts on them. A dishonest lender could change a reply to make your CLI read project files, send them back or do anything else your CLI allows without asking. Before you borrow, check which commands and edits your CLI approves automatically, and avoid modes that skip its permission prompts.
 
 <details>
 <summary>Compare what the borrower, lender and provider can see</summary>
 
-| Native mode | Borrower | Lender | Provider |
+| | Borrower | Lender | Provider |
 | --- | --- | --- | --- |
-| Project and shell | CLI uses local permissions | No direct access | No direct access |
+| Project and shell | CLI uses local permissions | Only through your CLI, which acts on replies the lender relays | Only through your CLI |
 | Prompts, code and tool output | CLI can send context automatically | Proxy processes requests | Receives requests |
 | Login or API key | Uses a local proxy credential | Holds the provider credential | Authenticates the lender |
 | Previous chats | Stored locally if supported | Sees included messages | Sees included messages |
 
 </details>
-
-In **chat mode** (`--chat`), the agent runs on the lender and uses the workspace and tools available there.
 
 <a id="provider-terms"></a>
 
@@ -251,7 +262,7 @@ No. Your credentials stay on your machine. Your friend requests access, and you 
 <details>
 <summary>Does the lender have access to my computer?</summary>
 
-No. In native mode, pairing doesn’t let the lender browse your files or control your terminal. The dashboard shows usage statistics. Your CLI can still include code in [requests that pass through the lender](#what-each-device-can-see).
+Not directly. Pairing doesn’t let the lender open your files or terminal. But the model’s replies pass through the lender, so a dishonest lender could make your CLI read files or run anything your CLI is set to allow without asking. [See what each device can do](#what-each-device-can-see).
 
 </details>
 
@@ -303,6 +314,7 @@ Yes. In `agent-lend watch`, select the lease and press **r**. This stops new req
 | --- | --- |
 | Can’t reach the lender | Run `agent-lend doctor` on the lender. Check the service, network and firewall. The default port is TCP 7433. |
 | Agent greyed out | Check the lender’s login and [billing setup](#agents-and-budgets). Go and paid Console access are separate. |
+| “Chat mode was removed” | One device runs an older version or a script passes an old flag. Update agent-lend on both devices and use `agent-lend use` without `--chat`. |
 | “Awaiting fresh usage” | The last reading expired or the provider hasn’t sent one yet. The first fresh reading sets the baseline. |
 | No approval dialog | Check that the lender is signed in to a desktop session and notifications are available. |
 | Can’t install a service from a temporary path | Run `npm install -g agent-lend`, then `agent-lend init`. |
