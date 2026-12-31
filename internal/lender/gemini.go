@@ -22,35 +22,28 @@ func geminiAvailable(paths config.Paths, cfg config.LenderConfig) bool {
 	return err == nil
 }
 
-func withGemini(list []AgentAvailability, paths config.Paths, cfg config.LenderConfig) []AgentAvailability {
-	if !geminiAvailable(paths, cfg) {
-		return list
+// antigravityAvailability describes agy, which is lent only through the
+// lender's own Gemini API key. Its subscription login was lendable in chat
+// mode, so borrowers are told what replaced it.
+func antigravityAvailability(paths config.Paths, cfg config.LenderConfig) AgentAvailability {
+	a := AgentAvailability{LendableAgent: protocol.LendableAgent{Name: "agy", QuotaKind: protocol.QuotaUSDTokensTurns}}
+	if geminiAvailable(paths, cfg) {
+		a.Available = true
+		a.Modes = []string{protocol.ModeProxy}
+		a.ProxyVersion = protocol.ProxyProtocolVersion
+		a.USDVersion = protocol.USDVersion
+		a.ProxyProviders = []string{"gemini"}
+		return a
 	}
-	var a *AgentAvailability
-	for i := range list {
-		if list[i].Name == "agy" {
-			a = &list[i]
-			break
-		}
+	if _, err := paths.GeminiKey(); err == nil {
+		a.Reason = "lender doesn't allow " + proxypolicy.GeminiLite
+		a.Detail = "Antigravity also calls " + proxypolicy.GeminiLite + " in the background, so allowed_models must permit it"
+		return a
 	}
-	if a == nil {
-		list = append(list, AgentAvailability{})
-		a = &list[len(list)-1]
-		a.Name = "agy"
-	}
-	if !a.Available {
-		a.Reason = ""
-		a.Detail = ""
-		a.Fixes = nil
-		a.QuotaKind = protocol.QuotaUSDTokensTurns
-	}
-	a.Available = true
-	a.Experimental = false
-	a.Modes = append([]string{protocol.ModeProxy}, a.Modes...)
-	a.ProxyVersion = protocol.ProxyProtocolVersion
-	a.USDVersion = protocol.USDVersion
-	a.ProxyProviders = []string{"gemini"}
-	return list
+	a.Reason = reasonNoGeminiKey
+	a.Detail = "Antigravity subscriptions can't be lent since chat mode was removed; a Gemini API key can"
+	a.Fixes = []string{"agent-lend config gemini"}
+	return a
 }
 
 func (d *Server) geminiLease(req protocol.LeaseRequest) error {

@@ -5,7 +5,6 @@ package platform
 import (
 	"context"
 	"errors"
-	"os"
 	"slices"
 	"testing"
 	"time"
@@ -184,17 +183,5 @@ func TestLinuxPlatform_NotifyAndEphemeralFallback(t *testing.T) {
 	idx := slices.Index(gotArgs, "--")
 	if idx < 0 || idx+2 >= len(gotArgs) || gotArgs[idx+1] != "-Lease paused" || gotArgs[idx+2] != "--Reserve limit reached" {
 		t.Errorf("Notify args = %v, expected -- before title and body", gotArgs)
-	}
-
-	dir, err := p.CreateEphemeralDir("fallback")
-	if err != nil {
-		t.Fatalf("CreateEphemeralDir() error = %v", err)
-	}
-	defer dir.Cleanup()
-	if dir.InRAM {
-		t.Error("expected InRAM = false when shmDir is unavailable")
-	}
-	if _, err := os.Stat(dir.Path); err != nil {
-		t.Fatalf("stat fallback dir: %v", err)
 	}
 }

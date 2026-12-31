@@ -26,7 +26,7 @@ func TestControlCodec_RoundTripAllMessageTypes(t *testing.T) {
 			MaxUSD:        12.5,
 			MaxHours:      2.0,
 			AllowRollover: true,
-			Private:       true,
+			Mode:          ModeProxy,
 			Reason:        "refactor backend",
 		}
 		if err := codec.WriteMessage(MsgLeaseRequest, "id-1", in); err != nil {
@@ -40,31 +40,6 @@ func TestControlCodec_RoundTripAllMessageTypes(t *testing.T) {
 			t.Fatalf("envelope header = %+v", env)
 		}
 		got, err := DecodePayload[LeaseRequest](env)
-		if err != nil {
-			t.Fatalf("DecodePayload() error = %v", err)
-		}
-		if got != in {
-			t.Errorf("got %+v, want %+v", got, in)
-		}
-	})
-
-	t.Run("session open", func(t *testing.T) {
-		in := SessionOpen{
-			LeaseID:             "lease-1",
-			SessionID:           "sess-1",
-			Workdir:             "/home/dev/project",
-			SystemPromptContext: "repo context",
-			Model:               "sonnet",
-			Chat:                true,
-		}
-		if err := codec.WriteMessage(MsgSessionOpen, "id-2", in); err != nil {
-			t.Fatalf("WriteMessage() error = %v", err)
-		}
-		env, err := codec.ReadEnvelope()
-		if err != nil {
-			t.Fatalf("ReadEnvelope() error = %v", err)
-		}
-		got, err := DecodePayload[SessionOpen](env)
 		if err != nil {
 			t.Fatalf("DecodePayload() error = %v", err)
 		}

@@ -51,9 +51,6 @@ func TestStartProcessTree_KillsGrandchild(t *testing.T) {
 	if err := tree.Kill(); err != nil {
 		t.Fatalf("Kill() after Close() error = %v", err)
 	}
-	if err := tree.Terminate(); err != nil {
-		t.Fatalf("Terminate() after Close() error = %v", err)
-	}
 
 	// Poll briefly for the kernel to reap the killed grandchild.
 	deadline := time.Now().Add(2 * time.Second)

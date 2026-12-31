@@ -3,7 +3,6 @@ package lender
 import (
 	"context"
 	"crypto/tls"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -43,7 +42,7 @@ func dialTestClient(t *testing.T, addr, spkiPin string) (*yamux.Session, *protoc
 	return mux, protocol.NewControlCodec(ctrl)
 }
 
-func TestDaemon_PairAuthLeaseOpenAndRevoke(t *testing.T) {
+func TestDaemon_PairAuthLeaseAndRevoke(t *testing.T) {
 	t.Parallel()
 
 	tmp := t.TempDir()
@@ -52,18 +51,17 @@ func TestDaemon_PairAuthLeaseOpenAndRevoke(t *testing.T) {
 		DataDir:   filepath.Join(tmp, "data"),
 	}
 	plat := &fakePlatform{baseDir: filepath.Join(tmp, "eph"), outcome: platform.ApprovedOnce}
-	runner := newFakeClaude()
 
 	cfg := config.DefaultLenderConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
 	cfg.DisplayName = "lender-box"
 
 	d, err := NewServer(ServerOptions{
-		Config:        cfg,
-		Paths:         paths,
-		Platform:      plat,
-		LauncherOpts:  []LauncherOption{WithProcessRunner(runner), WithLaunchStagger(0)},
-		TimerInterval: 50 * time.Millisecond,
+		Config:         cfg,
+		Paths:          paths,
+		Platform:       plat,
+		ProxyTransport: offline,
+		TimerInterval:  50 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
@@ -113,7 +111,7 @@ func TestDaemon_PairAuthLeaseOpenAndRevoke(t *testing.T) {
 	}
 
 	// 3. Authenticate legitimately.
-	mux, ctrl := dialTestClient(t, d.Addr(), d.SPKIPin())
+	_, ctrl := dialTestClient(t, d.Addr(), d.SPKIPin())
 	if err := ctrl.WriteMessage(protocol.MsgAuthRequest, "3", protocol.AuthRequest{
 		PeerID: pairResp.PeerID,
 		Token:  pairResp.Token,
@@ -132,6 +130,7 @@ func TestDaemon_PairAuthLeaseOpenAndRevoke(t *testing.T) {
 	// 4. Request lease -> triggers approval popup with verified peer name, caps, and reserve.
 	if err := ctrl.WriteMessage(protocol.MsgLeaseRequest, "4", protocol.LeaseRequest{
 		RequestID:   "req-1",
+		Mode:        protocol.ModeProxy,
 		WeeklyPct:   15,
 		FiveHourPct: 10,
 		MaxHours:    2,
@@ -155,80 +154,9 @@ func TestDaemon_PairAuthLeaseOpenAndRevoke(t *testing.T) {
 		}
 	}
 
-	// Record ephemeral dir path to assert complete wipe on revoke.
-	d.mu.Lock()
-	wsPath := d.workspaces[leaseResp.LeaseID].Dir.Path
-	d.mu.Unlock()
-
-	// 5. Open a chat session on the active lease and run one turn.
-	if err := ctrl.WriteMessage(protocol.MsgSessionOpen, "5", protocol.SessionOpen{
-		LeaseID:   leaseResp.LeaseID,
-		SessionID: "chat-1",
-		Workdir:   "/home/borrower/proj",
-		Chat:      true,
-	}); err != nil {
-		t.Fatalf("write session.open: %v", err)
-	}
-	ackEnv, err := ctrl.ReadEnvelope()
-	if err != nil {
-		t.Fatalf("read session.open.ack: %v", err)
-	}
-	ack, _ := protocol.DecodePayload[protocol.SessionOpenAck](ackEnv)
-	if !ack.Accepted || !ack.Chat {
-		t.Fatalf("session.open rejected: %+v", ack)
-	}
-	chatStream, err := protocol.OpenTypedStream(mux, protocol.StreamHeader{Type: protocol.StreamChat, SessionID: "chat-1"})
-	if err != nil {
-		t.Fatalf("OpenTypedStream chat: %v", err)
-	}
-	defer func() { _ = chatStream.Close() }()
-	chat := protocol.NewControlCodec(chatStream)
-	if err := chat.WriteMessage(protocol.MsgTurnRequest, "", protocol.TurnRequest{SessionID: "chat-1", TurnID: "t1", Prompt: "hello"}); err != nil {
-		t.Fatalf("write turn: %v", err)
-	}
-	mcpStream, err := protocol.OpenTypedStream(mux, protocol.StreamHeader{Type: protocol.StreamMCP, SessionID: "chat-1/t1"})
-	if err != nil {
-		t.Fatalf("OpenTypedStream MCP: %v", err)
-	}
-	defer func() { _ = mcpStream.Close() }()
-	var reply strings.Builder
-	for {
-		env, err := chat.ReadEnvelope()
-		if err != nil {
-			t.Fatalf("read turn event: %v", err)
-		}
-		ev, _ := protocol.DecodePayload[protocol.TurnEvent](env)
-		if ev.Kind == protocol.TurnTextDelta {
-			reply.WriteString(ev.Text)
-		}
-		if ev.Kind == protocol.TurnEnd {
-			break
-		}
-	}
-	if reply.String() != "echo: hello" {
-		t.Fatalf("reply = %q", reply.String())
-	}
-
-	// 6. Revoke lease -> handoff and close on the chat stream, notice on
-	// the control stream, and the workspace is wiped.
+	// 5. Revoke lease -> notice on the control stream.
 	if _, err := d.RevokeLease(leaseResp.LeaseID, "done sharing"); err != nil {
 		t.Fatalf("RevokeLease: %v", err)
-	}
-	gotHandoff := false
-	for {
-		env, err := chat.ReadEnvelope()
-		if err != nil {
-			t.Fatalf("read chat after revoke: %v", err)
-		}
-		if env.Type == protocol.MsgSessionHandoff {
-			gotHandoff = true
-		}
-		if env.Type == protocol.MsgSessionClose {
-			break
-		}
-	}
-	if !gotHandoff {
-		t.Error("no handoff before the session closed")
 	}
 	gotRevoke := false
 	for range 3 {
@@ -243,8 +171,5 @@ func TestDaemon_PairAuthLeaseOpenAndRevoke(t *testing.T) {
 	}
 	if !gotRevoke {
 		t.Fatalf("did not receive MsgLeaseRevoke after RevokeLease")
-	}
-	if _, err := os.Stat(wsPath); !os.IsNotExist(err) {
-		t.Fatalf("ephemeral lease directory %q was not wiped on revoke (err=%v)", wsPath, err)
 	}
 }

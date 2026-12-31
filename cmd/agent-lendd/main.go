@@ -5,8 +5,6 @@ package main
 
 import (
 	"context"
-	"fmt"
-	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -15,33 +13,21 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/daemon"
-	"github.com/agent-lend/agent-lend/internal/lender"
 )
 
 // Set at build time with -ldflags "-X main.version=...".
 var version = "dev"
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout))
+	os.Exit(run(os.Args[1:]))
 }
 
-func run(args []string, stdin io.Reader, stdout io.Writer) int {
+func run(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Claude may be configured to call the MCP bridge through this binary too.
 	if len(args) > 0 {
-		var err error
-		switch args[0] {
-		case "_mcp-bridge":
-			err = lender.RunMCPBridge(ctx, stdin, stdout)
-		default:
-			err = fmt.Errorf("unknown argument %q", args[0])
-		}
-		if err != nil {
-			return 1
-		}
-		return 0
+		return 1
 	}
 
 	paths, err := config.ResolvePaths()
@@ -60,9 +46,6 @@ func run(args []string, stdin io.Reader, stdout io.Writer) int {
 
 	opts := daemon.DaemonOptions{Paths: paths}
 	opts.Lender.Logger = logger
-	if cli := siblingCLI(); cli != "" {
-		opts.Lender.LauncherOpts = []lender.LauncherOption{lender.WithSelfExecutable(cli)}
-	}
 	d, err := daemon.StartDaemon(ctx, opts)
 	if err != nil {
 		logger.Printf("start: %v", err)
@@ -77,22 +60,4 @@ func run(args []string, stdin io.Reader, stdout io.Writer) int {
 		logger.Printf("stop: %v", err)
 	}
 	return 0
-}
-
-// siblingCLI finds agent-lend next to this binary. Claude runs it for the
-// MCP bridge, which needs a console-subsystem program.
-func siblingCLI() string {
-	exe, err := os.Executable()
-	if err != nil {
-		return ""
-	}
-	name := "agent-lend"
-	if filepath.Ext(exe) == ".exe" {
-		name += ".exe"
-	}
-	cli := filepath.Join(filepath.Dir(exe), name)
-	if _, err := os.Stat(cli); err != nil {
-		return ""
-	}
-	return cli
 }

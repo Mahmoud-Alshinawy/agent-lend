@@ -38,7 +38,7 @@ func TestProxySupported(t *testing.T) {
 	if err := proxySupported(cur, "alice", "claude", ""); err != nil {
 		t.Errorf("claude: %v", err)
 	}
-	if err := proxySupported(cur, "alice", "agy", ""); err == nil || !strings.Contains(err.Error(), "--chat") {
+	if err := proxySupported(cur, "alice", "agy", ""); err == nil || !strings.Contains(err.Error(), "chat mode, which was removed") {
 		t.Errorf("agy: %v", err)
 	}
 	if err := proxySupported(cur, "alice", "opencode", "DeepSeek"); err != nil {
@@ -56,15 +56,13 @@ func TestUseProxyFlagErrors(t *testing.T) {
 		want string
 	}{
 		{[]string{"use", "claude", "--bar", "--no-bar"}, "either --bar or --no-bar"},
-		{[]string{"use", "codex", "--usd", "5"}, "--usd caps need --chat"},
-		{[]string{"use", "claude", "--chat", "--", "--resume"}, "only runs in proxy mode"},
-		{[]string{"use", "claude", "hello", "--", "--resume"}, "only runs in proxy mode"},
+		{[]string{"use", "codex", "--usd", "5"}, "--usd"},
+		{[]string{"use", "claude", "hello", "--", "--resume"}, "prompt"},
 		{[]string{"use", "unknown", "--continue"}, "--continue requires"},
 		{[]string{"use", "--provider", "deepseek", "--continue"}, "--continue requires"},
 		{[]string{"use", "claude", "--peer-id", "x", "--peer", "y", "--continue"}, "--peer-id requires"},
 		{[]string{"use", "--continue"}, "--continue requires"},
-		{[]string{"use", "claude", "hello", "--continue"}, "--continue requires"},
-		{[]string{"use", "codex", "--chat", "--continue"}, "--continue requires"},
+		{[]string{"use", "claude", "hello", "--continue"}, "--continue"},
 		{[]string{"borrow", "claude", "--continue", "--", "--resume"}, "--continue requires"},
 	}
 	for _, c := range cases {

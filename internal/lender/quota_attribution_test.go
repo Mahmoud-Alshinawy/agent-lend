@@ -70,29 +70,26 @@ func TestQuotaRestartWithoutRateSnapshot(t *testing.T) {
 		return e
 	}
 	e := load()
-	if _, err := e.CreateLease(LeaseCreateParams{ID: "a", PeerID: "p", Agent: "claude", FiveHourCapPct: 10}); err != nil {
+	if _, err := e.CreateLease(LeaseCreateParams{ID: "a", PeerID: "p", Agent: "claude", Mode: protocol.ModeProxy, FiveHourCapPct: 10}); err != nil {
 		t.Fatal(err)
 	}
 	at := clock.Now().Add(time.Hour)
-	send := func(pct, cost float64) LeaseRecord {
+	send := func(pct float64, tokens int64) LeaseRecord {
 		t.Helper()
-		_, err := e.IngestStatusLine("a", "s", StatusLinePayload{Cost: &StatusLineCost{TotalCostUSD: cost}, RateLimits: &RateLimits{FiveHour: &RateLimitWindow{Utilization: pct, ResetsAt: FlexibleTime{at}}}})
-		if err != nil {
-			t.Fatal(err)
-		}
+		observe(t, e, "a", tokens, proxypolicy.Windows{FiveHour: &proxypolicy.Window{UsedPct: pct, ResetsAt: at}})
 		r, _ := e.GetLease("a")
 		return r
 	}
 	send(50, 0)
 	send(52, 1)
 	e = load()
-	if r := send(52, 1); r.UsedFiveHourPct != 2 || r.State != protocol.LeaseActive {
+	if r := send(52, 0); r.UsedFiveHourPct != 2 || r.State != protocol.LeaseActive {
 		t.Fatalf("charged lender's prior usage to borrower: %+v", r)
 	}
-	if r := send(53, 2); r.UsedFiveHourPct != 3 {
+	if r := send(53, 1); r.UsedFiveHourPct != 3 {
 		t.Fatalf("expected new usage from restored baseline: %+v", r)
 	}
-	if r := send(80, 3); r.PauseCause != PauseLenderReserve {
+	if r := send(80, 1); r.PauseCause != PauseLenderReserve {
 		t.Fatalf("reserve not enforced: %+v", r)
 	}
 }
@@ -112,17 +109,14 @@ func TestQuotaRestartStaleSnapshotAndReset(t *testing.T) {
 	now := clock.Now()
 	at := now.Add(time.Hour)
 	e := load()
-	_, err := e.IngestStatusLine("", "", StatusLinePayload{RateLimits: &RateLimits{
-		SevenDay: &RateLimitWindow{Utilization: 10, ResetsAt: FlexibleTime{at}},
-		FiveHour: &RateLimitWindow{Utilization: 30, ResetsAt: FlexibleTime{now.Add(time.Minute)}},
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	e.ObserveExternal("claude", proxypolicy.Windows{
+		SevenDay: &proxypolicy.Window{UsedPct: 10, ResetsAt: at},
+		FiveHour: &proxypolicy.Window{UsedPct: 30, ResetsAt: now.Add(time.Minute)},
+	})
 	if err := store.Save([]LeaseRecord{
 		{ID: "older", Agent: "claude", State: protocol.LeaseReleased, LastResetsAt: at, LastPct: 11},
-		{ID: "current", Agent: "claude", State: protocol.LeaseActive, CreatedAt: now, LastResetsAt: at, LastPct: 40, FiveHourResetsAt: at, UsedFiveHourPct: 4, StopAtWeeklyReset: true},
-		{ID: "roll", Agent: "claude", State: protocol.LeaseActive, CreatedAt: now, LastResetsAt: at, LastPct: 40, FiveHourResetsAt: at, UsedFiveHourPct: 3, UsedWeeklyPct: 2},
+		{ID: "current", Agent: "claude", Mode: protocol.ModeProxy, State: protocol.LeaseActive, CreatedAt: now, LastResetsAt: at, LastPct: 40, FiveHourResetsAt: at, UsedFiveHourPct: 4, StopAtWeeklyReset: true},
+		{ID: "roll", Agent: "claude", Mode: protocol.ModeProxy, State: protocol.LeaseActive, CreatedAt: now, LastResetsAt: at, LastPct: 40, FiveHourResetsAt: at, UsedFiveHourPct: 3, UsedWeeklyPct: 2},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -133,13 +127,10 @@ func TestQuotaRestartStaleSnapshotAndReset(t *testing.T) {
 	if s := e.Snapshot(); s.SevenDayUtilization != 40 || !s.FiveHourResetsAt.Equal(at) {
 		t.Fatalf("bad recovery: %+v", s)
 	}
-	_, err = e.IngestStatusLine("current", "s", StatusLinePayload{Cost: &StatusLineCost{TotalCostUSD: 1}, RateLimits: &RateLimits{
-		SevenDay: &RateLimitWindow{Utilization: 41, ResetsAt: FlexibleTime{at}},
-		FiveHour: &RateLimitWindow{Utilization: 52, ResetsAt: FlexibleTime{at}},
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	observe(t, e, "current", 1, proxypolicy.Windows{
+		SevenDay: &proxypolicy.Window{UsedPct: 41, ResetsAt: at},
+		FiveHour: &proxypolicy.Window{UsedPct: 52, ResetsAt: at},
+	})
 	if r, _ := e.GetLease("current"); r.UsedWeeklyPct != 1 || r.UsedFiveHourPct != 4 {
 		t.Fatalf("stale gap charged: %+v", r)
 	}
@@ -190,14 +181,12 @@ func TestQuotaExpiredLeaseCannotSeedNewWeek(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = e.CreateLease(LeaseCreateParams{ID: "old", PeerID: "p", Agent: "claude"}); err != nil {
+	if _, err = e.CreateLease(LeaseCreateParams{ID: "old", PeerID: "p", Agent: "claude", Mode: protocol.ModeProxy}); err != nil {
 		t.Fatal(err)
 	}
 	send := func(pct float64, reset time.Time) {
 		t.Helper()
-		if _, err := e.IngestStatusLine("", "", StatusLinePayload{RateLimits: &RateLimits{SevenDay: &RateLimitWindow{Utilization: pct, ResetsAt: FlexibleTime{reset}}}}); err != nil {
-			t.Fatal(err)
-		}
+		e.ObserveExternal("claude", proxypolicy.Windows{SevenDay: &proxypolicy.Window{UsedPct: pct, ResetsAt: reset}})
 	}
 	first := clock.Now().Add(time.Hour)
 	send(80, first)
@@ -413,8 +402,8 @@ func TestQuotaNoGuessedPauseTime(t *testing.T) {
 func TestQuotaImpossibleLegacyTotals(t *testing.T) {
 	store := NewLeaseStore(filepath.Join(t.TempDir(), "leases.json"))
 	if err := store.Save([]LeaseRecord{
-		{ID: "a", Agent: "claude", State: protocol.LeaseActive, UsedFiveHourPct: 140, UsedWeeklyPct: 121, StopAtWeeklyReset: true},
-		{ID: "b", Agent: "codex", State: protocol.LeasePaused, UsedFiveHourPct: 143, UsedWeeklyPct: 130, PauseCause: PauseLenderReserve},
+		{ID: "a", Agent: "claude", Mode: protocol.ModeProxy, State: protocol.LeaseActive, UsedFiveHourPct: 140, UsedWeeklyPct: 121, StopAtWeeklyReset: true},
+		{ID: "b", Agent: "codex", Mode: protocol.ModeProxy, State: protocol.LeasePaused, UsedFiveHourPct: 143, UsedWeeklyPct: 130, PauseCause: PauseLenderReserve},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -460,43 +449,5 @@ func TestQuotaLatePreviousEpochCannotPauseOrRecoverTelemetry(t *testing.T) {
 				t.Fatalf("accepted invalid data: %+v", r)
 			}
 		})
-	}
-}
-
-func TestQuotaMixedChatAndProxyActivity(t *testing.T) {
-	c := newTestClock()
-	e, err := NewQuotaEngine(nil, 25, WithQuotaClock(c.Now))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, id := range []string{"chat", "proxy-a", "proxy-b"} {
-		p := LeaseCreateParams{ID: id, PeerID: id, Agent: "claude", WeeklyCapPct: 12}
-		if id != "chat" {
-			p.Mode = protocol.ModeProxy
-		}
-		if _, err = e.CreateLease(p); err != nil {
-			t.Fatal(err)
-		}
-	}
-	sample := func(id string, n int64, pct float64) {
-		t.Helper()
-		w := &proxypolicy.Window{UsedPct: pct}
-		if _, err := e.ingestProxy(id, proxyUsage{generation: n != 0, deltaInput: n, windows: proxypolicy.Windows{FiveHour: w, SevenDay: w}}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	sample("proxy-a", 0, 10)
-	if _, err = e.IngestStatusLine("chat", "session", StatusLinePayload{Cost: &StatusLineCost{TotalCostUSD: 0.1}}); err != nil {
-		t.Fatal(err)
-	}
-	sample("proxy-a", 10000, 10)
-	sample("proxy-b", 30000, 16)
-	// One third of each increase for the chat lease, then the two token
-	// leases divide their remaining four points in a 1:3 ratio.
-	for id, want := range map[string]float64{"chat": 2, "proxy-a": 1, "proxy-b": 3} {
-		r, _ := e.GetLease(id)
-		if r.UsedWeeklyPct != want || r.UsedFiveHourPct != want {
-			t.Errorf("%s: weekly=%v five=%v want=%v", id, r.UsedWeeklyPct, r.UsedFiveHourPct, want)
-		}
 	}
 }

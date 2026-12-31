@@ -462,6 +462,4 @@ func (p *windowsPlatform) Notify(ctx context.Context, n Notification) error {
 	return nil
 }
 
-func (p *windowsPlatform) CreateEphemeralDir(prefix string) (*EphemeralDir, error) {
-	return createTempEphemeralDir("", prefix, false)
-}
+func (p *windowsPlatform) EphemeralDirs() []string { return []string{os.TempDir()} }

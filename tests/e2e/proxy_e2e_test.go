@@ -31,10 +31,17 @@ type e2eUpstream struct {
 	reset time.Time
 }
 
+func (u *e2eUpstream) setReset(at time.Time) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.reset = at
+}
+
 func (u *e2eUpstream) RoundTrip(r *http.Request) (*http.Response, error) {
 	body, _ := io.ReadAll(r.Body)
 	u.mu.Lock()
 	u.reqs = append(u.reqs, r)
+	reset := u.reset
 	u.mu.Unlock()
 	if r.URL.Host != "api.anthropic.com" || r.Header.Get("Authorization") != "Bearer "+e2eLenderToken {
 		return &http.Response{StatusCode: 401, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"type":"error"}`)), Request: r}, nil
@@ -44,11 +51,11 @@ func (u *e2eUpstream) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	h := http.Header{}
 	h.Set("Content-Type", "text/event-stream")
-	if u.reset.IsZero() {
+	if reset.IsZero() {
 		h.Set("Anthropic-Ratelimit-Unified-5h-Utilization", "0.80")
 	} else {
 		h.Set("Anthropic-Ratelimit-Unified-5h-Utilization", "0.42")
-		h.Set("Anthropic-Ratelimit-Unified-5h-Reset", fmt.Sprint(u.reset.Unix()))
+		h.Set("Anthropic-Ratelimit-Unified-5h-Reset", fmt.Sprint(reset.Unix()))
 	}
 	sse := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":12,\"output_tokens\":1}}}\n\n" +
 		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"PONG\"}}\n\n" +
@@ -73,9 +80,7 @@ func proxyWorld(t *testing.T, up http.RoundTripper, registry *adapters.Registry)
 	w := &world{
 		lenderPaths:   sidePaths(filepath.Join(root, "l")),
 		borrowerPaths: sidePaths(filepath.Join(root, "b")),
-		plat:          &fakePlatform{base: filepath.Join(root, "eph"), approve: true},
-		runner:        &mockRunner{},
-		approver:      &fakeApprover{},
+		plat:          &fakePlatform{approve: true},
 	}
 	if err := w.borrowerPaths.EnsureDirs(); err != nil {
 		t.Fatal(err)
@@ -83,18 +88,20 @@ func proxyWorld(t *testing.T, up http.RoundTripper, registry *adapters.Registry)
 	cfg := config.DefaultLenderConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
 	cfg.DisplayName = "lender-box"
+	// Claude counts as installed; the lender never runs it.
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ClaudeBinary = self
 	start := func() {
 		t.Helper()
 		d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{
 			Paths:  w.lenderPaths,
 			Config: &cfg,
 			Lender: lender.ServerOptions{
-				Platform: w.plat,
-				LauncherOpts: []lender.LauncherOption{
-					lender.WithProcessRunner(w.runner),
-					lender.WithLaunchStagger(0),
-					lender.WithCredentialsDir(credDir),
-				},
+				Platform:       w.plat,
+				CredentialsDir: credDir,
 				TimerInterval:  50 * time.Millisecond,
 				Adapters:       registry,
 				ProxyTransport: up,
@@ -145,7 +152,7 @@ func TestProxyModeEndToEnd(t *testing.T) {
 			claude = a
 		}
 	}
-	if strings.Join(claude.Modes, ",") != "proxy,chat" || claude.ProxyVersion != protocol.ProxyProtocolVersion {
+	if strings.Join(claude.Modes, ",") != "proxy" || claude.ProxyVersion != protocol.ProxyProtocolVersion {
 		t.Fatalf("claude capabilities = %+v", claude)
 	}
 
@@ -336,10 +343,7 @@ func TestProxyPendingRestart(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(`{"tokens":{"access_token":"fake-codex-token"}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	reg, err := adapters.NewRegistry(proxyCodex{adapters.NewCodex()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	reg := adapters.NewRegistry(proxyCodex{adapters.NewCodex()})
 	up := &ambiguousUpstream{}
 	_, peer, restart := proxyWorld(t, up, reg)
 	ctx := context.Background()

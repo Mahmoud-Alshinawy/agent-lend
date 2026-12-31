@@ -14,29 +14,30 @@ import (
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
 
-// cmdUse implements `agent-lend use [agent] [prompt]` (alias: `borrow`):
-// resumes an active matching lease for (peer, agent) when possible, or requests
-// a new lease automatically when none exists, when it expired/was revoked, or
-// when --new or any new-lease cap flag was explicitly passed.
+// cmdUse implements `agent-lend use [agent] [prompt]` (alias: `borrow`): it
+// runs the borrower's own agent CLI on an active matching lease when possible,
+// or on a new one when none exists, when it expired/was revoked, or when --new
+// or any new-lease cap flag was explicitly passed. A prompt makes the CLI
+// answer it once and exit.
 func cmdUse(ctx context.Context, a *app, args []string) error {
 	args, agentArgs, hasAgentArgs := splitAgentArgs(args)
 	fs := a.flags("use", "[agent] [prompt] [-- agent args...]")
-	sf := addSessionFlags(fs)
-	peerID := fs.String("peer-id", "", "exact paired lender ID for a native session")
-	agentFlag := fs.String("agent", "", "agent to run: claude, codex, opencode, agy (Gemini API, experimental with --chat)")
+	peerName := fs.String("peer", "", "lender to use (default: borrower.default_peer)")
+	peerID := fs.String("peer-id", "", "exact paired lender ID")
+	prompt := fs.String("exec", "", "have the agent CLI answer this one prompt and exit")
+	project := fs.String("project", "", "directory the agent CLI starts in (default: current directory)")
+	model := fs.String("model", "", "model to request (default: the lender's choice)")
+	agentFlag := fs.String("agent", "", "agent to run: claude, codex, opencode, agy (Gemini API)")
 	provider := fs.String("provider", "", "OpenCode provider, or the fixed API provider for the selected source")
-	sourceFlag := fs.String("source", "", "native borrowing source: subscription (percentage caps) or api-key (USD budget)")
+	sourceFlag := fs.String("source", "", "borrowing source: subscription (percentage caps) or api-key (USD budget)")
 	weekly := fs.Float64("weekly", 0, "cap on the lender's weekly quota, in percent")
 	fiveHour := fs.Float64("5h", 0, "cap on the lender's 5-hour quota, in percent")
-	rawUSD := fs.String("usd", "", "metered borrowing budget in USD (minimum $0.01; incompatible with --5h, --weekly, --tokens, --turns and --allow-rollover)")
-	turns := fs.Int64("turns", 0, "cap on total turns")
+	rawUSD := fs.String("usd", "", "metered borrowing budget in USD (minimum $0.01; incompatible with --5h, --weekly, --tokens and --allow-rollover)")
 	tokens := fs.Int64("tokens", 0, "stop after this many input+output tokens (the last response can exceed the limit)")
 	hours := fs.Float64("hours", 0, "lease length in hours (default: the lender's default)")
 	rollover := fs.Bool("allow-rollover", false, "keep the lease across the lender's weekly reset")
-	private := fs.Bool("private", false, "ask the lender to keep the conversation only in the lease workspace")
 	forceNew := fs.Bool("new", false, "request a fresh lease instead of resuming an active one")
 	continueLast := fs.Bool("continue", false, "continue the named agent's latest local conversation (may include personal history shared with the lender)")
-	chat := fs.Bool("chat", false, "run the lender's agent headless in agent-lend's chat (experimental for agy)")
 	bar := fs.Bool("bar", false, "always show agent-lend's bottom status bar")
 	noBar := fs.Bool("no-bar", false, "never show agent-lend's bottom status bar")
 
@@ -50,6 +51,7 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 
 	agentName := "claude"
 	agentSpecified := false
+	hasPrompt := explicit["exec"]
 	if explicit["agent"] {
 		if !isKnownAgent(*agentFlag) {
 			return usagef("unsupported agent %q (expected claude, codex, opencode, agy, or antigravity)", *agentFlag)
@@ -68,7 +70,7 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 			if explicit["exec"] {
 				return usagef("cannot pass both --exec and a positional prompt")
 			}
-			*sf.exec = pos[0]
+			*prompt, hasPrompt = pos[0], true
 		}
 	case 2:
 		if explicit["agent"] {
@@ -82,36 +84,35 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 		}
 		agentName = strings.ToLower(strings.TrimSpace(pos[0]))
 		agentSpecified = true
-		*sf.exec = pos[1]
+		*prompt, hasPrompt = pos[1], true
 	default:
 		return usagef("use takes at most [agent] [prompt]")
 	}
 
 	agentName = canonicalAgent(agentName)
-	if agentName == "agy" && !*chat && *sf.exec != "" {
-		return usagef("use --chat for subscription chat or -- -p PROMPT for native Gemini API borrowing")
+	if hasPrompt && strings.TrimSpace(*prompt) == "" {
+		return usagef("the prompt is empty")
 	}
-	mode := protocol.ModeChat
-	if !*chat && *sf.exec == "" {
-		mode = protocol.ModeProxy
+	if hasPrompt && hasAgentArgs {
+		return usagef("pass either a prompt or arguments after --, not both. To combine them, give the prompt to the agent CLI itself (for example, agent-lend use claude -- -p PROMPT --model MODEL)")
 	}
 	namedAgent := agentSpecified
-	if !agentSpecified && (explicit["provider"] || mode == protocol.ModeProxy && explicit["usd"] && !explicit["source"]) {
+	if !agentSpecified && (explicit["provider"] || explicit["usd"] && !explicit["source"]) {
 		agentName = "opencode"
 		agentSpecified = true
 	}
 	if *continueLast {
-		if !namedAgent || mode != protocol.ModeProxy || hasAgentArgs || explicit["exec"] {
-			return usagef("--continue requires a native agent without a prompt, --chat or extra agent arguments (for example, agent-lend use claude --continue)")
+		if !namedAgent || hasPrompt || hasAgentArgs {
+			return usagef("--continue requires a named agent without a prompt or extra agent arguments (for example, agent-lend use claude --continue)")
 		}
 		agentArgs = continueArgs(agentName)
 	}
 	providerName := canonicalProvider(*provider)
-	source, err := parseBorrowSource(agentName, mode, providerName, *sourceFlag, explicit["source"])
+	source, err := parseBorrowSource(agentName, providerName, *sourceFlag, explicit["source"])
 	if err != nil {
 		return err
 	}
-	if mode == protocol.ModeProxy && providerName != "" && source == "" && (agentName == "claude" || agentName == "codex") {
+	if providerName != "" && source == "" && (agentName == "claude" || agentName == "codex") {
 		return usagef("--provider for %s requires --source api-key", agentName)
 	}
 	if source == sourceSubscription && explicit["usd"] {
@@ -122,14 +123,14 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 	}
 	hasLimit := hasAnyLeaseLimitFlag(explicit)
 	wireAgent, fixedProvider := source.route(agentName)
-	if wireAgent == openCodeGo && (explicit["tokens"] || explicit["turns"]) {
+	if wireAgent == openCodeGo && explicit["tokens"] {
 		return usagef("OpenCode Go uses percentage caps with --5h and --weekly")
 	}
 	if fixedProvider != "" {
 		providerName = fixedProvider
 	}
-	usesUSD := protocol.UsesUSD(wireAgent, mode)
-	usd, budget, err := parseLeaseUSD(wireAgent, mode, *rawUSD, explicit)
+	usesUSD := protocol.UsesUSD(wireAgent, protocol.ModeProxy)
+	usd, budget, err := parseLeaseUSD(wireAgent, *rawUSD, explicit)
 	if err != nil {
 		return err
 	}
@@ -141,21 +142,21 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 	if math.IsNaN(*hours) || math.IsInf(*hours, 0) {
 		return usagef("--hours must be a finite number")
 	}
-	if usd < 0 || *hours < 0 || *turns < 0 || *tokens < 0 {
-		return usagef("--usd, --hours, --turns, and --tokens must not be negative")
+	if usd < 0 || *hours < 0 || *tokens < 0 {
+		return usagef("--usd, --hours, and --tokens must not be negative")
 	}
 
 	if *bar && *noBar {
 		return usagef("pass either --bar or --no-bar, not both")
 	}
 
-	env, err := a.baseSessionEnv(sf)
+	env, err := a.newSessionEnv(*project)
 	if err != nil {
 		return err
 	}
 
 	wantsFresh := *forceNew
-	for _, f := range []string{"weekly", "5h", "usd", "turns", "tokens", "hours", "allow-rollover", "private", "provider"} {
+	for _, f := range []string{"weekly", "5h", "usd", "tokens", "hours", "allow-rollover", "provider"} {
 		if f == "provider" && (usesUSD || wireAgent == openCodeGo) {
 			continue
 		}
@@ -165,181 +166,50 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 		}
 	}
 
-	// Proxy mode is the default: the borrower's own agent CLI talks to the
-	// lender's account. --chat and one-shot prompts use the chat.
-	proxy := !*chat && *sf.exec == "" && (!agentSpecified || proxyCapable(agentName))
-
-	if explicit["peer-id"] && (!proxy || explicit["peer"] || *peerID == "") {
-		return usagef("--peer-id requires a nonempty ID in native mode without --peer")
+	if explicit["peer-id"] && (explicit["peer"] || *peerID == "") {
+		return usagef("--peer-id requires a nonempty ID without --peer")
 	}
-	if !proxy && hasAgentArgs {
-		return usagef("arguments after -- go to the agent CLI, which only runs in proxy mode (without --chat or a prompt)")
+	if explicit["usd"] && !usesUSD {
+		return usagef("--usd caps need --source api-key for %s; subscription leases are capped with --5h, --weekly or --tokens", agentName)
 	}
-	if proxy {
-		if explicit["usd"] && !usesUSD && (agentName == "claude" || agentName == "codex") {
-			return usagef("--usd caps need --chat or --source api-key for native %s borrowing", agentName)
-		}
-		for _, f := range []string{"usd", "turns"} {
-			if explicit[f] && !usesUSD {
-				return usagef("--%s caps need --chat; proxy leases are capped with --5h, --weekly or --tokens", f)
-			}
-		}
-		switch {
-		case explicit["peer-id"]:
-			env.peer, err = borrower.FindLenderByID(env.paths.PeersPath(), *peerID)
-		case *sf.peer != "":
-			env.peer, err = borrower.FindLender(env.paths.PeersPath(), *sf.peer, "")
-		case *continueLast || hasContinueEquivalentArg(agentName, agentSpecified, agentArgs):
-			// A picker default can be accepted on EOF. Require an explicit
-			// destination if more than one lender could receive history.
-			env.peer, err = borrower.FindLender(env.paths.PeersPath(), "", "")
-		}
-		if err != nil {
-			return err
-		}
-		return a.useProxy(ctx, env, proxyRun{
-			agent:          agentName,
-			agentSpecified: agentSpecified,
-			agentArgs:      agentArgs,
-			wantsFresh:     wantsFresh,
-			interactive:    !hasLimit || usesUSD,
-			pickSource:     source == "" && !explicit["provider"] && !explicit["allow-rollover"] && !*continueLast && !hasLimit && a.canUseRawPicker(),
-			source:         source,
-			bar:            *bar,
-			noBar:          *noBar,
-			req: protocol.LeaseRequest{
-				Agent:          agentName,
-				Provider:       providerName,
-				WeeklyPct:      *weekly,
-				FiveHourPct:    *fiveHour,
-				MaxTokens:      *tokens,
-				MaxUSD:         usd,
-				Budget:         budget,
-				MaxHours:       *hours,
-				AllowRollover:  *rollover,
-				Private:        *private,
-				RequestedModel: *sf.model,
-				WorkdirHint:    env.project,
-			},
-		})
+	switch {
+	case explicit["peer-id"]:
+		env.peer, err = borrower.FindLenderByID(env.paths.PeersPath(), *peerID)
+	case *peerName != "":
+		env.peer, err = borrower.FindLender(env.paths.PeersPath(), *peerName, "")
+	case *continueLast || hasContinueEquivalentArg(agentName, agentSpecified, agentArgs):
+		// A picker default can be accepted on EOF. Require an explicit
+		// destination if more than one lender could receive history.
+		env.peer, err = borrower.FindLender(env.paths.PeersPath(), "", "")
 	}
-
-	if !wantsFresh {
-		filterPeerID := ""
-		if *sf.peer != "" {
-			peer, err := borrower.FindLender(env.paths.PeersPath(), *sf.peer, "")
-			if err != nil {
-				return err
-			}
-			filterPeerID = peer.ID
-		}
-		filterAgent := ""
-		if agentSpecified {
-			filterAgent = agentName
-		}
-		candidates, err := env.book.Active(filterPeerID, filterAgent)
-		candidates = chatLeases(candidates)
-		if providerName != "" {
-			filtered := candidates[:0]
-			for _, l := range candidates {
-				if strings.EqualFold(l.Provider, providerName) {
-					filtered = append(filtered, l)
-				}
-			}
-			candidates = filtered
-		}
-		if err == nil && len(candidates) > 0 {
-			chosen, err := a.chooseSession(env.paths.PeersPath(), *sf.peer, candidates, *sf.exec == "")
-			if err != nil {
-				return err
-			}
-			if chosen != nil {
-				peer, pErr := borrower.FindLender(env.paths.PeersPath(), chosen.PeerID, "")
-				if pErr != nil {
-					// Orphaned lease for an unpaired lender; remove it cleanly.
-					_ = env.book.Remove(chosen.LeaseID)
-				} else {
-					conn, cErr := borrower.Connect(ctx, peer, a.dialOptions(env.bcfg))
-					if cErr != nil {
-						return cErr
-					}
-					st, stErr := conn.LeaseStatus(ctx, chosen.LeaseID)
-					if stErr == nil && (st.State == protocol.LeaseActive || st.State == protocol.LeasePaused) {
-						defer func() { _ = conn.Close() }()
-						env.peer = peer
-						env.sessionID = chosen.SessionID
-						return a.runSession(ctx, conn, env, chosen.LeaseID, sf)
-					}
-					_ = conn.Close()
-					if ctx.Err() != nil {
-						return ctx.Err()
-					}
-					if stErr != nil && !strings.Contains(strings.ToLower(stErr.Error()), "lease not found") {
-						return stErr
-					}
-					// Stale lease on lender; remove from local book and request a fresh one.
-					_ = env.book.Remove(chosen.LeaseID)
-					fmt.Fprintf(a.err, "Previous %s lease on %s has ended; starting a new one.\n", sanitizeMenuText(chosen.EffectiveAgent()), sanitizeMenuText(peer.Name))
-					if !agentSpecified {
-						agentName = chosen.EffectiveAgent()
-					}
-				}
-			}
-		}
-	}
-
-	peer, err := a.resolveOrPickLender(env.paths.PeersPath(), *sf.peer, env.bcfg.DefaultPeer, *sf.exec == "")
 	if err != nil {
 		return err
 	}
-	env.peer = peer
-
-	req := protocol.LeaseRequest{
-		Agent:          agentName,
-		Provider:       providerName,
-		WeeklyPct:      *weekly,
-		FiveHourPct:    *fiveHour,
-		MaxUSD:         usd,
-		Budget:         budget,
-		MaxTurns:       *turns,
-		MaxTokens:      *tokens,
-		MaxHours:       *hours,
-		AllowRollover:  *rollover,
-		Private:        *private,
-		RequestedModel: *sf.model,
-		WorkdirHint:    env.project,
-	}
-	conn, err := borrower.Connect(ctx, env.peer, a.dialOptions(env.bcfg))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = conn.Close() }()
-
-	interactive := *sf.exec == "" && (!hasAnyLeaseLimitFlag(explicit) || protocol.UsesUSD(agentName, mode))
-	if err := a.prepareLease(ctx, conn, env.peer.Name, &req, agentSpecified, interactive); err != nil {
-		return err
-	}
-
-	a.waitingForApproval(req, env.peer.Name)
-	approval, err := conn.RequestLease(ctx, req)
-	if err != nil {
-		return err
-	}
-	if err := env.book.Add(borrower.BorrowedLease{
-		LeaseID:   approval.LeaseID,
-		PeerID:    env.peer.ID,
-		PeerName:  env.peer.Name,
-		Agent:     canonicalAgent(approval.Agent),
-		Provider:  req.Provider,
-		Balance:   protocol.Balance{Version: approval.USDVersion, Limit: approval.Budget},
-		GrantedAt: time.Now().UTC(),
-		ExpiresAt: approval.ExpiresAt,
-	}); err != nil {
-		return err
-	}
-	fmt.Fprintf(a.err, "Lease %s approved%s.\n", sanitizeMenuText(approval.LeaseID), untilText(approval.ExpiresAt))
-	a.adoptLeaseModel(sf, approval)
-	return a.runSession(ctx, conn, env, approval.LeaseID, sf)
+	return a.useProxy(ctx, env, proxyRun{
+		agent:          agentName,
+		agentSpecified: agentSpecified,
+		agentArgs:      agentArgs,
+		prompt:         *prompt,
+		wantsFresh:     wantsFresh,
+		interactive:    !hasPrompt && (!hasLimit || usesUSD),
+		pickSource:     !hasPrompt && source == "" && !explicit["provider"] && !explicit["allow-rollover"] && !*continueLast && !hasLimit && a.canUseRawPicker(),
+		source:         source,
+		bar:            *bar,
+		noBar:          *noBar,
+		req: protocol.LeaseRequest{
+			Agent:          agentName,
+			Provider:       providerName,
+			WeeklyPct:      *weekly,
+			FiveHourPct:    *fiveHour,
+			MaxTokens:      *tokens,
+			MaxUSD:         usd,
+			Budget:         budget,
+			MaxHours:       *hours,
+			AllowRollover:  *rollover,
+			RequestedModel: *model,
+			WorkdirHint:    env.project,
+		},
+	})
 }
 
 // cmdLend starts the lender daemon in the foreground, or reports cleanly if
@@ -440,7 +310,6 @@ func hasContinueEquivalentArg(agent string, specified bool, args []string) bool 
 func cmdStop(ctx context.Context, a *app, args []string) error {
 	fs := a.flags("stop", "[lease-id]")
 	peerName := fs.String("peer", "", "lender the borrowed lease is from")
-	summary := fs.Bool("summary", false, "ask the lender for a written summary in the open session's handoff")
 	reason := fs.String("reason", "", "reason shown to the borrower when revoking as lender")
 	pos, err := parse(fs, args)
 	if err != nil {
@@ -451,14 +320,14 @@ func cmdStop(ctx context.Context, a *app, args []string) error {
 	}
 	explicit := make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
-	if explicit["reason"] && (explicit["peer"] || explicit["summary"]) {
-		return usagef("--reason cannot be combined with --peer or --summary")
+	if explicit["reason"] && explicit["peer"] {
+		return usagef("--reason cannot be combined with --peer")
 	}
 	if len(pos) == 1 {
 		if explicit["reason"] {
 			return cmdRevoke(ctx, a, args)
 		}
-		if explicit["peer"] || explicit["summary"] {
+		if explicit["peer"] {
 			return cmdRelease(ctx, a, args)
 		}
 		paths, err := a.resolvePaths()
@@ -508,7 +377,7 @@ func cmdStop(ctx context.Context, a *app, args []string) error {
 		}
 	}
 
-	if !explicit["peer"] && !explicit["summary"] {
+	if !explicit["peer"] {
 		lent, err := activeLentLeases(ctx, paths)
 		switch {
 		case err == nil:
@@ -545,18 +414,7 @@ func cmdStop(ctx context.Context, a *app, args []string) error {
 	}
 
 	if chosen.borrowed != nil {
-		return releaseBorrowedLease(ctx, a, paths, bcfg, book, *chosen.borrowed, *summary)
+		return releaseBorrowedLease(ctx, a, paths, bcfg, book, *chosen.borrowed)
 	}
 	return revokeLease(ctx, a, paths, chosen.lent.ID, *reason)
-}
-
-// chatLeases drops leases that require the native CLI.
-func chatLeases(in []borrower.BorrowedLease) []borrower.BorrowedLease {
-	out := in[:0:0]
-	for _, l := range in {
-		if !l.IsProxy() && !(l.EffectiveAgent() == "opencode" && (isOpenCodeGo(l.Provider) || isOpenCodeZen(l.Provider))) {
-			out = append(out, l)
-		}
-	}
-	return out
 }

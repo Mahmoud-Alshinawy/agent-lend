@@ -47,11 +47,6 @@ func StartProcessTree(cmd *exec.Cmd) (*ProcessTree, error) {
 	}, nil
 }
 
-// Terminate sends SIGTERM to the entire process group.
-func (p *ProcessTree) Terminate() error {
-	return p.signal(syscall.SIGTERM)
-}
-
 // Kill sends SIGKILL to the entire process group.
 func (p *ProcessTree) Kill() error {
 	return p.signal(syscall.SIGKILL)

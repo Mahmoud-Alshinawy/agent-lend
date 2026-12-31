@@ -11,6 +11,24 @@ import (
 	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
+func canonicalOpenCodeProvider(allowed []string, provider string) string {
+	p := strings.TrimSpace(provider)
+	if p == "" {
+		return ""
+	}
+	for _, entry := range allowed {
+		trimmed := strings.TrimSpace(entry)
+		if strings.EqualFold(trimmed, p) {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func isOpenCodeProviderAllowed(allowed []string, provider string) bool {
+	return canonicalOpenCodeProvider(allowed, provider) != ""
+}
+
 func verifiedProvider(cfg config.LenderConfig, provider string) bool {
 	p := strings.ToLower(provider)
 	if p == proxypolicy.OpenCodeConsoleProvider && !isOpenCodeProviderAllowed(cfg.AllowedOpenCodeProviders, p) {
@@ -38,9 +56,6 @@ func financialProblem(agent string, req protocol.LeaseRequest, cfg config.Lender
 	if agent == "opencode" && !verifiedProvider(cfg, req.Provider) {
 		return "unverified endpoint or unavailable USD pricing"
 	}
-	if agent == "opencode" && req.Provider == proxypolicy.OpenCodeConsoleProvider && req.Mode != protocol.ModeProxy {
-		return "OpenCode Console paid API lending requires proxy mode"
-	}
 	return ""
 }
 
@@ -56,27 +71,18 @@ func financialPopup(peer, agent string, req protocol.LeaseRequest, dur, timeout 
 	}
 	if agent == "opencode" {
 		agent = "OpenCode (paid API credits)"
-		if req.Mode == protocol.ModeProxy {
-			switch req.Provider {
-			case proxypolicy.OpenCodeConsoleProvider:
-				agent = "OpenCode Console (paid API credits)"
-			case "anthropic":
-				agent = "OpenCode or Claude Code (paid API credits)"
-			case "openai":
-				agent = "OpenCode or Codex (paid API credits)"
-			}
+		switch req.Provider {
+		case proxypolicy.OpenCodeConsoleProvider:
+			agent = "OpenCode Console (paid API credits)"
+		case "anthropic":
+			agent = "OpenCode or Claude Code (paid API credits)"
+		case "openai":
+			agent = "OpenCode or Codex (paid API credits)"
 		}
 	}
-	mode := "Chat"
-	if req.Mode == protocol.ModeProxy {
-		mode = "Native proxy"
-	}
-	text := fmt.Sprintf("Borrower: %s\nAgent: %s\nProvider: %s\nBudget: %s\nDuration: %s\nMode: %s", cleanLabel(peer), agent, proxypolicy.ProviderLabel(req.Provider), req.Budget, dur, mode)
+	text := fmt.Sprintf("Borrower: %s\nAgent: %s\nProvider: %s\nBudget: %s\nDuration: %s\nMode: Native proxy", cleanLabel(peer), agent, proxypolicy.ProviderLabel(req.Provider), req.Budget, dur)
 	if req.Provider == "openrouter" {
 		text += "\nApprove only for an account without BYOK or paid routing extras."
-	}
-	if req.Private {
-		text += "\nPrivate session"
 	}
 	return platform.ApprovalRequest{Title: "Incoming borrowing request", Body: text + "\n\nApprove this request?", ApproveLabel: "Approve " + req.Budget.String(), DenyLabel: "Deny", Timeout: timeout}
 }

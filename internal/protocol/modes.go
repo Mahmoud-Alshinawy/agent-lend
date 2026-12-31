@@ -6,10 +6,14 @@ const (
 	// requests are tunnelled over StreamAPI to the lender, which adds its
 	// own credentials. Nothing agent-related runs on the lender.
 	ModeProxy = "proxy"
-	// ModeChat: the agent runs headless on the lender and the borrower
-	// drives it through the turn protocol on StreamChat.
+	// ModeChat was removed: the agent ran on the lender and the borrower drove
+	// it over StreamChat. Older peers still name it, or send no mode at all.
 	ModeChat = "chat"
 )
+
+// ChatRemovedReason answers chat requests of borrowers that still have chat
+// mode, and is shown to them as it is.
+const ChatRemovedReason = "chat mode was removed; update agent-lend"
 
 // ProxyProtocolVersion is the version of the StreamAPI wire contract.
 const ProxyProtocolVersion = 1

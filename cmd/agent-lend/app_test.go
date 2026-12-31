@@ -68,13 +68,11 @@ func TestRun_UsageAndExitCodes(t *testing.T) {
 		{name: "help hides internal commands", args: []string{"help"}, wantCode: exitOK, wantOut: "Borrow:"},
 		{name: "unknown command", args: []string{"frobnicate"}, wantCode: exitUsage, wantErr: `unknown command "frobnicate"`},
 		{name: "bad flag", args: []string{"status", "--bogus"}, wantCode: exitUsage, wantErr: "flag provided but not defined"},
-		{name: "command help", args: []string{"request", "-h"}, wantCode: exitOK, wantErr: "-allow-rollover"},
+		{name: "command help", args: []string{"use", "-h"}, wantCode: exitOK, wantErr: "-allow-rollover"},
 		{name: "version", args: []string{"--version"}, wantCode: exitOK, wantOut: "agent-lend dev"},
 		{name: "join needs an invite", args: []string{"join", "ABCD-EFGH"}, wantCode: exitUsage, wantErr: "join needs the invite"},
 		{name: "revoke rejects extra args", args: []string{"revoke", "a", "b"}, wantCode: exitUsage, wantErr: "at most one lease id"},
-		{name: "request rejects other agents", args: []string{"request", "--agent", "bogus-agent"}, wantCode: exitUsage, wantErr: "unsupported agent"},
-		{name: "request bounds percentages", args: []string{"request", "--weekly", "150"}, wantCode: exitUsage, wantErr: "--weekly"},
-		{name: "request validates mode", args: []string{"request", "--mode", "yolo"}, wantCode: exitUsage},
+		{name: "use bounds percentages", args: []string{"use", "--weekly", "150"}, wantCode: exitUsage, wantErr: "--weekly"},
 		{name: "pair without daemon", args: []string{"pair"}, wantCode: exitError, wantErr: "daemon is not running"},
 	}
 	for _, tt := range tests {
@@ -91,7 +89,7 @@ func TestRun_UsageAndExitCodes(t *testing.T) {
 			if !strings.Contains(h.stderr.String(), tt.wantErr) {
 				t.Errorf("stderr missing %q:\n%s", tt.wantErr, h.stderr.String())
 			}
-			if strings.Contains(h.stdout.String(), "_mcp-bridge") {
+			if strings.Contains(h.stdout.String(), "_statusline") {
 				t.Error("help lists a hidden command")
 			}
 		})
@@ -103,14 +101,14 @@ func TestParse_Interspersed(t *testing.T) {
 	a := newApp(streams{err: &bytes.Buffer{}})
 	fs := a.flags("x", "")
 	pin := fs.String("pin", "", "")
-	var allow listFlag
-	fs.Var(&allow, "allow", "")
-	pos, err := parse(fs, []string{"CODE", "--pin", "sha256:aa", "--allow", "/a,/b", "--allow=/c", "--", "--literal"})
+	var agents listFlag
+	fs.Var(&agents, "agents", "")
+	pos, err := parse(fs, []string{"CODE", "--pin", "sha256:aa", "--agents", "/a,/b", "--agents=/c", "--", "--literal"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(pos, " ") != "CODE --literal" || *pin != "sha256:aa" || allow.String() != "/a,/b,/c" {
-		t.Errorf("pos=%q pin=%q allow=%q", pos, *pin, allow)
+	if strings.Join(pos, " ") != "CODE --literal" || *pin != "sha256:aa" || agents.String() != "/a,/b,/c" {
+		t.Errorf("pos=%q pin=%q agents=%q", pos, *pin, agents)
 	}
 }
 
@@ -135,7 +133,7 @@ func TestConfig_SetGet(t *testing.T) {
 		{[]string{"config", "set", "lender.approval_timeout", "soon"}, exitUsage, ""},
 		{[]string{"config", "get", "lender.nope"}, exitUsage, ""},
 		{[]string{"config", "get", "nope"}, exitUsage, ""},
-		{[]string{"config", "set", "lender.max_concurrent_sessions", "0"}, exitError, ""},
+		{[]string{"config", "set", "lender.reserve_pct", "0"}, exitUsage, ""},
 	}
 	for _, s := range steps {
 		if code := h.run(t, "", s.args...); code != s.wantCode || (s.wantOut != "" && h.stdout.String() != s.wantOut) {
@@ -217,10 +215,7 @@ func (approveAll) RequestApproval(context.Context, platform.ApprovalRequest) (pl
 	return platform.ApprovalResult{Outcome: platform.ApprovedOnce}, nil
 }
 func (approveAll) Notify(context.Context, platform.Notification) error { return nil }
-func (approveAll) CreateEphemeralDir(prefix string) (*platform.EphemeralDir, error) {
-	d, err := os.MkdirTemp("", prefix)
-	return &platform.EphemeralDir{Path: d}, err
-}
+func (approveAll) EphemeralDirs() []string                             { return nil }
 
 func TestPairJoinStatusRevoke(t *testing.T) {
 	t.Parallel()

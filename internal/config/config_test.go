@@ -61,9 +61,6 @@ func TestLenderConfig_ValidateAndPersist(t *testing.T) {
 	if def.ReservePct != 25 {
 		t.Errorf("ReservePct = %d, want 25", def.ReservePct)
 	}
-	if def.MaxConcurrentSessions != 2 {
-		t.Errorf("MaxConcurrentSessions = %d, want 2", def.MaxConcurrentSessions)
-	}
 
 	path := filepath.Join(t.TempDir(), "lender.json")
 	def.AllowedModels = []string{"claude-sonnet-4-6"}
@@ -75,7 +72,7 @@ func TestLenderConfig_ValidateAndPersist(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadLenderConfig() error = %v", err)
 	}
-	if loaded.ListenAddr != def.ListenAddr || loaded.ReservePct != def.ReservePct || loaded.MaxConcurrentSessions != def.MaxConcurrentSessions {
+	if loaded.ListenAddr != def.ListenAddr || loaded.ReservePct != def.ReservePct {
 		t.Errorf("loaded = %+v, want %+v", loaded, def)
 	}
 
@@ -88,7 +85,6 @@ func TestLenderConfig_ValidateAndPersist(t *testing.T) {
 		{"zero reserve pct", func(c *LenderConfig) { c.ReservePct = 0 }},
 		{"100 reserve pct", func(c *LenderConfig) { c.ReservePct = 100 }},
 		{"over 100 reserve pct", func(c *LenderConfig) { c.ReservePct = 101 }},
-		{"zero sessions", func(c *LenderConfig) { c.MaxConcurrentSessions = 0 }},
 		{"max lease less than default", func(c *LenderConfig) { c.MaxLeaseDuration = DurationOf(time.Minute) }},
 		{"zero approval timeout", func(c *LenderConfig) { c.ApprovalTimeout = DurationOf(0) }},
 		{"empty claude binary", func(c *LenderConfig) { c.ClaudeBinary = "" }},
@@ -173,31 +169,32 @@ func TestLenderConfigOpenCodeGoOptIn(t *testing.T) {
 	}
 }
 
-func TestLenderConfig_SummaryOnCutoffDefaultsOn(t *testing.T) {
+// Config files written while chat mode existed carry its keys.
+func TestLenderConfig_LoadsChatOnlyKeys(t *testing.T) {
 	t.Parallel()
-	if !DefaultLenderConfig().SummaryOnCutoff {
-		t.Fatal("summary_on_cutoff should default to true")
-	}
-
-	dir := t.TempDir()
-	omitted := filepath.Join(dir, "omitted.json")
-	if err := os.WriteFile(omitted, []byte(`{"listen_addr":":7433","reserve_pct":25}`), 0o600); err != nil {
+	path := filepath.Join(t.TempDir(), "lender.json")
+	old := `{"listen_addr":":7433","reserve_pct":40,"max_concurrent_sessions":0,"summary_on_cutoff":false,"antigravity_binary":"","allow_experimental_agents":true}`
+	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := LoadLenderConfig(omitted)
+	cfg, err := LoadLenderConfig(path)
 	if err != nil {
 		t.Fatalf("LoadLenderConfig: %v", err)
 	}
-	if !cfg.SummaryOnCutoff {
-		t.Error("a config file without summary_on_cutoff should keep the default (true)")
+	if cfg.ReservePct != 40 {
+		t.Errorf("ReservePct = %d, want the file's 40", cfg.ReservePct)
 	}
-
-	off := filepath.Join(dir, "off.json")
-	if err := os.WriteFile(off, []byte(`{"listen_addr":":7433","reserve_pct":25,"summary_on_cutoff":false}`), 0o600); err != nil {
+	if err := SaveLenderConfig(path, cfg); err != nil {
 		t.Fatal(err)
 	}
-	if cfg, err = LoadLenderConfig(off); err != nil || cfg.SummaryOnCutoff {
-		t.Errorf("summary_on_cutoff:false loaded as %v (err %v)", cfg.SummaryOnCutoff, err)
+	var saved map[string]json.RawMessage
+	if err := ReadJSON(path, &saved); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range ChatOnlyLenderKeys {
+		if _, ok := saved[key]; ok {
+			t.Errorf("%s was saved again", key)
+		}
 	}
 }
 

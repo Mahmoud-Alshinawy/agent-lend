@@ -4,11 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
+	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/platform"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 	"github.com/agent-lend/agent-lend/internal/proxypolicy"
@@ -25,51 +26,53 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		return
 	}
 
+	agent := strings.ToLower(strings.TrimSpace(req.Agent))
+	if agent == "" {
+		agent = "claude"
+	}
+	refuse := func(reason string, resetsAt *time.Time) {
+		_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
+			RequestID: req.RequestID,
+			Agent:     agent,
+			Reason:    reason,
+			ResetsAt:  resetsAt,
+		})
+	}
+	// Before anything else: a request that would run an agent on this machine
+	// must not reach detection, the approval dialog or an auto-approve rule.
+	if reason := modeProblem(req.Mode); reason != "" {
+		refuse(reason, nil)
+		return
+	}
+	if reason := limitProblem(agent, req); reason != "" {
+		refuse(reason, nil)
+		return
+	}
+
 	pc.daemon.quota.CheckTimers()
 	snap := pc.daemon.quota.Snapshot()
 
-	// Determine requested duration bounded by lender config. Clamp in float64
-	// before converting to time.Duration so huge values cannot overflow int64.
+	// Clamp to the lender's maximum in float64 before converting to
+	// time.Duration so huge values cannot overflow int64.
 	dur := pc.daemon.cfg.DefaultLeaseDuration.Duration
 	maxDur := pc.daemon.cfg.MaxLeaseDuration.Duration
-	if req.MaxHours > 0 && !math.IsNaN(req.MaxHours) && !math.IsInf(req.MaxHours, 0) {
-		maxHours := maxDur.Hours()
+	if req.MaxHours > 0 {
 		hours := req.MaxHours
-		if maxHours > 0 && hours > maxHours {
-			hours = maxHours
+		if maxDur > 0 {
+			hours = min(hours, maxDur.Hours())
 		}
-		requested := time.Duration(hours * float64(time.Hour))
-		if requested > 0 {
-			dur = requested
-		}
+		dur = time.Duration(hours * float64(time.Hour))
 	}
 	if maxDur > 0 && dur > maxDur {
 		dur = maxDur
 	}
 
-	agent := strings.ToLower(strings.TrimSpace(req.Agent))
-	if agent == "" {
-		agent = "claude"
-	}
-
 	policy := pc.daemon.policyConfig()
-	proxyMode := req.Mode == protocol.ModeProxy
-	if proxyMode {
-		if reason := proxyLeaseProblem(agent, req); reason != "" {
-			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
-				RequestID: req.RequestID,
-				Agent:     agent,
-				Approved:  false,
-				Reason:    reason,
-			})
-			return
-		}
-	}
-	var ad adapters.Adapter
 	var reading UsageReading
-	var leaseModel string // agy: the model sessions run when they name none
+	var leaseModel string
 	var goKeyFingerprint string
-	if agent == openCodeGo {
+	switch agent {
+	case openCodeGo:
 		ctx, cancel := context.WithTimeout(context.Background(), agentDetectTimeout)
 		err := pc.daemon.validateOpenCodeGoLease(ctx, policy, req)
 		if err == nil {
@@ -82,108 +85,61 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 			if errors.As(err, &blocked) {
 				reset = timePtr(blocked.resetsAt)
 			}
-			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{RequestID: req.RequestID, Agent: agent, Reason: err.Error(), ResetsAt: reset})
+			refuse(err.Error(), reset)
 			return
 		}
 		leaseModel = strings.TrimPrefix(strings.TrimSpace(req.RequestedModel), proxypolicy.OpenCodeGoProvider+"/")
-	} else if agent == "claude" {
-		if req.MaxTokens > 0 {
-			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
-				RequestID: req.RequestID,
-				Agent:     agent,
-				Approved:  false,
-				Reason:    "claude does not support --tokens caps (use --5h, --weekly, --usd, --turns, or --hours)",
-			})
-			return
-		}
+	case "claude":
 		checkCtx, cancel := context.WithTimeout(context.Background(), proxyCredsTimeout)
-		res := pc.daemon.launcher.detectClaude(checkCtx, pc.daemon.proxy.creds)
+		res := detectClaude(checkCtx, pc.daemon.cfg.ClaudeBinary, pc.daemon.proxy.creds)
 		cancel()
-		if res.Binary == "" || !res.AuthOK {
-			reason := reasonNotInstalled
-			if res.Binary != "" {
-				reason = "lender's Claude subscription login is missing or expired. Sign in on the lender and retry"
-			}
-			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
-				RequestID: req.RequestID,
-				Agent:     agent,
-				Approved:  false,
-				Reason:    "claude: " + reason,
-			})
+		if res.Binary == "" {
+			refuse("claude: "+reasonNotInstalled, nil)
 			return
 		}
-		// Refuse, without a popup, a lease that would start inside the reserve.
-		if proxyMode {
-			// Proxy mode runs nothing on the lender, not even a probe: the
-			// first proxied response carries the windows.
-			reading = pc.daemon.quota.Reading(freshReadingAge)
-		} else {
-			reading = pc.daemon.currentUsage(pc.closeCh)
+		if !res.AuthOK {
+			refuse("claude: lender's Claude subscription login is missing or expired. Sign in on the lender and retry", nil)
+			return
 		}
+		// Refuse, without a popup, a lease that would start inside the
+		// reserve. On a cold start the first response carries the windows.
+		reading = pc.daemon.quota.Reading(freshReadingAge)
 		if reason, resetsAt := pc.daemon.quota.noQuotaReason(reading); reason != "" {
-			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
-				RequestID: req.RequestID,
-				Agent:     agent,
-				Approved:  false,
-				Reason:    reason,
-				ResetsAt:  resetsAt,
-			})
+			refuse(reason, resetsAt)
 			return
 		}
-	} else if agent == "agy" && proxyMode {
+	case "agy":
 		if err := pc.daemon.geminiLease(req); err != nil {
-			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{RequestID: req.RequestID, Agent: agent, Reason: err.Error()})
+			refuse(err.Error(), nil)
 			return
 		}
 		leaseModel = req.RequestedModel
-	} else {
-		var err error
-		ad, err = validateAdapterLeaseRequest(context.Background(), pc.daemon.adapters, policy, req)
-		if err != nil {
-			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
-				RequestID: req.RequestID,
-				Agent:     agent,
-				Approved:  false,
-				Reason:    err.Error(),
-			})
+	default:
+		if err := validateAdapterLeaseRequest(context.Background(), pc.daemon.adapters, policy, req); err != nil {
+			refuse(err.Error(), nil)
 			return
 		}
-		agent = ad.Name()
-		var reason string
-		var resetsAt *time.Time
-		if protocol.UsesUSD(agent, req.Mode) {
-			if agent == "opencode" {
-				req.Provider = strings.ToLower(canonicalOpenCodeProvider(policy.AllowedOpenCodeProviders, req.Provider))
-				leaseModel, reason = selectUSDModel(policy, req)
+		if agent == "opencode" {
+			req.Provider = strings.ToLower(canonicalOpenCodeProvider(policy.AllowedOpenCodeProviders, req.Provider))
+			var reason string
+			if leaseModel, reason = selectUSDModel(policy, req); reason != "" {
+				refuse(reason, nil)
+				return
 			}
-		} else if lister, ok := ad.(adapters.ModelLister); ok {
-			leaseModel, reason, resetsAt = chooseLeaseModel(context.Background(), pc.daemon.quota, ad, lister, pc.daemon.cfg.AllowedModels, req.RequestedModel)
-		} else {
-			reason, resetsAt = adapterNoQuotaReason(context.Background(), pc.daemon.quota, ad, req.RequestedModel)
-		}
-		if reason != "" {
-			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
-				RequestID: req.RequestID,
-				Agent:     agent,
-				Approved:  false,
-				Reason:    reason,
-				ResetsAt:  resetsAt,
-			})
-			return
 		}
 	}
 
 	if agent == "codex" {
 		reading = pc.daemon.quota.AgentReading(agent, freshReadingAge)
 		if reason, reset := pc.daemon.quota.noQuotaReason(reading); reason != "" {
-			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{RequestID: req.RequestID, Agent: agent, Reason: reason, ResetsAt: reset})
+			refuse(reason, reset)
 			return
 		}
 		// Older borrowers and explicit --5h can bypass the picker. Refuse
 		// rather than silently changing the requested cap. On a cold start
 		// neither window is known until the first upstream response.
-		if proxyMode && req.FiveHourPct > 0 && reading.FiveHour == nil && reading.SevenDay != nil {
-			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{RequestID: req.RequestID, Agent: agent, Reason: codexWeeklyOnlyHint})
+		if req.FiveHourPct > 0 && reading.FiveHour == nil && reading.SevenDay != nil {
+			refuse(codexWeeklyOnlyHint, nil)
 			return
 		}
 	}
@@ -194,16 +150,12 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 	}
 
 	if reason := financialProblem(agent, req, policy); reason != "" {
-		_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{RequestID: req.RequestID, Agent: agent, Reason: reason})
+		refuse(reason, nil)
 		return
 	}
-	if agent == "opencode" && protocol.UsesUSD(agent, req.Mode) {
+	if agent == "opencode" {
 		if minBudget, err := proxypolicy.MinUSDBudget(req.Provider, leaseModel); err == nil && req.Budget < minBudget {
-			_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
-				RequestID: req.RequestID,
-				Agent:     agent,
-				Reason:    fmt.Sprintf("budget %s is below the minimum %s required for %s", req.Budget, minBudget, leaseModel),
-			})
+			refuse(fmt.Sprintf("budget %s is below the minimum %s required for %s", req.Budget, minBudget, leaseModel), nil)
 			return
 		}
 	}
@@ -220,7 +172,7 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 	manual := agent == openCodeGo || manualUSD(agent, req)
 	approved := !manual && pc.daemon.cfg.AutoApproveTrusted
 	autoApprovedByPolicy := false
-	if !manual && !approved && livePeer.AutoApprove.Allows(agent, ad != nil && ad.Experimental(), req.AllowRollover, dur, req.FiveHourPct, req.WeeklyPct, req.MaxUSD, req.MaxTurns) {
+	if !manual && !approved && livePeer.AutoApprove.Allows(agent, false, req.AllowRollover, dur, req.FiveHourPct, req.WeeklyPct, req.MaxUSD, req.MaxTurns) {
 		approved = true
 		autoApprovedByPolicy = true
 	}
@@ -232,7 +184,7 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 			reading = pc.daemon.refreshAccountUsage(pctx, agent)
 			pcancel()
 		}
-		popupReq := buildApprovalPopup(pc.peer.Name, agent, ad != nil && ad.Experimental(), req, snap, reading, dur, pc.daemon.cfg.ApprovalTimeout.Duration)
+		popupReq := buildApprovalPopup(pc.peer.Name, agent, req, snap, reading, dur, pc.daemon.cfg.ApprovalTimeout.Duration)
 		maxUSD := req.MaxUSD
 		if req.Budget > 0 {
 			maxUSD = req.Budget.Float64()
@@ -286,11 +238,11 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		return
 	}
 	if agent == openCodeGo && !pc.daemon.policyConfig().OpenCodeGoEnabled {
-		_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{RequestID: req.RequestID, Agent: agent, Reason: reasonOpenCodeGoOff})
+		refuse(reasonOpenCodeGoOff, nil)
 		return
 	}
 	if agent == openCodeGo && pc.daemon.proxy.goBillingBlocked.Load() {
-		_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{RequestID: req.RequestID, Agent: agent, Reason: reasonOpenCodeGoBillingBlocked})
+		refuse(reasonOpenCodeGoBillingBlocked, nil)
 		return
 	}
 
@@ -327,11 +279,9 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		FiveHourCapPct:   req.FiveHourPct,
 		MaxUSD:           req.MaxUSD,
 		Budget:           req.Budget,
-		MaxTurns:         req.MaxTurns,
 		MaxTokens:        req.MaxTokens,
 		AllowRollover:    req.AllowRollover,
-		Private:          req.Private,
-		Mode:             leaseMode(proxyMode),
+		Mode:             protocol.ModeProxy,
 		ExpiresAt:        &expiresAt,
 	}
 	create := pc.daemon.quota.CreateLease
@@ -344,18 +294,6 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 			RequestID: req.RequestID,
 			Approved:  false,
 			Reason:    fmt.Sprintf("create lease failed: %v", err),
-		})
-		return
-	}
-
-	if proxyMode {
-		// No workspace: nothing of the borrower's runs here.
-	} else if _, err := pc.daemon.getOrCreateLeaseWorkspace(rec); err != nil {
-		_, _ = pc.daemon.quota.RevokeLease(rec.ID, "failed to prepare lease workspace")
-		_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
-			RequestID: req.RequestID,
-			Approved:  false,
-			Reason:    fmt.Sprintf("prepare workspace failed: %v", err),
 		})
 		return
 	}
@@ -382,7 +320,7 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		ResetsAt:               resetsAt,
 		AllowedModels:          allowedModels,
 		Model:                  rec.Model,
-		Mode:                   leaseMode(proxyMode),
+		Mode:                   protocol.ModeProxy,
 	})
 	if autoApprovedByPolicy && pc.daemon.plat != nil {
 		peerName, leaseAgent, leaseDur := pc.peer.Name, rec.Agent, dur
@@ -397,7 +335,7 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 	}
 }
 
-func buildApprovalPopup(peerName, agent string, experimental bool, req protocol.LeaseRequest, snap QuotaSnapshot, reading UsageReading, dur, timeout time.Duration) platform.ApprovalRequest {
+func buildApprovalPopup(peerName, agent string, req protocol.LeaseRequest, snap QuotaSnapshot, reading UsageReading, dur, timeout time.Duration) platform.ApprovalRequest {
 	if protocol.UsesUSD(agent, req.Mode) {
 		return financialPopup(peerName, agent, req, dur, timeout)
 	}
@@ -411,9 +349,7 @@ func buildApprovalPopup(peerName, agent string, experimental bool, req protocol.
 	} else {
 		fmt.Fprintf(&b, "Agent: %s\n", agent)
 	}
-	if req.Mode == protocol.ModeProxy {
-		b.WriteString("Mode: proxy (the borrower runs the agent on their machine; only API calls use your login)\n")
-	}
+	b.WriteString("Mode: proxy (the borrower runs the agent on their machine; only API calls use your login)\n")
 	approveLabel := "Approve Lease"
 	if agent == openCodeGo {
 		if m := strings.TrimPrefix(strings.TrimSpace(req.RequestedModel), proxypolicy.OpenCodeGoProvider+"/"); m != "" {
@@ -424,28 +360,15 @@ func buildApprovalPopup(peerName, agent string, experimental bool, req protocol.
 		b.WriteString("Paid fallback risk: OpenCode can charge your Console balance when Use balance is on. Agent-lend cannot verify that setting. Approve only after confirming Use balance is OFF and your paid budget is zero.\n")
 		approveLabel = "Confirm and approve Go"
 	}
-	if experimental {
-		b.WriteString("WARNING: EXPERIMENTAL agent — tool lockdown is hook-enforced, not flag-verified.\n")
-	}
 	if req.WeeklyPct > 0 {
 		fmt.Fprintf(&b, "Requested Weekly Cap: %.1f%%\n", req.WeeklyPct)
 	}
 	if req.FiveHourPct > 0 {
 		fmt.Fprintf(&b, "Requested 5h Burst Cap: %.1f%%\n", req.FiveHourPct)
 	}
-	if req.MaxUSD > 0 {
-		fmt.Fprintf(&b, "Requested USD Cap: $%.2f\n", req.MaxUSD)
-	}
-	if req.MaxTurns > 0 {
-		fmt.Fprintf(&b, "Requested Turn Cap: %d\n", req.MaxTurns)
-	}
 	if req.MaxTokens > 0 {
 		fmt.Fprintf(&b, "Requested Token Cap: %d\n", req.MaxTokens)
-		if req.Mode == protocol.ModeProxy {
-			b.WriteString("Requires output limit support. Input is estimated, so provider overhead can push usage over the cap.\n")
-		} else {
-			b.WriteString("Checked after each response. The last response may exceed the limit.\n")
-		}
+		b.WriteString("Requires output limit support. Input is estimated, so provider overhead can push usage over the cap.\n")
 	}
 	fmt.Fprintf(&b, "Duration: %s\n", dur.Round(time.Minute))
 	if reading.FiveHour != nil {
@@ -461,9 +384,6 @@ func buildApprovalPopup(peerName, agent string, experimental bool, req protocol.
 	if req.AllowRollover {
 		b.WriteString("Rollover: ALLOWED across weekly reset\n")
 	}
-	if req.Private {
-		b.WriteString("Privacy Mode: ON (conversation kept only in the lease workspace)\n")
-	}
 	return platform.ApprovalRequest{
 		Title:        fmt.Sprintf("agent-lend: Lease request from %s", peerName),
 		Body:         strings.TrimSpace(b.String()),
@@ -473,29 +393,91 @@ func buildApprovalPopup(peerName, agent string, experimental bool, req protocol.
 	}
 }
 
-func leaseMode(proxy bool) string {
-	if proxy {
-		return protocol.ModeProxy
+// modeProblem refuses every lease that is not a proxy lease. Borrowers that
+// predate proxy mode send no mode at all; they mean chat.
+func modeProblem(mode string) string {
+	switch mode {
+	case protocol.ModeProxy:
+		return ""
+	case "", protocol.ModeChat:
+		return protocol.ChatRemovedReason
+	}
+	return fmt.Sprintf("unknown lease mode %q; update agent-lend on the lender", truncateUTF8(mode, 32))
+}
+
+// limitProblem refuses a request with a limit this lender can't enforce for
+// the agent, so nobody approves a lease that is looser than it reads.
+func limitProblem(agent string, req protocol.LeaseRequest) string {
+	switch agent {
+	case "claude", "codex", "opencode", "agy", openCodeGo:
+	default:
+		return agent + " can't be lent"
+	}
+	if req.MaxHours != 0 && !(req.MaxHours*float64(time.Hour) >= 1) {
+		return "--hours must be greater than zero"
+	}
+	if protocol.UsesUSD(agent, req.Mode) || agent == openCodeGo {
+		// These check their own caps (financialProblem, validateOpenCodeGoLease).
+		return ""
+	}
+	switch {
+	case req.MaxUSD != 0:
+		return "--usd caps can't be enforced on a subscription lease (use --5h, --weekly or --hours)"
+	case req.MaxTurns != 0:
+		return "turn caps can't be enforced: a turn is many API requests (use --5h, --weekly or --hours)"
+	case agent == "claude" && req.MaxTokens != 0:
+		return "claude does not support --tokens caps (use --5h, --weekly or --hours)"
+	case req.MaxTokens < 0:
+		return "--tokens must be greater than zero"
+	case !validPct(req.WeeklyPct) || !validPct(req.FiveHourPct):
+		return "--5h and --weekly caps must be percentages from 0 to 100"
 	}
 	return ""
 }
 
-// proxyLeaseProblem refuses proxy-mode requests the proxy can't honour.
-func proxyLeaseProblem(agent string, req protocol.LeaseRequest) string {
-	switch agent {
-	case "claude", "codex", "opencode", "agy", openCodeGo:
-	default:
-		return agent + " can't be lent in proxy mode; use `agent-lend use " + agent + " --chat`"
+// validateAdapterLeaseRequest checks a Codex or OpenCode request against
+// OpenCode's fail-closed provider allowlist and the adapter's limits, and
+// detects the agent so an unusable one fails before the approval popup.
+func validateAdapterLeaseRequest(ctx context.Context, reg *adapters.Registry, cfg config.LenderConfig, req protocol.LeaseRequest) error {
+	ad, err := reg.Resolve(req.Agent)
+	if err != nil {
+		return err
 	}
-	if protocol.UsesUSD(agent, protocol.ModeProxy) || agent == openCodeGo {
-		// OpenCode Go validates its own zero-paid-budget and percentage caps.
-		return ""
+	if ad.Name() == "opencode" {
+		if !slices.ContainsFunc(config.SupportedOpenCodeProviders(), func(p string) bool {
+			return strings.EqualFold(p, strings.TrimSpace(req.Provider))
+		}) {
+			return fmt.Errorf("OpenCode provider %q is unsupported for paid API lending", req.Provider)
+		}
+		if !isOpenCodeProviderAllowed(cfg.AllowedOpenCodeProviders, req.Provider) {
+			if len(cfg.AllowedOpenCodeProviders) == 0 {
+				return errors.New("opencode is disabled: lender has no allowed_opencode_providers configured")
+			}
+			return fmt.Errorf("opencode provider %q is not in lender's allowed_opencode_providers (%s)", req.Provider, strings.Join(cfg.AllowedOpenCodeProviders, ", "))
+		}
 	}
-	if req.MaxUSD > 0 {
-		return "--usd caps aren't supported in proxy mode (use --5h, --weekly or --tokens)"
+	limits := ad.Limits()
+	if req.WeeklyPct > 0 && !limits.WeeklyPct {
+		return fmt.Errorf("agent %q does not support --weekly percentage caps", ad.Name())
 	}
-	if req.MaxTurns > 0 {
-		return "--turns caps aren't supported in proxy mode: a turn is many API requests (use --5h, --weekly or --tokens)"
+	if req.FiveHourPct > 0 && !limits.FiveHourPct {
+		return fmt.Errorf("agent %q does not support --5h percentage caps", ad.Name())
 	}
-	return ""
+
+	detectCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	res := ad.Detect(detectCtx)
+	if res.CheckFailed {
+		return fmt.Errorf("%s: %s", ad.Name(), reasonCheckFailed)
+	}
+	if res.Binary == "" || !res.AuthOK || res.Problem != "" {
+		return fmt.Errorf("agent %q is not usable on lender. Run agent-lend doctor there", ad.Name())
+	}
+	// Real detection always lists the API-key integrations when it succeeds.
+	if ad.Name() == "opencode" && !slices.ContainsFunc(res.KeyProviders, func(k string) bool {
+		return strings.EqualFold(strings.TrimSpace(k), strings.TrimSpace(req.Provider))
+	}) {
+		return fmt.Errorf("lender has no API key for OpenCode provider %q", req.Provider)
+	}
+	return nil
 }

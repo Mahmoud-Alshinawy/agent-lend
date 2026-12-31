@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -90,19 +91,17 @@ func commands() []command {
 		{name: "status", group: "Lend", summary: "Show leases you hold and lend", run: cmdStatus},
 
 		{name: "join", group: "Borrow", args: "[alend1:invite]", summary: "Pair with a lender using its invite", run: cmdJoin},
-		{name: "use", aliases: []string{"borrow"}, group: "Borrow", args: "[agent] [-- agent args]", summary: "Run a borrowed agent: your CLI, the lender's account", run: cmdUse},
+		{name: "use", aliases: []string{"borrow"}, group: "Borrow", args: "[agent] [prompt] [-- agent args]", summary: "Run a borrowed agent: your CLI, the lender's account", run: cmdUse},
 		{name: "history", aliases: []string{"sessions"}, group: "Borrow", summary: "Browse and continue past borrowed sessions", run: cmdHistory},
 
 		// Backward-compatible aliases (hidden from grouped help, still runnable).
 		{name: "daemon", hidden: true, summary: "Run the lender daemon in the foreground", run: cmdDaemon},
-		{name: "request", hidden: true, summary: "Request a new lease and open a chat", run: cmdRequest},
-		{name: "open", hidden: true, summary: "Open another chat on an active lease", run: cmdOpen},
+		{name: "request", hidden: true, summary: "Removed with chat mode", run: cmdChatRemoved("request")},
+		{name: "open", hidden: true, summary: "Removed with chat mode", run: cmdChatRemoved("open")},
 		{name: "release", hidden: true, args: "[lease-id]", summary: "Borrower: end a lease early", run: cmdRelease},
 		{name: "revoke", hidden: true, args: "[lease-id]", summary: "Lender: end a borrower's lease now", run: cmdRevoke},
 
 		{name: "version", summary: "Print the version", run: cmdVersion},
-		{name: "_mcp-bridge", hidden: true, run: cmdMCPBridge},
-		{name: "_agy-hook", hidden: true, run: cmdAgyHook},
 		{name: "_statusline", hidden: true, run: cmdStatusLine},
 		// Machine-readable JSON/NDJSON bridge for apps that drive agent-lend.
 		{name: "api", hidden: true, summary: "Machine-readable JSON interface", run: cmdAPI},
@@ -222,6 +221,19 @@ func (a *app) flags(name, args string) *flag.FlagSet {
 	return fs
 }
 
+// chatRemoved tells users of old commands and flags what to do instead.
+const chatRemoved = "chat mode was removed. `agent-lend use` runs your own agent CLI on the lender's account"
+
+// chatOnlyFlags existed for chat mode alone. Scripts that still pass them get
+// a reason instead of an unknown-flag error.
+var chatOnlyFlags = []string{"chat", "mode", "allow", "turns", "private", "summary"}
+
+func cmdChatRemoved(name string) func(context.Context, *app, []string) error {
+	return func(context.Context, *app, []string) error {
+		return usagef("%q is gone: %s", name, chatRemoved)
+	}
+}
+
 // parse accepts flags before and after positional arguments, which the
 // standard library alone does not, while honoring POSIX "--" termination.
 func parse(fs *flag.FlagSet, args []string) ([]string, error) {
@@ -241,6 +253,9 @@ func parse(fs *flag.FlagSet, args []string) ([]string, error) {
 		hasEq := strings.Contains(name, "=")
 		if hasEq {
 			name, _, _ = strings.Cut(name, "=")
+		}
+		if fs.Lookup(name) == nil && slices.Contains(chatOnlyFlags, name) {
+			return nil, usagef("--%s is gone: %s", name, chatRemoved)
 		}
 		take := 1
 		if !hasEq {

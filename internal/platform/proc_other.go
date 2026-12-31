@@ -21,8 +21,6 @@ func StartProcessTree(cmd *exec.Cmd) (*ProcessTree, error) {
 	return &ProcessTree{cmd: cmd}, nil
 }
 
-func (p *ProcessTree) Terminate() error { return p.Kill() }
-
 func (p *ProcessTree) Kill() error {
 	if p == nil || p.cmd == nil || p.cmd.Process == nil {
 		return nil

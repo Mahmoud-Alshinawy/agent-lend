@@ -21,7 +21,6 @@ func TestUse_PositionalValidation(t *testing.T) {
 		{"exec plus positional prompt", []string{"use", "--exec", "a", "b"}, "both --exec and a positional prompt"},
 		{"invalid positional agent with prompt", []string{"use", "bogus", "fix it"}, "unsupported agent"},
 		{"invalid --agent flag", []string{"use", "--agent", "bogus"}, "unsupported agent"},
-		{"negative --turns", []string{"use", "--turns", "-1"}, "must not be negative"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -50,7 +49,7 @@ func TestStop_HelpAndFlagRouting(t *testing.T) {
 			t.Fatalf("stop -h exit = %d, want 0 (stderr: %s)", code, errBuf.String())
 		}
 		help := errBuf.String() + out.String()
-		for _, want := range []string{"stop", "-peer", "-summary", "-reason"} {
+		for _, want := range []string{"stop", "-peer", "-reason"} {
 			if !strings.Contains(help, want) {
 				t.Errorf("stop -h missing %q:\n%s", want, help)
 			}

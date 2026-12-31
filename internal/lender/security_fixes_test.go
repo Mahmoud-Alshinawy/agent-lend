@@ -17,7 +17,7 @@ import (
 
 func TestCorruptPeersFailsClosed(t *testing.T) {
 	t.Parallel()
-	h := newChatHarness(t, harnessOpts{})
+	h := newServerHarness(t, harnessOpts{})
 
 	if _, ok := h.d.lookupLivePeer(h.peerID); !ok {
 		t.Fatal("expected valid peer before corruption")
@@ -39,7 +39,7 @@ func TestCorruptPeersFailsClosed(t *testing.T) {
 
 func TestLiveSessionCutOnFileRevocation(t *testing.T) {
 	t.Parallel()
-	h := newChatHarness(t, harnessOpts{})
+	h := newServerHarness(t, harnessOpts{})
 
 	// Verify live control connection works before revocation.
 	if err := h.conn.ctrl.WriteMessage(protocol.MsgLeaseStatus, "st-1", protocol.LeaseStatus{LeaseID: h.leaseID}); err != nil {
@@ -156,29 +156,24 @@ func TestEndLeaseRollbackOnPersistFailure(t *testing.T) {
 
 func TestMinUSDBudgetRejectedAtApproval(t *testing.T) {
 	t.Parallel()
-	reg, err := adapters.NewRegistry(&stubDetect{
+	reg := adapters.NewRegistry(&stubDetect{
 		Adapter: adapters.NewOpenCode(),
 		res:     adapters.DetectResult{Agent: "opencode", Binary: "opencode", AuthOK: true, KeyProviders: []string{"openrouter"}},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := newChatHarness(t, harnessOpts{adapters: reg})
+	h := newServerHarness(t, harnessOpts{adapters: reg})
 
-	// $0.25 is below the $0.42 full-context minimum for openai/gpt-4.1-mini on OpenRouter (both proxy and chat modes).
-	for _, mode := range []string{protocol.ModeProxy, protocol.ModeChat} {
-		approval := h.conn.requestLease(protocol.LeaseRequest{
-			RequestID:  "req-or-small-" + mode,
-			Agent:      "opencode",
-			Provider:   "openrouter",
-			Mode:       mode,
-			USDVersion: protocol.USDVersion,
-			Budget:     25 * proxypolicy.Cent,
-			MaxUSD:     0.25,
-			MaxHours:   1,
-		})
-		if approval.Approved || !strings.Contains(approval.Reason, "below the minimum $0.42") {
-			t.Fatalf("mode=%s approval = %+v, want minimum $0.42 refusal", mode, approval)
-		}
+	// $0.25 is below the $0.42 full-context minimum for openai/gpt-4.1-mini on OpenRouter.
+	approval := h.conn.requestLease(protocol.LeaseRequest{
+		RequestID:  "req-or-small",
+		Agent:      "opencode",
+		Provider:   "openrouter",
+		Mode:       protocol.ModeProxy,
+		USDVersion: protocol.USDVersion,
+		Budget:     25 * proxypolicy.Cent,
+		MaxUSD:     0.25,
+		MaxHours:   1,
+	})
+	if approval.Approved || !strings.Contains(approval.Reason, "below the minimum $0.42") {
+		t.Fatalf("approval = %+v, want minimum $0.42 refusal", approval)
 	}
 }

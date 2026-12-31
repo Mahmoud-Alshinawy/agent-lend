@@ -3,7 +3,6 @@ package platform
 import (
 	"context"
 	"errors"
-	"os"
 	"time"
 )
 
@@ -121,40 +120,16 @@ type Notifier interface {
 	Notify(ctx context.Context, n Notification) error
 }
 
-// EphemeralDir is a private (0700) temporary directory, backed by RAM when supported.
-type EphemeralDir struct {
-	Path  string
-	InRAM bool
-}
-
-// Cleanup removes the ephemeral directory and all its contents.
-func (d *EphemeralDir) Cleanup() error {
-	if d == nil || d.Path == "" {
-		return nil
-	}
-	return os.RemoveAll(d.Path)
-}
-
-// Platform groups native OS dialog, notification, and ephemeral storage capabilities.
+// Platform groups native OS dialog and notification capabilities.
 type Platform interface {
 	Approver
 	Notifier
-	CreateEphemeralDir(prefix string) (*EphemeralDir, error)
+	// EphemeralDirs lists where releases with chat mode kept their private
+	// lease directories, so an upgraded lender can remove leftovers.
+	EphemeralDirs() []string
 }
 
 // New returns the Platform implementation for the current operating system.
 func New() Platform {
 	return newOSPlatform()
-}
-
-func createTempEphemeralDir(baseDir, prefix string, inRAM bool) (*EphemeralDir, error) {
-	if prefix == "" {
-		prefix = "agent-lend"
-	}
-	dir, err := os.MkdirTemp(baseDir, prefix+"-*")
-	if err != nil {
-		return nil, err
-	}
-	_ = os.Chmod(dir, 0o700)
-	return &EphemeralDir{Path: dir, InRAM: inRAM}, nil
 }

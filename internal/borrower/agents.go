@@ -69,7 +69,6 @@ func SanitizeLendableAgents(in []protocol.LendableAgent) []protocol.LendableAgen
 			}
 		}
 		a.Providers = providers
-		a.Models = sanitizeLendableModels(a.Models)
 		a.Modes = cleanList(a.Modes)
 		a.ProxyProviders = cleanList(a.ProxyProviders)
 		a.Usage = sanitizeUsageSummary(a.Usage)
@@ -95,26 +94,6 @@ func clampPct(p *float64) *float64 {
 	}
 	v := min(max(*p, 0), 100)
 	return &v
-}
-
-// sanitizeLendableModels keeps at most protocol.MaxLendableAgents models with
-// a usable id, cleans their strings and clamps percentages to 0..100.
-func sanitizeLendableModels(in []protocol.LendableModel) []protocol.LendableModel {
-	var out []protocol.LendableModel
-	pct := clampPct
-	for _, m := range in {
-		if len(out) == protocol.MaxLendableAgents {
-			break
-		}
-		m.ID = cleanField(m.ID)
-		if m.ID == "" || strings.HasPrefix(m.ID, "-") || strings.ContainsAny(m.ID, " \t") {
-			continue
-		}
-		m.Group = cleanField(m.Group)
-		m.FiveHourPct, m.WeeklyPct = pct(m.FiveHourPct), pct(m.WeeklyPct)
-		out = append(out, m)
-	}
-	return out
 }
 
 // cleanList cleans a short list of lender-supplied names.

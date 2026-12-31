@@ -77,3 +77,14 @@ func TokenReport(st ProxyStatus) string {
 	}
 	return b.String()
 }
+
+func formatCompactTokens(n int64) string {
+	switch {
+	case n >= 1_000_000:
+		return fmt.Sprintf("%.1fM", float64(n)/1_000_000)
+	case n >= 1_000:
+		return fmt.Sprintf("%.1fk", float64(n)/1_000)
+	default:
+		return fmt.Sprintf("%d", n)
+	}
+}

@@ -1,7 +1,6 @@
 package borrower
 
 import (
-	"io"
 	"net/url"
 	"strings"
 	"unicode/utf8"
@@ -31,9 +30,9 @@ const (
 	sub = 0x1a
 )
 
-// Sanitizer filters terminal output from the remote agent before it reaches the
-// borrower's terminal. It uses a strict allowlist appropriate for streamed chat
-// output: printable UTF-8, tabs/newlines, SGR styling (CSI ... m), and OSC 8
+// Sanitizer filters text supplied by the lender before it reaches the
+// borrower's terminal. It uses a strict allowlist appropriate for plain
+// text: printable UTF-8, tabs/newlines, SGR styling (CSI ... m), and OSC 8
 // hyperlinks (http/https/file). All cursor motion, screen erases, terminal
 // resets, device queries, private mode changes, clipboard writes, title spoofs,
 // and device control strings are dropped.
@@ -236,7 +235,7 @@ func (s *Sanitizer) escape(dst []byte, b byte) []byte {
 		return dst
 	case b >= 0x30 && b <= 0x7e:
 		// Drop all non-CSI/OSC ESC sequences (including ESC c RIS, ESC Z DECID,
-		// charset designation ESC ( 0, cursor save/restore, etc.) in chat mode.
+		// charset designation ESC ( 0, cursor save/restore, etc.).
 		s.reset()
 		return dst
 	}
@@ -349,25 +348,4 @@ func oscHyperlinkAllowed(payload string) bool {
 		return true
 	}
 	return false
-}
-
-// sanitizingWriter writes the sanitized form of everything written to it.
-type sanitizingWriter struct {
-	w   io.Writer
-	s   Sanitizer
-	buf []byte
-}
-
-func newSanitizingWriter(w io.Writer) *sanitizingWriter {
-	return &sanitizingWriter{w: w}
-}
-
-func (sw *sanitizingWriter) Write(p []byte) (int, error) {
-	sw.buf = sw.s.Filter(sw.buf[:0], p)
-	if len(sw.buf) > 0 {
-		if _, err := sw.w.Write(sw.buf); err != nil {
-			return 0, err
-		}
-	}
-	return len(p), nil
 }

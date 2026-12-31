@@ -155,9 +155,9 @@ func proxyServeRequest(agentName, provider, model, rawUSD string, fiveHour, week
 		}
 	case "opencode", "agy":
 	default:
-		return proxyRun{}, usagef("%s can't be borrowed in proxy mode (chat mode is not available through the api)", agentName)
+		return proxyRun{}, usagef("%s can't be borrowed", agentName)
 	}
-	source, err := parseBorrowSource(agentName, protocol.ModeProxy, providerName, sourceRaw, sourceExplicit)
+	source, err := parseBorrowSource(agentName, providerName, sourceRaw, sourceExplicit)
 	if err != nil {
 		return proxyRun{}, err
 	}
@@ -168,7 +168,7 @@ func proxyServeRequest(agentName, provider, model, rawUSD string, fiveHour, week
 	if wireAgent == openCodeGo && explicit["tokens"] {
 		return proxyRun{}, usagef("OpenCode Go uses percentage caps with --5h and --weekly")
 	}
-	usd, budget, err := parseLeaseUSD(wireAgent, protocol.ModeProxy, rawUSD, explicit)
+	usd, budget, err := parseLeaseUSD(wireAgent, rawUSD, explicit)
 	if err != nil {
 		return proxyRun{}, err
 	}
@@ -338,7 +338,7 @@ func (a *app) serveProxyLease(ctx context.Context, conn *borrower.Conn, env sess
 					reason = "released by borrower"
 				}
 				rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-				err := conn.ReleaseLease(rctx, lease.LeaseID, reason, false)
+				err := conn.ReleaseLease(rctx, lease.LeaseID, reason)
 				cancel()
 				if err != nil {
 					if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, borrower.ErrClosed) {

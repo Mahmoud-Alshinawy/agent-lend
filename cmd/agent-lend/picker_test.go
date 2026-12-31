@@ -69,7 +69,7 @@ func TestPick_SelectionValidationAndCancel(t *testing.T) {
 }
 
 func TestUse_PickerListsMultipleActiveLeasesAndLenders(t *testing.T) {
-	t.Parallel()
+	stubAgentCLIs(t)
 
 	h := newHarness(t)
 	now := time.Now().UTC()
@@ -100,6 +100,7 @@ func TestUse_PickerListsMultipleActiveLeasesAndLenders(t *testing.T) {
 		PeerID:    "peer-alice",
 		PeerName:  "alice",
 		Agent:     "claude",
+		Mode:      protocol.ModeProxy,
 		GrantedAt: now.Add(-10 * time.Minute),
 		ExpiresAt: &exp,
 	}); err != nil {
@@ -110,6 +111,7 @@ func TestUse_PickerListsMultipleActiveLeasesAndLenders(t *testing.T) {
 		PeerID:    "peer-bob",
 		PeerName:  "bob",
 		Agent:     "codex",
+		Mode:      protocol.ModeProxy,
 		GrantedAt: now.Add(-2 * time.Minute),
 		ExpiresAt: &exp,
 	}); err != nil {
@@ -117,7 +119,7 @@ func TestUse_PickerListsMultipleActiveLeasesAndLenders(t *testing.T) {
 	}
 
 	// Bare `agent-lend use` with 2 active leases shows both + "Start a new session..."
-	code := h.run(t, "q\n", "use", "--chat")
+	code := h.run(t, "q\n", "use")
 	if code != exitOK {
 		t.Fatalf("use cancel exit = %d, stderr:\n%s", code, h.stderr.String())
 	}
@@ -170,6 +172,7 @@ func TestStopAndRevoke_QuickPickerForLentLeases(t *testing.T) {
 			ID:        "lease-1",
 			PeerID:    "p-fedora",
 			Agent:     "claude",
+			Mode:      protocol.ModeProxy,
 			State:     protocol.LeaseActive,
 			CreatedAt: now.Add(-15 * time.Minute),
 			UpdatedAt: now.Add(-15 * time.Minute),
@@ -179,6 +182,7 @@ func TestStopAndRevoke_QuickPickerForLentLeases(t *testing.T) {
 			ID:        "lease-2",
 			PeerID:    "p-mac",
 			Agent:     "codex",
+			Mode:      protocol.ModeProxy,
 			State:     protocol.LeaseActive,
 			CreatedAt: now.Add(-5 * time.Minute),
 			UpdatedAt: now.Add(-5 * time.Minute),
@@ -188,6 +192,7 @@ func TestStopAndRevoke_QuickPickerForLentLeases(t *testing.T) {
 			ID:        "lease-old",
 			PeerID:    "p-fedora",
 			Agent:     "claude",
+			Mode:      protocol.ModeProxy,
 			State:     protocol.LeaseExpired,
 			CreatedAt: now.Add(-3 * time.Hour),
 			UpdatedAt: now.Add(-1 * time.Hour),
@@ -263,15 +268,15 @@ func TestPickLeaseRequest(t *testing.T) {
 		// Duration=6 (custom 3.5), 5h=5 (custom 15%), Weekly=5 (custom 7.5%)
 		var out, errBuf bytes.Buffer
 		a := newApp(streams{in: strings.NewReader("6\n3.5\n5\n15%\n5\n7.5%\n"), out: &out, err: &errBuf})
-		req := protocol.LeaseRequest{Agent: "codex"}
+		req := protocol.LeaseRequest{Agent: "claude"}
 		if err := a.pickLeaseRequest(&req, true); err != nil {
 			t.Fatalf("pickLeaseRequest: %v", err)
 		}
 		if strings.Contains(errBuf.String(), "Pick an agent") {
 			t.Errorf("should not prompt for agent when already specified:\n%s", errBuf.String())
 		}
-		if req.Agent != "codex" || req.MaxHours != 3.5 || req.FiveHourPct != 15 || req.WeeklyPct != 7.5 {
-			t.Fatalf("got %+v, want codex 3.5h 5h=15 weekly=7.5", req)
+		if req.Agent != "claude" || req.MaxHours != 3.5 || req.FiveHourPct != 15 || req.WeeklyPct != 7.5 {
+			t.Fatalf("got %+v, want claude 3.5h 5h=15 weekly=7.5", req)
 		}
 	})
 
@@ -303,25 +308,19 @@ func TestPickLeaseRequest(t *testing.T) {
 			}
 		}
 	})
-	t.Run("agy gets percent usage caps, never a turn cap", func(t *testing.T) {
+	t.Run("agy only offers dollars", func(t *testing.T) {
 		t.Parallel()
-		// Agent=4 (agy), Duration=5 (lender default), 5h=2 (20%), weekly=3 (10%)
-		var out, errBuf bytes.Buffer
-		a := newApp(streams{in: strings.NewReader("4\n5\n2\n3\n"), out: &out, err: &errBuf})
-		req := protocol.LeaseRequest{Agent: "claude"}
+		a, out := lineApp("4\n\n")
+		req := protocol.LeaseRequest{Agent: "claude", Mode: protocol.ModeProxy}
 		if err := a.pickLeaseRequest(&req, false); err != nil {
 			t.Fatalf("pickLeaseRequest: %v", err)
 		}
-		if req.Agent != "agy" || req.MaxHours != 0 || req.FiveHourPct != 20 || req.WeeklyPct != 10 || req.MaxTurns != 0 {
-			t.Fatalf("got %+v", req)
-		}
-		menu := errBuf.String()
-		if !strings.Contains(menu, "Usage cap (% of 5h window):") || strings.Contains(menu, "Turn cap") || strings.Contains(menu, "USD") {
-			t.Fatalf("agy menu:\n%s", menu)
+		if req.Agent != "agy" || req.MaxUSD != 2 || req.FiveHourPct != 0 || req.WeeklyPct != 0 || strings.Contains(out.String(), "% of 5h window") {
+			t.Fatalf("got %+v\n%s", req, out)
 		}
 	})
 
-	t.Run("request asks the lender before showing the picker", func(t *testing.T) {
+	t.Run("use asks the lender before showing the picker", func(t *testing.T) {
 		t.Parallel()
 		h := newHarness(t)
 		if err := borrower.SaveLender(h.paths.PeersPath(), config.Peer{
@@ -335,8 +334,8 @@ func TestPickLeaseRequest(t *testing.T) {
 		}
 		// The picker needs the lender's list of lendable agents, so an
 		// unreachable lender fails before any question is asked.
-		if code := h.run(t, "1\nq\n", "request"); code != exitError {
-			t.Fatalf("request exit = %d, stderr:\n%s", code, h.stderr.String())
+		if code := h.run(t, "1\nq\n", "use", "opencode"); code != exitError {
+			t.Fatalf("use exit = %d, stderr:\n%s", code, h.stderr.String())
 		}
 		if strings.Contains(h.stderr.String(), "Agent:") || strings.Contains(h.stderr.String(), "Duration:") {
 			t.Errorf("picker shown before the lender answered:\n%s", h.stderr.String())

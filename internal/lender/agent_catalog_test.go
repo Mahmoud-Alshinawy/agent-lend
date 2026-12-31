@@ -19,7 +19,7 @@ import (
 
 var (
 	percentLimits = adapters.QuotaCapabilities{FiveHourPct: true, WeeklyPct: true}
-	budgetLimits  = adapters.QuotaCapabilities{USD: true, Tokens: true, Turns: true}
+	budgetLimits  = adapters.QuotaCapabilities{}
 )
 
 func installed(name string) adapters.DetectResult {
@@ -35,7 +35,6 @@ func TestBuildAgentAvailability(t *testing.T) {
 	tests := []struct {
 		name          string
 		det           AgentDetection
-		allowExp      bool
 		providers     []string
 		wantAvailable bool
 		wantReason    string
@@ -53,35 +52,6 @@ func TestBuildAgentAvailability(t *testing.T) {
 			det:        AgentDetection{Name: "claude", Limits: claudeLimits, Result: adapters.DetectResult{Agent: "claude", Problem: `"claude" was not found on PATH`}},
 			wantReason: reasonNotInstalled, wantKind: protocol.QuotaPercentWindows,
 			wantFixes: []string{"install claude, or: agent-lend config set lender.claude_binary /path/to/claude"},
-		},
-		{
-			name:       "experimental off",
-			det:        AgentDetection{Name: "agy", Experimental: true, Limits: budgetLimits, Result: installed("agy")},
-			wantReason: reasonExperimentalOff, wantKind: protocol.QuotaUSDTokensTurns,
-			wantFixes: []string{"agent-lend config set lender.allow_experimental_agents true"},
-		},
-		{
-			name:     "experimental on",
-			det:      AgentDetection{Name: "agy", Experimental: true, Limits: budgetLimits, Result: installed("agy")},
-			allowExp: true, wantAvailable: true, wantKind: protocol.QuotaUSDTokensTurns,
-		},
-		{
-			name:     "experimental on, percent caps",
-			det:      AgentDetection{Name: "agy", Experimental: true, Limits: percentLimits, Result: installed("agy")},
-			allowExp: true, wantAvailable: true, wantKind: protocol.QuotaPercentWindows,
-		},
-		{
-			name:       "experimental off and not signed in: config reason first, sign-in fixed first",
-			det:        AgentDetection{Name: "agy", Experimental: true, Limits: budgetLimits, Result: adapters.DetectResult{Agent: "agy", Binary: "/usr/bin/agy", Problem: "agy is not signed in"}},
-			wantReason: reasonExperimentalOff, wantKind: protocol.QuotaUSDTokensTurns,
-			wantFixes: []string{"agy", "agent-lend config set lender.allow_experimental_agents true"},
-		},
-		{
-			name:       "experimental on but not signed in",
-			det:        AgentDetection{Name: "agy", Experimental: true, Limits: budgetLimits, Result: adapters.DetectResult{Agent: "agy", Binary: "/usr/bin/agy"}},
-			allowExp:   true,
-			wantReason: "lender isn't signed in to agy", wantKind: protocol.QuotaUSDTokensTurns,
-			wantFixes: []string{"agy"},
 		},
 		{
 			name:       "opencode with no providers configured",
@@ -126,7 +96,6 @@ func TestBuildAgentAvailability(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			cfg := config.DefaultLenderConfig()
-			cfg.AllowExperimentalAgents = tt.allowExp
 			cfg.AllowedOpenCodeProviders = tt.providers
 			got := BuildAgentAvailability([]AgentDetection{tt.det}, cfg)
 			if len(got) != 1 {
@@ -136,8 +105,8 @@ func TestBuildAgentAvailability(t *testing.T) {
 			if a.Available != tt.wantAvailable || a.Reason != tt.wantReason || a.QuotaKind != tt.wantKind {
 				t.Errorf("got available=%v reason=%q kind=%q, want %v %q %q", a.Available, a.Reason, a.QuotaKind, tt.wantAvailable, tt.wantReason, tt.wantKind)
 			}
-			if a.Name != tt.det.Name || a.Experimental != tt.det.Experimental {
-				t.Errorf("name/experimental = %q/%v", a.Name, a.Experimental)
+			if a.Name != tt.det.Name {
+				t.Errorf("name = %q", a.Name)
 			}
 			if p := strings.Join(a.Providers, ","); p != tt.wantProviders {
 				t.Errorf("providers = %q, want %q", p, tt.wantProviders)
@@ -227,13 +196,9 @@ func TestDaemon_AgentsListAndLiveLendingPolicy(t *testing.T) {
 	t.Parallel()
 	ocRes := installed("opencode")
 	ocRes.KeyProviders = []string{"openai", "opencode"}
-	reg, err := adapters.NewRegistry(
+	reg := adapters.NewRegistry(
 		&stubDetect{Adapter: adapters.NewOpenCode(), res: ocRes},
-		&stubDetect{Adapter: adapters.NewAntigravity(), res: installed("agy")},
 	)
-	if err != nil {
-		t.Fatal(err)
-	}
 	tmp := t.TempDir()
 	paths := config.Paths{ConfigDir: filepath.Join(tmp, "cfg"), DataDir: filepath.Join(tmp, "data")}
 	if err := paths.EnsureDirs(); err != nil {
@@ -245,13 +210,13 @@ func TestDaemon_AgentsListAndLiveLendingPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	d, err := NewServer(ServerOptions{
-		Config:        cfg,
-		Paths:         paths,
-		ConfigPath:    paths.LenderConfigPath(),
-		Platform:      &fakePlatform{baseDir: filepath.Join(tmp, "eph")},
-		Adapters:      reg,
-		LauncherOpts:  []LauncherOption{WithProcessRunner(newFakeClaude()), WithLaunchStagger(0)},
-		TimerInterval: time.Hour,
+		Config:         cfg,
+		Paths:          paths,
+		ConfigPath:     paths.LenderConfigPath(),
+		Platform:       &fakePlatform{baseDir: filepath.Join(tmp, "eph")},
+		Adapters:       reg,
+		ProxyTransport: offline,
+		TimerInterval:  time.Hour,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -291,7 +256,7 @@ func TestDaemon_AgentsListAndLiveLendingPolicy(t *testing.T) {
 	}
 	lease := func(agent, provider string) protocol.LeaseApproval {
 		t.Helper()
-		_ = ctrl.WriteMessage(protocol.MsgLeaseRequest, "l", protocol.LeaseRequest{RequestID: "r", Agent: agent, Provider: provider, MaxHours: 1})
+		_ = ctrl.WriteMessage(protocol.MsgLeaseRequest, "l", protocol.LeaseRequest{RequestID: "r", Mode: protocol.ModeProxy, Agent: agent, Provider: provider, MaxHours: 1})
 		env, _ := ctrl.ReadEnvelope()
 		la, _ := protocol.DecodePayload[protocol.LeaseApproval](env)
 		return la
@@ -301,7 +266,7 @@ func TestDaemon_AgentsListAndLiveLendingPolicy(t *testing.T) {
 	if len(got) != 4 || !got["claude"].Available || got["claude"].QuotaKind != protocol.QuotaPercentWindows {
 		t.Fatalf("agents = %+v", got)
 	}
-	if a := got["agy"]; a.Available || a.Reason != reasonExperimentalOff || !a.Experimental {
+	if a := got["agy"]; a.Available || a.Reason != "needs a Gemini API key; subscriptions can't be lent" || len(a.Modes) != 0 {
 		t.Errorf("agy = %+v", a)
 	}
 	if a := got["opencode"]; !a.Available || strings.Join(a.Providers, ",") != "openai" {
@@ -322,14 +287,16 @@ func TestDaemon_AgentsListAndLiveLendingPolicy(t *testing.T) {
 	}
 
 	// `agent-lend config set` writes lender.json; no restart follows.
-	cfg.AllowExperimentalAgents = true
+	if err := paths.SaveGeminiKey([]byte("test-fake-key-1234567890")); err != nil {
+		t.Fatal(err)
+	}
 	cfg.AllowedOpenCodeProviders = []string{"OpenAI", "groq"}
 	if err := config.SaveLenderConfig(paths.LenderConfigPath(), cfg); err != nil {
 		t.Fatal(err)
 	}
 	got = list()
 	if a := got["agy"]; !a.Available || a.Reason != "" {
-		t.Errorf("agy after enabling experimental agents = %+v", a)
+		t.Errorf("agy after saving a Gemini key = %+v", a)
 	}
 	if a := got["opencode"]; !a.Available || strings.Join(a.Providers, ",") != "OpenAI" {
 		t.Errorf("opencode after sharing providers = %+v", a)
@@ -350,8 +317,8 @@ func TestDaemon_AgentsListAndLiveLendingPolicy(t *testing.T) {
 	if err := os.WriteFile(paths.LenderConfigPath(), []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if a := list()["agy"]; a.Available {
-		t.Errorf("agy with an unreadable config = %+v, want the start-up policy (disabled)", a)
+	if a := list()["opencode-go"]; a.Available {
+		t.Errorf("opencode-go with an unreadable config = %+v, want the start-up policy (disabled)", a)
 	}
 }
 
@@ -364,7 +331,7 @@ func TestDaemon_RefusesClaudeWithoutBinaryBeforeApproval(t *testing.T) {
 	cfg.ListenAddr = "127.0.0.1:0"
 	cfg.ClaudeBinary = filepath.Join(tmp, "no-such-claude")
 	plat := &fakePlatform{baseDir: filepath.Join(tmp, "eph")}
-	reg, _ := adapters.NewRegistry()
+	reg := adapters.NewRegistry()
 	d, err := NewServer(ServerOptions{
 		Config:        cfg,
 		Paths:         config.Paths{ConfigDir: filepath.Join(tmp, "cfg"), DataDir: filepath.Join(tmp, "data")},
@@ -389,7 +356,7 @@ func TestDaemon_RefusesClaudeWithoutBinaryBeforeApproval(t *testing.T) {
 	_ = ctrl.WriteMessage(protocol.MsgAuthRequest, "a", protocol.AuthRequest{PeerID: pr.PeerID, Token: pr.Token})
 	_, _ = ctrl.ReadEnvelope()
 
-	_ = ctrl.WriteMessage(protocol.MsgLeaseRequest, "l", protocol.LeaseRequest{RequestID: "r", Agent: "claude", MaxHours: 1})
+	_ = ctrl.WriteMessage(protocol.MsgLeaseRequest, "l", protocol.LeaseRequest{RequestID: "r", Mode: protocol.ModeProxy, Agent: "claude", MaxHours: 1})
 	env, _ := ctrl.ReadEnvelope()
 	la, _ := protocol.DecodePayload[protocol.LeaseApproval](env)
 	if la.Approved || la.Reason != "claude: not installed on the lender" {
@@ -402,35 +369,11 @@ func TestDaemon_RefusesClaudeWithoutBinaryBeforeApproval(t *testing.T) {
 	}
 }
 
-func TestModeSpecificAvailabilityAndAdmission(t *testing.T) {
+func TestBrokenCLIIsNotAnAuthIssue(t *testing.T) {
 	t.Parallel()
 	for _, name := range []string{"opencode", "codex"} {
-		r := installed(name)
-		r.ChatProblem = "too old for chat"
-		var ad adapters.Adapter = adapters.NewCodex()
-		if name == "opencode" {
-			r.KeyProviders = []string{"openrouter"}
-			ad = adapters.NewOpenCode()
-		}
-		cfg := config.DefaultLenderConfig()
-		dets := []AgentDetection{{Name: name, Result: r}}
-		a := BuildAgentAvailability(dets, cfg)[0]
-		if !a.Available || strings.Join(a.Modes, ",") != "proxy" || !strings.Contains(a.Detail, "too old") {
-			t.Fatalf("proxy-only %s = %+v", name, a)
-		}
-		reg, err := adapters.NewRegistry(&stubDetect{Adapter: ad, res: r})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, mode := range []string{"", protocol.ModeChat, protocol.ModeProxy} {
-			req := protocol.LeaseRequest{Agent: name, Mode: mode, Provider: "openrouter"}
-			_, err := validateAdapterLeaseRequest(context.Background(), reg, cfg, req)
-			if (err == nil) != (mode == protocol.ModeProxy) {
-				t.Fatalf("%s mode=%q: %v", name, mode, err)
-			}
-		}
-		dets[0].Result = adapters.DetectResult{Binary: name, CheckFailed: true, Problem: "bad executable"}
-		a = BuildAgentAvailability(dets, cfg)[0]
+		dets := []AgentDetection{{Name: name, Result: adapters.DetectResult{Binary: name, CheckFailed: true, Problem: "bad executable"}}}
+		a := BuildAgentAvailability(dets, config.DefaultLenderConfig())[0]
 		if a.Available || a.Reason != reasonCheckFailed || !strings.Contains(a.Detail, "bad executable") || strings.Contains(strings.Join(a.Fixes, " "), "login") {
 			t.Fatalf("CLI failure reported as an auth issue: %+v", a)
 		}
@@ -445,7 +388,6 @@ func TestClaudeLoginDetection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l := NewLauncher(cfg, nil)
 	creds := newCredStore(t.TempDir(), cfg.ClaudeBinary, "", "", "", nil)
 	creds.goos = "linux"
 	creds.now = func() time.Time { return time.Unix(1000, 0) }
@@ -463,7 +405,7 @@ func TestClaudeLoginDetection(t *testing.T) {
 			}
 			return []byte(tc.data), nil
 		}
-		if got := l.detectClaude(context.Background(), creds); got.AuthOK != tc.want || strings.Contains(got.Problem, "dummy") {
+		if got := detectClaude(context.Background(), cfg.ClaudeBinary, creds); got.AuthOK != tc.want || strings.Contains(got.Problem, "dummy") {
 			t.Errorf("detection = %+v want auth %v", got, tc.want)
 		}
 	}
@@ -482,17 +424,11 @@ func (p *countCatalogProbe) Detect(context.Context) adapters.DetectResult {
 func TestCatalogDoesNotRunDisabledAgents(t *testing.T) {
 	t.Parallel()
 	oc := &countCatalogProbe{Adapter: adapters.NewOpenCode()}
-	agy := &countCatalogProbe{Adapter: adapters.NewAntigravity()}
-	reg, err := adapters.NewRegistry(oc, agy)
-	if err != nil {
-		t.Fatal(err)
-	}
+	reg := adapters.NewRegistry(oc)
 	cfg := config.DefaultLenderConfig()
-	cfg.AllowExperimentalAgents = false
 	cfg.AllowedOpenCodeProviders = nil
-	launcher := NewLauncher(cfg, nil, WithProcessRunner(newFakeClaude()))
-	dets := detectAgents(t.Context(), reg, launcher, nil, cfg)
-	if oc.count.Load() != 0 || agy.count.Load() != 0 {
+	dets := detectAgents(t.Context(), reg, newCredStore(t.TempDir(), cfg.ClaudeBinary, "", "", "", nil), cfg)
+	if oc.count.Load() != 0 {
 		t.Fatal("listing agents launched disabled integrations")
 	}
 	for _, a := range BuildAgentAvailability(dets, cfg) {

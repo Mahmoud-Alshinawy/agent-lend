@@ -21,7 +21,6 @@ func TestFilesContract_Names(t *testing.T) {
 		{p.geminiPath(), "cfg", "gemini.key"},
 		{p.LeasesPath(), "data", "leases.json"},
 		{p.BorrowedHistoryPath(), "data", "borrowed_history.json"},
-		{p.AuditLogPath(), "data", "audit.log"},
 		{p.CertPath(), "data", "cert.pem"},
 		{p.KeyPath(), "data", "key.pem"},
 	} {
@@ -68,10 +67,10 @@ func TestFilesContract_LoadSaveKeepsJSON(t *testing.T) {
 				}
 				return SavePeers(to, s)
 			}},
-		{"lender", `{"listen_addr":"127.0.0.1:1","display_name":"box","reserve_pct":30,"max_concurrent_sessions":3,"default_lease_duration":"1h0m0s","max_lease_duration":"12h0m0s",
-			"approval_timeout":"45s","claude_binary":"claude","codex_binary":"codex","opencode_binary":"opencode","antigravity_binary":"agy","allow_experimental_agents":true,
+		{"lender", `{"listen_addr":"127.0.0.1:1","display_name":"box","reserve_pct":30,"default_lease_duration":"1h0m0s","max_lease_duration":"12h0m0s",
+			"approval_timeout":"45s","claude_binary":"claude","codex_binary":"codex","opencode_binary":"opencode",
 			"allowed_opencode_providers":["openai"],"opencode_provider_endpoints":{"groq":{"base_url":"https://api.groq.com/openai/v1","wire":"openai"}},"opencode_go_enabled":true,
-			"auto_approve_trusted":true,"allowed_models":["m"],"summary_on_cutoff":true,"share_usage_summary":false}`,
+			"auto_approve_trusted":true,"allowed_models":["m"],"share_usage_summary":false}`,
 			func(from, to string) error {
 				c, err := LoadLenderConfig(from)
 				if err != nil {

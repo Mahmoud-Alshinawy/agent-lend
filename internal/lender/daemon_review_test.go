@@ -3,7 +3,6 @@ package lender
 import (
 	"context"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -29,6 +28,7 @@ func TestDaemonStart_DoesNotDeadlockWithPersistedActiveAndExpiredLeases(t *testi
 			ID:        "lease-expired",
 			PeerID:    "peer-1",
 			Agent:     "claude",
+			Mode:      protocol.ModeProxy,
 			State:     protocol.LeaseActive,
 			CreatedAt: now.Add(-1 * time.Hour),
 			ExpiresAt: &past,
@@ -37,6 +37,7 @@ func TestDaemonStart_DoesNotDeadlockWithPersistedActiveAndExpiredLeases(t *testi
 			ID:        "lease-active",
 			PeerID:    "peer-1",
 			Agent:     "claude",
+			Mode:      protocol.ModeProxy,
 			State:     protocol.LeaseActive,
 			CreatedAt: now.Add(-5 * time.Minute),
 			ExpiresAt: &future,
@@ -80,57 +81,5 @@ func TestDaemonStart_DoesNotDeadlockWithPersistedActiveAndExpiredLeases(t *testi
 	actRec, ok := d.quota.GetLease("lease-active")
 	if !ok || actRec.State != protocol.LeaseActive {
 		t.Fatalf("lease-active state = %v (ok=%v), want active", actRec.State, ok)
-	}
-}
-
-func TestTurnIDValidationAndIPCSanitization(t *testing.T) {
-	t.Parallel()
-	for _, bad := range []string{"", "../../evil", "a/b", `a\b`, "a..b", "turn with space", strings.Repeat("a", 129)} {
-		if isValidTurnID(bad) {
-			t.Errorf("isValidTurnID(%q) = true, want false", bad)
-		}
-	}
-	for _, good := range []string{"turn-1", "abc_123", "t.1-a_b"} {
-		if !isValidTurnID(good) {
-			t.Errorf("isValidTurnID(%q) = false, want true", good)
-		}
-	}
-
-	dir := t.TempDir()
-	ln, err := listenLocalIPC(dir, "../../../escape")
-	if err != nil {
-		t.Fatalf("listenLocalIPC: %v", err)
-	}
-	defer func() { _ = ln.Close() }()
-	if strings.Contains(ln.addr, "..") {
-		t.Fatalf("IPC addr escaped via traversal: %q", ln.addr)
-	}
-}
-
-func TestStreamJSON_NoFalseAuth401OnAssistantText(t *testing.T) {
-	t.Parallel()
-	auth401Count := 0
-	var deltas []string
-	input := strings.Join([]string{
-		`{"type":"assistant","message":{"content":[{"type":"text","text":"If you see 401 Unauthorized or OAuth token has expired, run claude login."}]}}`,
-		`{"type":"result","is_error":false,"result":"If you see 401 Unauthorized or OAuth token has expired, run claude login."}`,
-	}, "\n") + "\n"
-	parseStreamJSON(strings.NewReader(input), streamHandlers{
-		assistantText: func(s string) { deltas = append(deltas, s) },
-		auth401:       func(string) { auth401Count++ },
-	})
-	if auth401Count != 0 {
-		t.Fatalf("auth401 fired %d times on normal assistant text, want 0", auth401Count)
-	}
-	if len(deltas) == 0 {
-		t.Fatal("expected assistant text")
-	}
-
-	// Real error result MUST still trigger auth401.
-	parseStreamJSON(strings.NewReader(`{"type":"result","is_error":true,"result":"API Error: 401 OAuth token has expired"}`+"\n"), streamHandlers{
-		auth401: func(string) { auth401Count++ },
-	})
-	if auth401Count != 1 {
-		t.Fatalf("auth401 fired %d times on error result, want 1", auth401Count)
 	}
 }

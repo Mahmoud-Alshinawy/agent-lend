@@ -80,18 +80,6 @@ func TestBorrowSourcePicker(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	t.Run("chat picker omits Zen and Go", func(t *testing.T) {
-		a, out := lineApp("1\n1\n")
-		req := protocol.LeaseRequest{Agent: "opencode", Mode: protocol.ModeChat}
-		if err := a.prepareLease(t.Context(), fakeSource{list: list}, "peer", &req, true, true); err != nil ||
-			req.Provider != "openai" || strings.Contains(out.String(), "Zen") || strings.Contains(out.String(), openCodeGo) {
-			t.Fatalf("request %+v, err %v\n%s", req, err, out)
-		}
-		req.Provider = "opencode"
-		if err := a.prepareLease(t.Context(), fakeSource{list: list}, "peer", &req, true, false); err == nil || !strings.Contains(err.Error(), "requires native mode") {
-			t.Fatal(err)
-		}
-	})
 }
 
 func TestBorrowSourceLeaseMatching(t *testing.T) {
@@ -191,7 +179,6 @@ func TestBorrowSourceFlagErrors(t *testing.T) {
 		{[]string{"claude", "--source", "other"}, "--source must be"},
 		{[]string{"claude", "--source", "api-key", "--provider", "openai"}, "cannot be used"},
 		{[]string{"claude", "--source", "api-key", "--weekly", "5"}, "does not accept --weekly"},
-		{[]string{"codex", "--source", "api-key", "--chat"}, "requires native"},
 		{[]string{"opencode", "--source", "subscription", "--usd", "2"}, "does not accept --usd"},
 		{[]string{"opencode", "--source", "api-key", "--provider", openCodeGo}, "uses --source subscription"},
 		{[]string{"opencode", "--provider", openCodeGo, "--usd", "2"}, "does not accept --usd"},
@@ -226,12 +213,9 @@ func TestNativeAPIKeyBorrowAndResume(t *testing.T) {
 	bin := t.TempDir()
 	t.Setenv("PATH", bin)
 	l, u := newHarness(t), newHarness(t)
-	reg, err := adapters.NewRegistry(&stubDetect{Adapter: adapters.NewOpenCode(), res: adapters.DetectResult{
+	reg := adapters.NewRegistry(&stubDetect{Adapter: adapters.NewOpenCode(), res: adapters.DetectResult{
 		Agent: "opencode", Binary: "opencode", AuthOK: true, KeyProviders: []string{"anthropic", "openai"},
 	}})
-	if err != nil {
-		t.Fatal(err)
-	}
 	cfg := config.DefaultLenderConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
 	cfg.ClaudeBinary = filepath.Join(bin, "lender-claude-absent")
@@ -239,7 +223,7 @@ func TestNativeAPIKeyBorrowAndResume(t *testing.T) {
 	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{
 		Paths: l.paths, Config: &cfg, Lender: lender.ServerOptions{
 			Platform: approveAll{}, Adapters: reg,
-			LauncherOpts: []lender.LauncherOption{lender.WithCredentialsDir(t.TempDir())},
+			CredentialsDir: t.TempDir(),
 		},
 	})
 	if err != nil {

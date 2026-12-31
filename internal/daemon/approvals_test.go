@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -36,10 +35,7 @@ func (n *nativeApprover) RequestApproval(ctx context.Context, req platform.Appro
 	}
 }
 func (n *nativeApprover) Notify(context.Context, platform.Notification) error { return nil }
-func (n *nativeApprover) CreateEphemeralDir(prefix string) (*platform.EphemeralDir, error) {
-	d, err := os.MkdirTemp("", prefix)
-	return &platform.EphemeralDir{Path: d}, err
-}
+func (n *nativeApprover) EphemeralDirs() []string                             { return nil }
 
 func startApprovalDaemon(t *testing.T) (*Daemon, config.Paths, *nativeApprover) {
 	t.Helper()

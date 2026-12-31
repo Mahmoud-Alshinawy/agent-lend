@@ -46,7 +46,7 @@ func proxyCapable(agent string) bool {
 
 // errLenderTooOld is the one answer for lenders without proxy mode.
 func errLenderTooOld(lender string) error {
-	return fmt.Errorf("%s's agent-lend is too old for proxy mode: the lender needs to update agent-lend (or use `agent-lend use --chat`)", sanitizeMenuText(lender))
+	return fmt.Errorf("%s's agent-lend is too old for proxy mode: the lender needs to update agent-lend", sanitizeMenuText(lender))
 }
 
 // proxyRun is the parsed state of a proxy-mode `use`.
@@ -54,6 +54,9 @@ type proxyRun struct {
 	agent          string
 	agentSpecified bool
 	agentArgs      []string
+	// prompt makes this a one-off run: nothing is asked on the terminal and the
+	// agent CLI answers it without its own UI.
+	prompt         string
 	req            protocol.LeaseRequest
 	wantsFresh     bool
 	interactive    bool
@@ -62,6 +65,36 @@ type proxyRun struct {
 	bar, noBar     bool
 	historyID      string
 	historySession string
+}
+
+// args are the arguments for the agent CLI, which for a one-off run depend on
+// the agent whose lease was picked.
+func (r proxyRun) args(agent string) []string {
+	if r.prompt != "" {
+		return promptArgs(agent, r.prompt)
+	}
+	return append([]string(nil), r.agentArgs...)
+}
+
+// promptArgs runs one prompt with an agent's own non-interactive command. The
+// prompt can't be read as a flag or subcommand: it follows "--", or for agy,
+// which has no "--", is joined to its flag. Permission flags are never added,
+// so the CLI allows what the borrower's own settings allow.
+func promptArgs(agent, prompt string) []string {
+	switch agent {
+	case "codex":
+		return []string{"exec", "--", prompt}
+	case "opencode":
+		return []string{"run", "--", prompt}
+	case "agy":
+		if strings.HasPrefix(prompt, "-") {
+			// agy refuses a prompt that looks like one of its flags.
+			prompt = " " + prompt
+		}
+		return []string{"--print=" + prompt}
+	default:
+		return []string{"--print", "--", prompt}
+	}
 }
 
 // useProxy creates or resumes a proxy lease and runs the agent CLI.
@@ -103,7 +136,7 @@ func (a *app) useProxy(ctx context.Context, env sessionEnv, r proxyRun) error {
 	if conn == nil {
 		peer := env.peer
 		if peer.ID == "" {
-			peer, err = a.resolveOrPickLender(env.paths.PeersPath(), "", env.bcfg.DefaultPeer, true)
+			peer, err = a.resolveOrPickLender(env.paths.PeersPath(), "", env.bcfg.DefaultPeer, r.prompt == "")
 			if err != nil {
 				return err
 			}
@@ -147,7 +180,7 @@ func (a *app) acquireProxyLease(ctx context.Context, env sessionEnv, peer config
 		}
 	}
 	if agent == "agy" {
-		if err := a.prepareAgyProxy(ctx, &req, r.agentArgs); err != nil {
+		if err := a.prepareAgyProxy(ctx, &req, r.args(agent)); err != nil {
 			return nil, none, protocol.LeaseStatus{}, fail(err)
 		}
 	}
@@ -158,14 +191,14 @@ func (a *app) acquireProxyLease(ctx context.Context, env sessionEnv, peer config
 	}
 	if approval.Mode != protocol.ModeProxy {
 		// An old lender granted a chat lease: give it back.
-		_ = conn.ReleaseLease(ctx, approval.LeaseID, "proxy mode unsupported", false)
+		_ = conn.ReleaseLease(ctx, approval.LeaseID, "proxy mode unsupported")
 		return nil, none, protocol.LeaseStatus{}, fail(errLenderTooOld(peer.Name))
 	}
 	nativePaidProvider := req.Agent == "opencode" && agent != req.Agent
 	if canonicalAgent(approval.Agent) != req.Agent || approval.USDVersion != req.USDVersion ||
 		approval.Budget != req.Budget || req.Agent == openCodeGo && req.RequestedModel != "" && approval.Model != req.RequestedModel ||
 		nativePaidProvider && strings.TrimSpace(approval.Model) == "" {
-		_ = conn.ReleaseLease(ctx, approval.LeaseID, "unexpected billing source", false)
+		_ = conn.ReleaseLease(ctx, approval.LeaseID, "unexpected billing source")
 		return nil, none, protocol.LeaseStatus{}, fail(errProxyBilling)
 	}
 	lease := borrower.BorrowedLease{
@@ -187,18 +220,18 @@ func (a *app) acquireProxyLease(ctx context.Context, env sessionEnv, peer config
 		err = validateProxyBilling(lease, st)
 	}
 	if err != nil {
-		_ = conn.ReleaseLease(ctx, lease.LeaseID, "could not verify billing source", false)
+		_ = conn.ReleaseLease(ctx, lease.LeaseID, "could not verify billing source")
 		return nil, none, protocol.LeaseStatus{}, fail(err)
 	}
 	if err := env.book.Add(lease); err != nil {
-		_ = conn.ReleaseLease(ctx, lease.LeaseID, "could not save lease", false)
+		_ = conn.ReleaseLease(ctx, lease.LeaseID, "could not save lease")
 		return nil, none, protocol.LeaseStatus{}, fail(err)
 	}
 	return conn, lease, st, nil
 }
 
 func (a *app) notInstalled(agent string) error {
-	fmt.Fprintf(a.err, "%s is not installed on this machine. Install it with:\n  %s\nor run the lender's copy headless with: agent-lend use %s --chat\n", agent, borrower.InstallHint(agent), agent)
+	fmt.Fprintf(a.err, "%s is not installed on this machine. Install it with:\n  %s\n", agent, borrower.InstallHint(agent))
 	return exitStatus{1}
 }
 
@@ -215,10 +248,10 @@ func proxySupported(l lendableAgents, lender, agent, provider string) error {
 		if len(ag.Modes) == 0 {
 			return errLenderTooOld(lender)
 		}
-		return fmt.Errorf("%s can't lend %s in proxy mode; use `agent-lend use %s --chat`", sanitizeMenuText(lender), agent, agent)
+		return fmt.Errorf("%s can't lend %s; its agent-lend offers only chat mode, which was removed", sanitizeMenuText(lender), agent)
 	}
 	if agent == "opencode" && !containsFold(ag.ProxyProviders, provider) {
-		return fmt.Errorf("opencode provider %q has no proxy endpoint on %s; use --chat", sanitizeMenuText(provider), sanitizeMenuText(lender))
+		return fmt.Errorf("opencode provider %q has no proxy endpoint on %s", sanitizeMenuText(provider), sanitizeMenuText(lender))
 	}
 	return nil
 }
@@ -256,7 +289,7 @@ func (a *app) resumeProxyLease(ctx context.Context, env sessionEnv, r proxyRun) 
 		}
 		eligible = append(eligible, l)
 	}
-	chosen, err := a.chooseSession(env.paths.PeersPath(), peerID, eligible, true)
+	chosen, err := a.chooseSession(env.paths.PeersPath(), peerID, eligible, r.prompt == "")
 	if err != nil || chosen == nil {
 		return nil, borrower.BorrowedLease{}, noStatus, err
 	}
@@ -365,7 +398,7 @@ func (a *app) runProxy(ctx context.Context, conn *borrower.Conn, env sessionEnv,
 
 	self, _ := os.Executable()
 	cwd := env.project
-	agentArgs := append([]string(nil), r.agentArgs...)
+	agentArgs := r.args(agent)
 	recordHistory := true
 	sessionID := r.historySession
 	resumeKind := ""
@@ -433,7 +466,8 @@ func (a *app) runProxy(ctx context.Context, conn *borrower.Conn, env sessionEnv,
 		return errProxyBilling
 	}
 
-	showBar := !spec.NativeStatus
+	// A one-off run prints an answer, so there is no screen to keep a bar on.
+	showBar := !spec.NativeStatus && r.prompt == ""
 	if r.bar {
 		showBar = true
 	}

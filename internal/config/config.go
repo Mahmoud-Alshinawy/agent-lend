@@ -12,10 +12,9 @@ import (
 )
 
 const (
-	DefaultListenAddr            = ":7433"
-	DefaultReservePct            = 25
-	DefaultMaxConcurrentSessions = 2
-	DefaultClaudeBinary          = "claude"
+	DefaultListenAddr   = ":7433"
+	DefaultReservePct   = 25
+	DefaultClaudeBinary = "claude"
 )
 
 // Duration wraps time.Duration for human-readable JSON encoding (e.g. "30m0s").
@@ -63,18 +62,15 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 
 // LenderConfig configures the lender daemon.
 type LenderConfig struct {
-	ListenAddr              string   `json:"listen_addr"`
-	DisplayName             string   `json:"display_name,omitempty"`
-	ReservePct              int      `json:"reserve_pct"`
-	MaxConcurrentSessions   int      `json:"max_concurrent_sessions"`
-	DefaultLeaseDuration    Duration `json:"default_lease_duration"`
-	MaxLeaseDuration        Duration `json:"max_lease_duration"`
-	ApprovalTimeout         Duration `json:"approval_timeout"`
-	ClaudeBinary            string   `json:"claude_binary"`
-	CodexBinary             string   `json:"codex_binary,omitempty"`
-	OpenCodeBinary          string   `json:"opencode_binary,omitempty"`
-	AntigravityBinary       string   `json:"antigravity_binary,omitempty"`
-	AllowExperimentalAgents bool     `json:"allow_experimental_agents"`
+	ListenAddr           string   `json:"listen_addr"`
+	DisplayName          string   `json:"display_name,omitempty"`
+	ReservePct           int      `json:"reserve_pct"`
+	DefaultLeaseDuration Duration `json:"default_lease_duration"`
+	MaxLeaseDuration     Duration `json:"max_lease_duration"`
+	ApprovalTimeout      Duration `json:"approval_timeout"`
+	ClaudeBinary         string   `json:"claude_binary"`
+	CodexBinary          string   `json:"codex_binary,omitempty"`
+	OpenCodeBinary       string   `json:"opencode_binary,omitempty"`
 	// Omission discovers default providers with local keys. OpenCode Console
 	// requires an explicit "opencode" entry. Empty or null lists disable USD
 	// OpenCode lending and must survive subsequent config writes.
@@ -88,18 +84,18 @@ type LenderConfig struct {
 	OpenCodeGoEnabled  bool `json:"opencode_go_enabled"`
 	AutoApproveTrusted bool `json:"auto_approve_trusted"`
 	// AllowedModels, when set, is the only models any lent agent may use.
-	// It is one list for every agent: in proxy mode each request's "model"
+	// It is one list for every agent: each request's "model"
 	// is checked against it, so list Claude, Codex and OpenCode model IDs
 	// together if you lend more than one agent.
 	AllowedModels []string `json:"allowed_models,omitempty"`
-	// SummaryOnCutoff adds a short model-written summary to the handoff a
-	// borrower receives when a session ends for good. It costs one small
-	// Haiku call, charged to the lease.
-	SummaryOnCutoff bool `json:"summary_on_cutoff"`
 	// ShareUsageSummary lets paired borrowers see this lender's current
 	// subscription window usage in agents.list. nil means on (the default).
 	ShareUsageSummary *bool `json:"share_usage_summary,omitempty"`
 }
+
+// ChatOnlyLenderKeys are lender settings that only chat mode used. Old config
+// files still hold them, and older apps still send them.
+var ChatOnlyLenderKeys = []string{"max_concurrent_sessions", "summary_on_cutoff", "antigravity_binary", "allow_experimental_agents"}
 
 // SharesUsageSummary reports whether agents.list includes live usage
 // summaries. It is on unless the lender explicitly turned it off.
@@ -124,14 +120,12 @@ func DefaultLenderConfig() LenderConfig {
 		ListenAddr:               DefaultListenAddr,
 		DisplayName:              host,
 		ReservePct:               DefaultReservePct,
-		MaxConcurrentSessions:    DefaultMaxConcurrentSessions,
 		DefaultLeaseDuration:     DurationOf(2 * time.Hour),
 		MaxLeaseDuration:         DurationOf(24 * time.Hour),
 		ApprovalTimeout:          DurationOf(60 * time.Second),
 		ClaudeBinary:             DefaultClaudeBinary,
 		AllowedOpenCodeProviders: defaultOpenCodeProviders(),
 		AutoApproveTrusted:       false,
-		SummaryOnCutoff:          true,
 	}
 }
 
@@ -142,9 +136,6 @@ func (c LenderConfig) Validate() error {
 	}
 	if c.ReservePct <= 0 || c.ReservePct >= 100 {
 		return fmt.Errorf("reserve_pct must be between 1 and 99, got %d", c.ReservePct)
-	}
-	if c.MaxConcurrentSessions < 1 {
-		return fmt.Errorf("max_concurrent_sessions must be >= 1, got %d", c.MaxConcurrentSessions)
 	}
 	if c.DefaultLeaseDuration.Duration <= 0 {
 		return errors.New("default_lease_duration must be > 0")

@@ -27,10 +27,8 @@ const (
 
 // ResumeKind describes how a borrowed session can be continued.
 const (
-	ResumeSessionID   = "session-id"
-	ResumeCWDLatest   = "cwd-latest"
-	ResumeChatSession = "chat-session"
-	ResumeLeaseOnly   = "lease-only"
+	ResumeSessionID = "session-id"
+	ResumeCWDLatest = "cwd-latest"
 )
 
 // SessionUsage records numeric-only usage summary for a borrowed session.
@@ -230,7 +228,7 @@ func (b *HistoryBook) Upsert(entry BorrowedSession) (BorrowedSession, error) {
 				idx = i
 				break
 			}
-			// Deduplicate when resuming the exact same underlying agent session or chat lease.
+			// Deduplicate when resuming the exact same underlying agent session.
 			if entry.AgentSessionID != "" && cur.Agent == entry.Agent && cur.AgentSessionID == entry.AgentSessionID && cur.WorkingDir == entry.WorkingDir {
 				idx = i
 				break

@@ -46,13 +46,11 @@ type LendableAgent struct {
 	// CodexFiveHour means the lender recently observed a Codex 5h window.
 	// A false value includes older lenders and accounts without readings.
 	CodexFiveHour bool `json:"codex_five_hour,omitempty"`
-	// Experimental marks agents that need allow_experimental_agents.
-	Experimental bool `json:"experimental,omitempty"`
 	// Providers lists, for OpenCode, the integrations the lender both allows
 	// and holds an API key for. Names only, never credentials.
 	Providers []string `json:"providers,omitempty"`
-	// Modes lists how the agent can be lent (ModeProxy, ModeChat). Empty
-	// means chat only: the lender predates proxy mode.
+	// Modes lists how the agent can be lent. Only ModeProxy is left; a lender
+	// that doesn't list it predates proxy mode.
 	Modes []string `json:"modes,omitempty"`
 	// ProxyVersion is the lender's StreamAPI contract version when Modes
 	// includes ModeProxy.
@@ -60,10 +58,6 @@ type LendableAgent struct {
 	// ProxyProviders lists, for OpenCode, the Providers that also have a
 	// proxy endpoint (built in or in opencode_provider_endpoints).
 	ProxyProviders []string `json:"proxy_providers,omitempty"`
-	// Models lists, for agents whose quota depends on the model (agy), the
-	// models whose quota group still has room, most headroom first. The first
-	// entry is the default. Absent when the lender can't tell.
-	Models []LendableModel `json:"models,omitempty"`
 	// Usage is the lender account's live subscription window usage for this
 	// agent. Absent when the lender turned share_usage_summary off, the agent
 	// is unavailable, or the lender predates usage sharing.
@@ -79,17 +73,6 @@ type AgentUsageSummary struct {
 	WeeklyResetsAt   *time.Time `json:"weekly_resets_at,omitempty"`
 	ReservePct       int        `json:"reserve_pct,omitempty"`
 	ObservedAt       *time.Time `json:"observed_at,omitempty"`
-}
-
-// LendableModel is one model an agent can be lent with, and the current
-// usage of the quota group it draws on.
-type LendableModel struct {
-	ID    string `json:"id"`
-	Group string `json:"group,omitempty"`
-	// FiveHourPct and WeeklyPct are the group's used percentages; nil when
-	// the window has no reading.
-	FiveHourPct *float64 `json:"five_hour_pct,omitempty"`
-	WeeklyPct   *float64 `json:"weekly_pct,omitempty"`
 }
 
 // AgentsListResponse answers AgentsListRequest.

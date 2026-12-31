@@ -183,11 +183,8 @@ func (f tokenTransport) RoundTrip(r *http.Request) (*http.Response, error) { ret
 
 func newTokenHarness(t *testing.T, limit int64) *proxyHarness {
 	t.Helper()
-	reg, err := adapters.NewRegistry(&stubDetect{Adapter: adapters.NewCodex(), res: installed("codex")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := &proxyHarness{chatHarness: newChatHarness(t, harnessOpts{adapters: reg, lease: protocol.LeaseRequest{Agent: "codex", Mode: protocol.ModeProxy, MaxTokens: limit}})}
+	reg := adapters.NewRegistry(&stubDetect{Adapter: adapters.NewCodex(), res: installed("codex")})
+	h := &proxyHarness{serverHarness: newServerHarness(t, harnessOpts{adapters: reg, lease: protocol.LeaseRequest{Agent: "codex", Mode: protocol.ModeProxy, MaxTokens: limit}})}
 	h.d.proxy.creds.readFile = func(string) ([]byte, error) { return []byte(`{"tokens":{"access_token":"fake-token"}}`), nil }
 	return h
 }

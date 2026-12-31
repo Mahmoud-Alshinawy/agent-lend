@@ -76,7 +76,7 @@ func respond(status int, hdr map[string]string, body io.Reader) *http.Response {
 }
 
 type proxyHarness struct {
-	*chatHarness
+	*serverHarness
 	up        *fakeUpstream
 	token     atomic.Value
 	refreshes atomic.Int32
@@ -84,8 +84,8 @@ type proxyHarness struct {
 
 func newProxyHarness(t *testing.T, cfg func(*config.LenderConfig)) *proxyHarness {
 	t.Helper()
-	h := newChatHarness(t, harnessOpts{cfg: cfg, lease: protocol.LeaseRequest{Agent: "claude", Mode: protocol.ModeProxy, MaxHours: 2}})
-	ph := &proxyHarness{chatHarness: h, up: &fakeUpstream{handle: func(*http.Request, []byte) *http.Response {
+	h := newServerHarness(t, harnessOpts{cfg: cfg, lease: protocol.LeaseRequest{Agent: "claude", Mode: protocol.ModeProxy, MaxHours: 2}})
+	ph := &proxyHarness{serverHarness: h, up: &fakeUpstream{handle: func(*http.Request, []byte) *http.Response {
 		return respond(200, nil, strings.NewReader(`{"type":"message","usage":{"input_tokens":3,"output_tokens":4}}`))
 	}}}
 	ph.token.Store(lenderToken)
@@ -497,16 +497,6 @@ func TestProxyRevokeCutsStreamsPauseDoesNot(t *testing.T) {
 	}
 }
 
-func TestProxyChatLeaseCannotUseStreamAPI(t *testing.T) {
-	h := newChatHarness(t, harnessOpts{})
-	ph := &proxyHarness{chatHarness: h, up: &fakeUpstream{handle: func(*http.Request, []byte) *http.Response { return respond(200, nil, strings.NewReader("{}")) }}}
-	h.d.proxy.client.Transport = ph.up
-	resp, _ := ph.do("POST", "/v1/messages", borrowerHeaders, borrowerBody("m"))
-	if resp.StatusCode != http.StatusForbidden || ph.up.n() != 0 {
-		t.Errorf("chat lease proxied: %d, %d calls", resp.StatusCode, ph.up.n())
-	}
-}
-
 func TestCredStoreRefreshWindowAndRateLimit(t *testing.T) {
 	now := time.Now()
 	exp := now.Add(6 * time.Minute)
@@ -557,13 +547,13 @@ func TestCatalogAdvertisesProxyModes(t *testing.T) {
 	cfg.AllowedOpenCodeProviders = []string{"deepseek", "groq"}
 	a := protocol.LendableAgent{Name: "opencode", Available: true, Providers: []string{"deepseek", "groq"}}
 	setLendModes(&a, cfg)
-	if strings.Join(a.Modes, ",") != "proxy,chat" || strings.Join(a.ProxyProviders, ",") != "deepseek" || a.ProxyVersion != protocol.ProxyProtocolVersion {
+	if strings.Join(a.Modes, ",") != "proxy" || strings.Join(a.ProxyProviders, ",") != "deepseek" || a.ProxyVersion != protocol.ProxyProtocolVersion {
 		t.Errorf("opencode = %+v", a)
 	}
-	for name, want := range map[string]string{"claude": "proxy,chat", "codex": "proxy,chat", "agy": "chat"} {
+	for _, name := range []string{"claude", "codex"} {
 		a := protocol.LendableAgent{Name: name, Available: true}
 		setLendModes(&a, cfg)
-		if strings.Join(a.Modes, ",") != want {
+		if strings.Join(a.Modes, ",") != "proxy" {
 			t.Errorf("%s modes = %v", name, a.Modes)
 		}
 	}

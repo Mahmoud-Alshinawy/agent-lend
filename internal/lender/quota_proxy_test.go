@@ -14,11 +14,8 @@ import (
 
 func TestCodexWeeklyProxyFollowups(t *testing.T) {
 	t.Parallel()
-	reg, err := adapters.NewRegistry(&stubDetect{Adapter: adapters.NewCodex(), res: installed("codex")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := &proxyHarness{chatHarness: newChatHarness(t, harnessOpts{
+	reg := adapters.NewRegistry(&stubDetect{Adapter: adapters.NewCodex(), res: installed("codex")})
+	h := &proxyHarness{serverHarness: newServerHarness(t, harnessOpts{
 		adapters: reg, lease: protocol.LeaseRequest{Agent: "codex", Mode: protocol.ModeProxy, WeeklyPct: 10},
 	})}
 	h.d.proxy.creds.readFile = func(string) ([]byte, error) {
@@ -46,11 +43,8 @@ data: {"type":"response.completed","response":{"usage":{"input_tokens":7,"output
 
 func TestCodexProxyWindowDiscovery(t *testing.T) {
 	t.Parallel()
-	reg, err := adapters.NewRegistry(&stubDetect{Adapter: adapters.NewCodex(), res: installed("codex")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := newChatHarness(t, harnessOpts{adapters: reg, noLease: true})
+	reg := adapters.NewRegistry(&stubDetect{Adapter: adapters.NewCodex(), res: installed("codex")})
+	h := newServerHarness(t, harnessOpts{adapters: reg, noLease: true})
 	checkOffer := func(want bool) {
 		t.Helper()
 		if err := h.conn.ctrl.WriteMessage(protocol.MsgAgentsList, "list", protocol.AgentsListRequest{}); err != nil {

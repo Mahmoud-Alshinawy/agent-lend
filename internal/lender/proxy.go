@@ -16,7 +16,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
@@ -93,7 +92,7 @@ func newAPIProxy(d *Server, rt http.RoundTripper) *apiProxy {
 		}
 	}
 	cfg := d.cfg
-	creds := newCredStore(d.launcher.credentialsDir, cfg.ClaudeBinary, cfg.CodexBinary, cfg.OpenCodeBinary, d.spkiPin, d.logf)
+	creds := newCredStore(d.credentialsDir, cfg.ClaudeBinary, cfg.CodexBinary, cfg.OpenCodeBinary, d.spkiPin, d.logf)
 	creds.run = runRefreshCmd(creds.env)
 	claudeUsageURL := ""
 	if live {
@@ -165,7 +164,7 @@ func (p *apiProxy) upstreamFor(rec LeaseRecord) (proxypolicy.Upstream, error) {
 		}
 		return proxypolicy.OpenCodeUpstream(rec.Provider, nil)
 	case openCodeGo:
-		if rec.Provider != proxypolicy.OpenCodeGoProvider || rec.Mode != protocol.ModeProxy || rec.Balance != (protocol.Balance{}) || rec.MaxUSD != 0 || rec.MaxTokens != 0 || rec.MaxTurns != 0 {
+		if rec.Provider != proxypolicy.OpenCodeGoProvider || rec.Mode != protocol.ModeProxy || rec.Balance != (protocol.Balance{}) || rec.MaxUSD != 0 || rec.MaxTokens != 0 {
 			return proxypolicy.Upstream{}, errors.New("invalid OpenCode Go subscription lease")
 		}
 		if !p.d.policyConfig().OpenCodeGoEnabled {
@@ -208,10 +207,7 @@ func (r refusal) write(w io.Writer, wire proxypolicy.Wire) {
 
 // handleStream serves one StreamAPI stream for leaseID.
 func (p *apiProxy) handleStream(pc *peerConn, stream net.Conn, leaseID string) {
-	p.serveStream(pc.peer, stream, leaseID, "")
-}
-
-func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID, localKey string) {
+	peer := pc.peer
 	defer func() { _ = stream.Close() }()
 	start := time.Now()
 	wire := proxypolicy.WireAnthropic
@@ -242,12 +238,11 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID, local
 	}
 
 	rec, ok := p.d.quota.GetLease(leaseID)
-	local := localKey != ""
-	if !local && !p.d.isPeerActive(peer.ID) {
+	if !p.d.isPeerActive(peer.ID) {
 		refuse(refusal{status: http.StatusForbidden, kind: proxypolicy.RefusalEnded, message: "peer access has been revoked"})
 		return
 	}
-	if !ok || rec.PeerID != peer.ID || (rec.Mode == protocol.ModeProxy) == local || local && (!chatAuthorized(req.Header, localKey) || rec.Balance.Version != protocol.USDVersion) {
+	if !ok || rec.PeerID != peer.ID || rec.Mode != protocol.ModeProxy {
 		refuse(refusal{status: 403, kind: proxypolicy.RefusalForbidden, message: "not authorized for this lease"})
 		return
 	}
@@ -330,7 +325,7 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID, local
 			refuse(refusal{status: http.StatusBadRequest, kind: proxypolicy.RefusalModel, message: "agent-lend: " + err.Error()})
 			return
 		}
-		if !p.d.launcher.isModelAllowed(model) {
+		if !modelAllowed(p.d.cfg.AllowedModels, model) {
 			refuse(refusal{status: http.StatusForbidden, kind: proxypolicy.RefusalModel, message: fmt.Sprintf("agent-lend: the lender doesn't allow model %q (allowed: %s)", truncateUTF8(model, 80), strings.Join(p.d.cfg.AllowedModels, ", "))})
 			return
 		}
@@ -701,11 +696,11 @@ func (d *Server) proxyLeaseStatus(rec LeaseRecord) protocol.LeaseStatus {
 	if w := r.FiveHour; w != nil && rec.MissingFiveHour < 2 {
 		st.FiveHourKnown = true
 		st.FiveHourUtilization = w.UsedPct
-		st.FiveHourResetsAt = timeOrNil(w.ResetsAt)
+		st.FiveHourResetsAt = timePtr(w.ResetsAt)
 	}
 	if w := r.SevenDay; w != nil && rec.MissingWeekly < 2 {
 		st.WeeklyKnown = true
-		st.WeeklyResetsAt = timeOrNil(w.ResetsAt)
+		st.WeeklyResetsAt = timePtr(w.ResetsAt)
 	}
 	return st
 }

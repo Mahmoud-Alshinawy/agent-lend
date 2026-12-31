@@ -126,7 +126,7 @@ func LaunchWire(agent, provider string) (proxypolicy.Wire, error) {
 	case "agy":
 		return proxypolicy.WireGemini, nil
 	default:
-		return "", fmt.Errorf("%s can't run in proxy mode; use --chat", agent)
+		return "", fmt.Errorf("%s can't be borrowed", agent)
 	}
 }
 
@@ -331,8 +331,12 @@ func pickSmallModel(allowed []string) string {
 	return allowed[0]
 }
 
+// hasFlag reports whether args set a flag. What follows "--" is a prompt.
 func hasFlag(args []string, name string) bool {
 	for _, a := range args {
+		if a == "--" {
+			return false
+		}
 		if a == name || strings.HasPrefix(a, name+"=") {
 			return true
 		}
@@ -378,14 +382,7 @@ func ValidateOpenCodeArgs(args []string) error {
 // openCodeArgs adds --standalone: without it OpenCode talks to the
 // borrower's background service, which never sees our environment.
 func openCodeArgs(args []string) []string {
-	flags := args
-	for i, arg := range args {
-		if arg == "--" {
-			flags = args[:i]
-			break
-		}
-	}
-	if hasFlag(flags, "--standalone") {
+	if hasFlag(args, "--standalone") {
 		return append([]string(nil), args...)
 	}
 	if len(args) > 0 {

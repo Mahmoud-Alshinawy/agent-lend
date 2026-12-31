@@ -667,6 +667,9 @@ func applyConfigPatch(paths config.Paths, raw string) error {
 		return err
 	}
 	if len(patch.Lender) > 0 {
+		if patch.Lender, err = dropChatOnlyKeys(patch.Lender); err != nil {
+			return usagef("--json lender: %v", err)
+		}
 		if err := strictJSON(patch.Lender, &lcfg); err != nil {
 			return usagef("--json lender: %v", err)
 		}
@@ -694,6 +697,19 @@ func applyConfigPatch(paths config.Paths, raw string) error {
 		return config.SaveBorrowerConfig(paths.BorrowerConfigPath(), bcfg)
 	}
 	return nil
+}
+
+// dropChatOnlyKeys ignores settings that went with chat mode, so an app that
+// still sends them with every change can keep saving the others.
+func dropChatOnlyKeys(raw json.RawMessage) (json.RawMessage, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	for _, key := range config.ChatOnlyLenderKeys {
+		delete(fields, key)
+	}
+	return json.Marshal(fields)
 }
 
 func strictJSON(raw []byte, v any) error {
@@ -942,7 +958,7 @@ func apiRelease(ctx context.Context, a *app, args []string) error {
 	if !ok {
 		return fmt.Errorf("no borrowed lease %q", *id)
 	}
-	notified, err := releaseLeaseQuietly(ctx, a, paths, bcfg, book, lease, *reason, false)
+	notified, err := releaseLeaseQuietly(ctx, a, paths, bcfg, book, lease, *reason)
 	if err != nil {
 		return err
 	}

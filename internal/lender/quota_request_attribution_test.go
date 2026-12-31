@@ -15,11 +15,8 @@ import (
 
 func requestHarness(t *testing.T) *proxyHarness {
 	t.Helper()
-	reg, err := adapters.NewRegistry(&stubDetect{Adapter: adapters.NewCodex(), res: installed("codex")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := &proxyHarness{chatHarness: newChatHarness(t, harnessOpts{
+	reg := adapters.NewRegistry(&stubDetect{Adapter: adapters.NewCodex(), res: installed("codex")})
+	h := &proxyHarness{serverHarness: newServerHarness(t, harnessOpts{
 		adapters: reg, lease: protocol.LeaseRequest{Agent: "codex", Mode: protocol.ModeProxy, WeeklyPct: 5},
 	}), up: &fakeUpstream{}}
 	h.d.proxy.creds.readFile = func(string) ([]byte, error) {
@@ -101,12 +98,8 @@ func TestQuotaAttributionRequestSplitRestart(t *testing.T) {
 		return e
 	}
 	e := load()
-	for _, id := range []string{"a", "b", "chat"} {
-		p := LeaseCreateParams{ID: id, PeerID: id, Agent: "codex", WeeklyCapPct: 25}
-		if id != "chat" {
-			p.Mode = protocol.ModeProxy
-		}
-		if _, err := e.CreateLease(p); err != nil {
+	for _, id := range []string{"a", "b"} {
+		if _, err := e.CreateLease(LeaseCreateParams{ID: id, PeerID: id, Agent: "codex", Mode: protocol.ModeProxy, WeeklyCapPct: 25}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -130,21 +123,18 @@ func TestQuotaAttributionRequestSplitRestart(t *testing.T) {
 	if !strings.Contains(e.proxyQuotaProblem(a), "--new") || a.PendingWeeklyCost != 10 || a.PendingWeeklyRequests != 1 || a.PendingFiveHourRequests != 1 {
 		t.Errorf("lost mixed activity: %+v", a)
 	}
-	if _, err := e.IngestAdapterSample("chat", adapters.TelemetrySample{Turns: 1}); err != nil {
-		t.Fatal(err)
-	}
-	sample("b", complete, 18)
+	sample("b", complete, 16)
 	e = load()
-	// Four active signals: two token weights split four points 1:3,
-	// chat gets two and two remain unattributed for the incomplete request.
-	for id, want := range map[string]float64{"a": 1, "b": 3, "chat": 2} {
+	// Three active signals: two token weights split four points 1:3 and two
+	// points remain unattributed for the incomplete request.
+	for id, want := range map[string]float64{"a": 1, "b": 3} {
 		r, _ := e.GetLease(id)
 		if r.UsedWeeklyPct != want || r.UsedFiveHourPct != want || r.PendingWeeklyRequests != 0 || r.PendingFiveHourRequests != 0 {
 			t.Errorf("%s: %+v", id, r)
 		}
 	}
-	sample("b", metadata, 18)
-	sample("a", missing, 18)
+	sample("b", metadata, 16)
+	sample("a", missing, 16)
 	sample("b", metadata, 30)
 	if b := sample("b", complete, 32); b.UsedWeeklyPct != 5 || b.UsedFiveHourPct != 5 || e.proxyQuotaProblem(b) != "" {
 		t.Errorf("lender-only gap or stale request affected b: %+v", b)
@@ -274,27 +264,19 @@ func TestProxyAttributionUpgrade(t *testing.T) {
 	}
 }
 
-func TestQuotaChatRecoversMissingProxyWindows(t *testing.T) {
+func TestQuotaProbeRecoversMissingProxyWindows(t *testing.T) {
 	e, err := NewQuotaEngine(nil, 25)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range []LeaseCreateParams{
-		{ID: "chat", PeerID: "a", Agent: "codex"},
-		{ID: "proxy", PeerID: "b", Agent: "codex", Mode: protocol.ModeProxy, WeeklyCapPct: 10, FiveHourCapPct: 10},
-	} {
-		if _, err := e.CreateLease(p); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := e.CreateLease(LeaseCreateParams{ID: "proxy", PeerID: "b", Agent: "codex", Mode: protocol.ModeProxy, WeeklyCapPct: 10, FiveHourCapPct: 10}); err != nil {
+		t.Fatal(err)
 	}
-	observe := func(five, week *float64) {
-		t.Helper()
-		if _, err := e.IngestAdapterSample("chat", adapters.TelemetrySample{FiveHourUsedPct: five, SevenDayUsedPct: week}); err != nil {
-			t.Fatal(err)
-		}
+	probe := func(five, week *proxypolicy.Window) {
+		e.ObserveExternal("codex", proxypolicy.Windows{FiveHour: five, SevenDay: week})
 	}
-	pct := 10.0
-	observe(&pct, &pct)
+	pct := func(v float64) *proxypolicy.Window { return &proxypolicy.Window{UsedPct: v} }
+	probe(pct(10), pct(10))
 	for range 2 {
 		if _, err := e.ingestProxy("proxy", proxyUsage{generation: true, usage: protocol.TokenUsage{Requests: 1, Input: 1}, deltaInput: 1}); err != nil {
 			t.Fatal(err)
@@ -308,10 +290,8 @@ func TestQuotaChatRecoversMissingProxyWindows(t *testing.T) {
 		}
 	}
 	check(2, 2, true)
-	invalid := 101.0
-	pct = 11
-	observe(&invalid, &pct)
+	probe(pct(101), pct(11))
 	check(2, 0, true)
-	observe(&pct, nil)
+	probe(pct(11), nil)
 	check(0, 0, false)
 }

@@ -23,75 +23,12 @@ func newWorkspaceTestDaemon(t *testing.T, base string) *Server {
 		Config:        cfg,
 		Paths:         config.Paths{ConfigDir: filepath.Join(tmp, "cfg"), DataDir: filepath.Join(tmp, "data")},
 		Platform:      &fakePlatform{baseDir: base, outcome: platform.ApprovedOnce},
-		LauncherOpts:  []LauncherOption{WithProcessRunner(newFakeClaude()), WithLaunchStagger(0)},
 		TimerInterval: 50 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
 	return d
-}
-
-func TestDaemon_StopKeepsActiveWorkspaceWithoutCredentials(t *testing.T) {
-	t.Parallel()
-
-	credDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(credDir, credentialsFile), []byte(`{"token":"t"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	tmp := t.TempDir()
-	base := filepath.Join(t.TempDir(), "eph")
-	cfg := config.DefaultLenderConfig()
-	cfg.ListenAddr = "127.0.0.1:0"
-	d, err := NewServer(ServerOptions{
-		Config:        cfg,
-		Paths:         config.Paths{ConfigDir: filepath.Join(tmp, "cfg"), DataDir: filepath.Join(tmp, "data")},
-		Platform:      &fakePlatform{baseDir: base, outcome: platform.ApprovedOnce},
-		LauncherOpts:  []LauncherOption{WithProcessRunner(newFakeClaude()), WithLaunchStagger(0), WithCredentialsDir(credDir)},
-		TimerInterval: 50 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("NewServer: %v", err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := d.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-
-	exp := time.Now().UTC().Add(time.Hour)
-	rec, err := d.quota.CreateLease(LeaseCreateParams{ID: "lease-stop", PeerID: "peer-1", WeeklyCapPct: 10, ExpiresAt: &exp})
-	if err != nil {
-		t.Fatalf("CreateLease: %v", err)
-	}
-	ws, err := d.getOrCreateLeaseWorkspace(rec)
-	if err != nil {
-		t.Fatalf("getOrCreateLeaseWorkspace: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(ws.Dir.Path, credentialsFile)); err != nil {
-		t.Fatalf("credentials not linked: %v", err)
-	}
-
-	// The CLI cancels the context (so Start's watcher calls Stop) and then
-	// calls Stop itself. The second call must not return before cleanup.
-	cancel()
-	if err := d.Stop(); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-	// Active, unexpired lease workspace is preserved for adoption on restart,
-	// but its credentials link/copy must be removed.
-	if _, err := os.Lstat(ws.Dir.Path); err != nil {
-		t.Fatalf("active workspace %s should be preserved across Stop (err=%v)", ws.Dir.Path, err)
-	}
-	if _, err := os.Lstat(filepath.Join(ws.Dir.Path, credentialsFile)); !os.IsNotExist(err) {
-		t.Fatalf("credentials survived Stop (err=%v)", err)
-	}
-	if got, _ := d.quota.GetLease("lease-stop"); got.IsTerminal() {
-		t.Errorf("Stop should keep the lease itself; state = %s", got.State)
-	}
-	if _, err := d.getOrCreateLeaseWorkspace(rec); err == nil {
-		t.Errorf("getOrCreateLeaseWorkspace after Stop succeeded, want an error")
-	}
 }
 
 func TestDaemon_StartSweepsStaleWorkspaces(t *testing.T) {
@@ -172,21 +109,5 @@ func TestDaemon_StartSweepsStaleWorkspaces(t *testing.T) {
 	}
 	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
 		t.Errorf("symlink %s replaced or removed (info=%v, err=%v)", link, info, err)
-	}
-}
-
-func TestPrepareLeaseWorkspace_RecordsOwnerPID(t *testing.T) {
-	t.Parallel()
-	launcher := NewLauncher(config.DefaultLenderConfig(), &fakePlatform{baseDir: t.TempDir()})
-	ws, err := launcher.PrepareLeaseWorkspace("lease-owner", false)
-	if err != nil {
-		t.Fatalf("PrepareLeaseWorkspace: %v", err)
-	}
-	defer func() { _ = ws.Cleanup() }()
-	if pid, ok := readWorkspaceOwner(ws.Dir.Path); !ok || pid != os.Getpid() {
-		t.Errorf("owner = (%d, %v), want (%d, true)", pid, ok, os.Getpid())
-	}
-	if isStaleWorkspace(ws.Dir.Path, time.Now()) {
-		t.Errorf("a workspace owned by this live process must not be stale")
 	}
 }

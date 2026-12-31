@@ -40,13 +40,10 @@ func goCompletion(source string) string {
 
 func newGoHarness(t *testing.T, enabled bool, handle func(*http.Request, []byte) *http.Response) (*proxyHarness, *atomic.Value) {
 	t.Helper()
-	reg, err := adapters.NewRegistry(&stubDetect{Adapter: adapters.NewOpenCode(), res: adapters.DetectResult{
+	reg := adapters.NewRegistry(&stubDetect{Adapter: adapters.NewOpenCode(), res: adapters.DetectResult{
 		Binary: "opencode", AuthOK: true, KeyProviders: []string{openCodeGoIntegration},
 	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := &proxyHarness{chatHarness: newChatHarness(t, harnessOpts{
+	h := &proxyHarness{serverHarness: newServerHarness(t, harnessOpts{
 		adapters: reg, noLease: true,
 		cfg: func(c *config.LenderConfig) {
 			c.OpenCodeGoEnabled = enabled

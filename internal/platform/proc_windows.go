@@ -123,11 +123,6 @@ func resumeProcessThreads(pid uint32) error {
 	return nil
 }
 
-// Terminate terminates the Job Object and all descendant processes.
-func (p *ProcessTree) Terminate() error {
-	return p.Kill()
-}
-
 // Kill terminates the Job Object (exit code 1) and closes the job handle.
 func (p *ProcessTree) Kill() error {
 	if p == nil {

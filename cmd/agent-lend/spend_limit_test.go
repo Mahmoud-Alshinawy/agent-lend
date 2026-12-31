@@ -30,7 +30,7 @@ func TestBudgetWarningBeforePicker(t *testing.T) {
 		}
 		a, out := lineApp(input)
 		req := protocol.LeaseRequest{Mode: protocol.ModeProxy}
-		if err := a.prepareLease(t.Context(), src, "peer", &req, false, true); err != nil {
+		if err := prepareLease(a, src, "peer", &req, false, true); err != nil {
 			t.Fatal(agent, err, out.String())
 		}
 		s := out.String()
@@ -45,7 +45,7 @@ func TestUSDPartialAndInvalid(t *testing.T) {
 	src := fakeSource{list: []protocol.LendableAgent{{Name: "opencode", Available: true, USDVersion: 1, Providers: []string{"openai", "deepseek"}, ProxyProviders: []string{"deepseek"}}}}
 	a, out := lineApp("1\n6\n2.50\n")
 	r := protocol.LeaseRequest{Agent: "opencode", Mode: "proxy", MaxHours: 3}
-	if err := a.prepareLease(t.Context(), src, "peer", &r, true, true); err != nil || r.Provider != "deepseek" || r.Budget != 250*proxypolicy.Cent || strings.Contains(out.String(), "OpenAI") {
+	if err := prepareLease(a, src, "peer", &r, true, true); err != nil || r.Provider != "deepseek" || r.Budget != 250*proxypolicy.Cent || strings.Contains(out.String(), "OpenAI") {
 		t.Fatalf("%+v %v %s", r, err, out)
 	}
 	for _, s := range []string{"-1", "0", "NaN", "Inf", "1.0001", "oops"} {
@@ -56,14 +56,14 @@ func TestUSDPartialAndInvalid(t *testing.T) {
 	}
 	r.Budget = 0
 	r.MaxUSD = 0
-	if err := a.prepareLease(t.Context(), src, "peer", &r, true, false); err == nil || !strings.Contains(err.Error(), "--usd") {
+	if err := prepareLease(a, src, "peer", &r, true, false); err == nil || !strings.Contains(err.Error(), "--usd") {
 		t.Fatal(err)
 	}
-	if err := a.prepareLease(t.Context(), fakeSource{}, "peer", &r, true, false); err == nil {
+	if err := prepareLease(a, fakeSource{}, "peer", &r, true, false); err == nil {
 		t.Fatal("old lender accepted")
 	}
-	for _, cmd := range []string{"use", "borrow", "request"} {
-		for _, arg := range []string{"--tokens=0", "--turns=0", "--5h=0", "--weekly=0", "--allow-rollover=false", "--usd=0", "--usd=NaN", "--usd=-1", "--usd=Inf"} {
+	for _, cmd := range []string{"use", "borrow"} {
+		for _, arg := range []string{"--tokens=0", "--5h=0", "--weekly=0", "--allow-rollover=false", "--usd=0", "--usd=NaN", "--usd=-1", "--usd=Inf"} {
 			h := newHarness(t)
 			if code := h.run(t, "", cmd, "--agent", "opencode", arg); code == exitOK || !strings.Contains(h.stderr.String(), "--usd") {
 				t.Errorf("%s %s: %s", cmd, arg, h.stderr.String())
@@ -89,7 +89,7 @@ case "$OPENCODE_CONFIG_CONTENT" in *127.0.0.1*deepseek*|*deepseek*127.0.0.1*) ex
 	t.Setenv("PATH", bin)
 	t.Setenv("OPENCODE_CONFIG_CONTENT", "")
 	l, u := newHarness(t), newHarness(t)
-	reg, _ := adapters.NewRegistry(&stubDetect{Adapter: adapters.NewOpenCode(), res: adapters.DetectResult{Agent: "opencode", Binary: "opencode", AuthOK: true, KeyProviders: []string{"deepseek"}}})
+	reg := adapters.NewRegistry(&stubDetect{Adapter: adapters.NewOpenCode(), res: adapters.DetectResult{Agent: "opencode", Binary: "opencode", AuthOK: true, KeyProviders: []string{"deepseek"}}})
 	cfg := config.DefaultLenderConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
 	cfg.AllowedOpenCodeProviders = []string{"deepseek"}

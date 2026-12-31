@@ -227,13 +227,6 @@ func (p *linuxPlatform) Notify(ctx context.Context, n Notification) error {
 	return nil
 }
 
-func (p *linuxPlatform) CreateEphemeralDir(prefix string) (*EphemeralDir, error) {
-	if p.shmDir != "" {
-		if info, err := os.Stat(p.shmDir); err == nil && info.IsDir() {
-			if dir, err := createTempEphemeralDir(p.shmDir, prefix, true); err == nil {
-				return dir, nil
-			}
-		}
-	}
-	return createTempEphemeralDir("", prefix, false)
+func (p *linuxPlatform) EphemeralDirs() []string {
+	return []string{p.shmDir, os.TempDir()}
 }

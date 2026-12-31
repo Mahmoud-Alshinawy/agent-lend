@@ -37,27 +37,29 @@ type ServerOptions struct {
 	Pairing          *trust.PairingManager
 	Peers            *config.PeerStore
 	TLSConfig        *tls.Config
-	LauncherOpts     []LauncherOption
 	QuotaOpts        []QuotaOption
 	Adapters         *adapters.Registry
 	HandshakeTimeout time.Duration
 	MaxUnauthConns   int
 	TimerInterval    time.Duration
+	// CredentialsDir is the lender's Claude config directory, where
+	// .credentials.json lives. Empty means ~/.claude.
+	CredentialsDir string
 	// ProxyTransport replaces the proxy-mode upstream transport. Tests only:
 	// the upstream host is fixed in code, so a test transport is the only
 	// way to reach a fake upstream.
 	ProxyTransport http.RoundTripper
-	// Logger receives operational notices (adopted workspaces, outdated
-	// clients, login failures). Nil discards them.
+	// Logger receives operational notices (outdated clients,
+	// login failures). Nil discards them.
 	Logger *log.Logger
 	// ConfigPath, when set, is the lender.json the daemon was started from.
-	// The lending policy (allow_experimental_agents and
-	// allowed_opencode_providers) is re-read from it on every lease and
+	// The lending policy (see policyConfig) is re-read from it on every lease and
 	// agents.list request, so `agent-lend config set` needs no restart.
 	ConfigPath string
 }
 
-// Server is the lender-side TLS 1.3 + Yamux server and Claude Code lease execution engine.
+// Server is the lender-side TLS 1.3 + Yamux server: it pairs with borrowers,
+// grants leases and proxies their API requests. It never runs an agent for them.
 type Server struct {
 	cfg              config.LenderConfig
 	paths            config.Paths
@@ -66,7 +68,7 @@ type Server struct {
 	tlsConfig        *tls.Config
 	spkiPin          string
 	quota            *QuotaEngine
-	launcher         *Launcher
+	credentialsDir   string
 	adapters         *adapters.Registry
 	handshakeTimeout time.Duration
 	timerInterval    time.Duration
@@ -83,18 +85,11 @@ type Server struct {
 	stopCh      chan struct{}
 	stopDone    chan struct{} // closed once the first Stop finishes
 	stopErr     error
-	workspaces  map[string]*LeaseWorkspace
-	leaseGates  map[string]*CutoffGate
-	sessions    map[string]*chatSession
 	peerClients map[string][]*peerConn
-	// releaseSummary records which releases asked for a model summary.
-	releaseSummary map[string]bool
-	wg             sync.WaitGroup
+	wg          sync.WaitGroup
 
-	logger        *log.Logger
-	proxy         *apiProxy
-	conversations *conversationStore
-	probeMu       sync.Mutex
+	logger *log.Logger
+	proxy  *apiProxy
 
 	configPath    string
 	agentCatalog  *agentCatalog
@@ -114,9 +109,6 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	}
 	if cfg.ReservePct == 0 {
 		cfg.ReservePct = config.DefaultReservePct
-	}
-	if cfg.MaxConcurrentSessions == 0 {
-		cfg.MaxConcurrentSessions = config.DefaultMaxConcurrentSessions
 	}
 	if cfg.DefaultLeaseDuration.Duration == 0 {
 		cfg.DefaultLeaseDuration = config.DurationOf(2 * time.Hour)
@@ -207,6 +199,9 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	if reg == nil {
 		reg = buildAdapterRegistry(cfg)
 	}
+	if opts.CredentialsDir == "" {
+		opts.CredentialsDir = defaultCredentialsDir()
+	}
 	d := &Server{
 		cfg:              cfg,
 		paths:            paths,
@@ -214,7 +209,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		pairing:          pairing,
 		tlsConfig:        tlsCfg,
 		spkiPin:          spkiPin,
-		launcher:         NewLauncher(cfg, plat, opts.LauncherOpts...),
+		credentialsDir:   opts.CredentialsDir,
 		adapters:         reg,
 		handshakeTimeout: hsTimeout,
 		timerInterval:    timerInt,
@@ -222,25 +217,10 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		peers:            peers,
 		stopCh:           make(chan struct{}),
 		stopDone:         make(chan struct{}),
-		workspaces:       make(map[string]*LeaseWorkspace),
-		leaseGates:       make(map[string]*CutoffGate),
-		sessions:         make(map[string]*chatSession),
 		peerClients:      make(map[string][]*peerConn),
-		releaseSummary:   make(map[string]bool),
 		logger:           opts.Logger,
 		configPath:       opts.ConfigPath,
 	}
-	convs, err := loadConversationStore(paths.DataDir)
-	if err != nil {
-		return nil, fmt.Errorf("load conversations: %w", err)
-	}
-	d.conversations = convs
-	if a, ok := reg.Lookup("agy"); ok {
-		if agy, ok := a.(*adapters.Antigravity); ok && agy.Logf == nil {
-			agy.Logf = d.logf
-		}
-	}
-
 	leaseStore := NewLeaseStore(paths.LeasesPath())
 	qOpts := append([]QuotaOption{
 		WithQuotaTransitionHandler(d.handleQuotaTransition),
@@ -282,15 +262,13 @@ func (d *Server) Start(ctx context.Context) error {
 	d.starting = true
 	d.mu.Unlock()
 
-	// Expire leases that ended while the daemon was down, take back the
-	// workspaces of leases still running, then wipe every other workspace
-	// (and its credentials link) a stopped or killed daemon left behind.
-	// Run outside d.mu because CheckTimers (via handleQuotaTransition) and
-	// adoptWorkspaces acquire d.mu.
+	// Expire leases that ended while the daemon was down. Run outside d.mu
+	// because CheckTimers (via handleQuotaTransition) acquires it.
 	d.quota.CheckTimers()
-	bases := ephemeralBaseDirs(d.plat)
-	d.adoptWorkspaces(bases, time.Now())
-	sweepStaleWorkspaces(bases, time.Now())
+	sweepStaleWorkspaces(d.plat.EphemeralDirs(), time.Now())
+	if err := removeConversations(d.paths); err != nil {
+		d.logf("could not remove %s, left by an older version: %v", conversationsFile, err)
+	}
 
 	rawLn, err := net.Listen("tcp", d.cfg.ListenAddr)
 	if err != nil {
@@ -357,8 +335,8 @@ func (d *Server) GenerateReversePairingCode() (string, time.Time, error) {
 	return d.pairing.GenerateReverse()
 }
 
-// RevokeLease permanently revokes leaseID, immediately cutting off MCP tools, tearing down
-// active sessions, notifying connected borrowers, and wiping the ephemeral lease directory.
+// RevokeLease permanently revokes leaseID, cutting its running requests and
+// notifying the connected borrower.
 func (d *Server) RevokeLease(leaseID, reason string) (LeaseRecord, error) {
 	if reason == "" {
 		reason = "revoked by lender"
@@ -367,7 +345,7 @@ func (d *Server) RevokeLease(leaseID, reason string) (LeaseRecord, error) {
 }
 
 // RevokePeer marks peerID as revoked in peers.json, revokes all of its active
-// or paused leases, and disconnects any live sessions from that peer.
+// or paused leases, and closes the peer's connections.
 func (d *Server) RevokePeer(peerID, reason string) error {
 	return d.revokePeer(peerID, reason, nil)
 }
@@ -441,16 +419,14 @@ func (d *Server) isPeerActive(peerID string) bool {
 	return ok && !p.Revoked
 }
 
-// Stop shuts the daemon down. Sessions stop their running turns without a
-// handoff: their conversations are kept. Workspaces of leases that are
-// still running stay (without their credentials link) so a restarted daemon
-// can resume them; every other workspace is wiped.
+// Stop shuts the daemon down. Leases still running stay in leases.json, so a
+// restarted daemon carries on with them.
 func (d *Server) Stop() error {
 	d.mu.Lock()
 	if d.stopped {
 		d.mu.Unlock()
 		// Start's context watcher and the caller can both call Stop; wait for
-		// the first so the process does not exit before workspaces are wiped.
+		// the first so the process does not exit in the middle of it.
 		<-d.stopDone
 		return d.stopErr
 	}
@@ -458,119 +434,21 @@ func (d *Server) Stop() error {
 	close(d.stopCh)
 	d.catalogCancel()
 	ln := d.listener
-
-	sessions := make([]*chatSession, 0, len(d.sessions))
-	for _, s := range d.sessions {
-		sessions = append(sessions, s)
-	}
 	var clients []*peerConn
 	for _, list := range d.peerClients {
 		clients = append(clients, list...)
 	}
 	d.mu.Unlock()
 
-	var lnErr error
 	if ln != nil {
-		lnErr = ln.Close()
+		d.stopErr = ln.Close()
 	}
-	var swg sync.WaitGroup
-	for _, s := range sessions {
-		swg.Add(1)
-		go func(s *chatSession) {
-			defer swg.Done()
-			s.closeSession("lender daemon shutting down", false, false)
-		}(s)
-	}
-	swg.Wait()
 	for _, c := range clients {
 		c.Close()
 	}
 	d.wg.Wait()
-
-	d.mu.Lock()
-	leaseIDs := make([]string, 0, len(d.workspaces))
-	for id := range d.workspaces {
-		leaseIDs = append(leaseIDs, id)
-	}
-	d.mu.Unlock()
-	for _, id := range leaseIDs {
-		if d.leaseResumable(id, time.Now()) {
-			d.mu.Lock()
-			ws := d.workspaces[id]
-			delete(d.workspaces, id)
-			d.mu.Unlock()
-			if ws != nil && ws.Dir != nil {
-				_ = unlinkCredentials(ws.Dir.Path)
-			}
-			continue
-		}
-		d.cleanupLeaseWorkspace(id)
-		_ = d.conversations.DropLease(id)
-	}
-
-	d.stopErr = lnErr
 	close(d.stopDone)
-	return lnErr
-}
-
-// leaseResumable reports whether a lease is still running and not past its
-// end time, so its workspace is worth keeping across a restart.
-func (d *Server) leaseResumable(leaseID string, now time.Time) bool {
-	rec, ok := d.quota.GetLease(leaseID)
-	if !ok || rec.IsTerminal() {
-		return false
-	}
-	return rec.ExpiresAt == nil || now.Before(*rec.ExpiresAt)
-}
-
-// adoptWorkspaces takes back the workspaces of leases that are still
-// running: it marks them as this daemon's and links the credentials again.
-// The sweep that follows wipes the rest. Conversations of leases that ended
-// while the daemon was down are forgotten.
-func (d *Server) adoptWorkspaces(bases []string, now time.Time) {
-	for _, rec := range d.quota.ListLeases() {
-		if !d.leaseResumable(rec.ID, now) {
-			_ = d.conversations.DropLease(rec.ID)
-			continue
-		}
-		path, ok := findLeaseWorkspace(bases, rec.ID)
-		if !ok {
-			continue
-		}
-		if err := writeWorkspaceOwner(path); err != nil {
-			continue
-		}
-		if isClaudeLease(&rec) {
-			if err := d.launcher.linkCredentials(path); err != nil {
-				d.logf("lease %s: could not link credentials into its workspace: %v", rec.ID, err)
-				continue
-			}
-		}
-		d.mu.Lock()
-		if _, exists := d.workspaces[rec.ID]; !exists {
-			d.workspaces[rec.ID] = &LeaseWorkspace{LeaseID: rec.ID, Dir: &platform.EphemeralDir{Path: path}, Private: rec.Private}
-		}
-		d.mu.Unlock()
-		d.logf("adopted workspace for lease %s", rec.ID)
-	}
-}
-
-// findLeaseWorkspace finds a lease's workspace that no running daemon owns.
-func findLeaseWorkspace(bases []string, leaseID string) (string, bool) {
-	for _, base := range bases {
-		matches, _ := filepath.Glob(filepath.Join(base, "agent-lend-"+sanitizeFilename(leaseID)+"-*"))
-		for _, path := range matches {
-			info, err := os.Lstat(path)
-			if err != nil || !info.Mode().IsDir() || !ownedPrivateDir(path, info) {
-				continue
-			}
-			if pid, ok := readWorkspaceOwner(path); ok && pid != os.Getpid() && processAlive(pid) {
-				continue
-			}
-			return path, true
-		}
-	}
-	return "", false
+	return d.stopErr
 }
 
 func (d *Server) logf(format string, args ...any) {
@@ -596,13 +474,7 @@ func (d *Server) timerLoop() {
 func (d *Server) handleQuotaTransition(tr QuotaTransition) {
 	switch tr.NewState {
 	case protocol.LeasePaused:
-		// A pause keeps sessions and conversations: tool calls fail at once,
-		// the running turn stops and new turns wait for the window reset.
-		d.tripLeaseGate(tr.LeaseID, pauseGateReason(tr.PauseCause, tr.ResetsAt))
 		d.goTeardown(func() {
-			for _, s := range d.leaseSessions(tr.LeaseID) {
-				s.pause(pauseEvent(s.id, tr.PauseCause, tr.ResetsAt))
-			}
 			d.notifyPeer(tr.PeerID, protocol.MsgLeasePause, protocol.LeasePause{
 				LeaseID:             tr.LeaseID,
 				Paused:              true,
@@ -614,12 +486,8 @@ func (d *Server) handleQuotaTransition(tr QuotaTransition) {
 			})
 		})
 	case protocol.LeaseActive:
-		// Resumed after the 5h window reset: later turns get an open gate.
-		d.resetLeaseGate(tr.LeaseID)
+		// Resumed after the 5h window reset.
 		d.goTeardown(func() {
-			for _, s := range d.leaseSessions(tr.LeaseID) {
-				s.resume(tr.Reason)
-			}
 			d.notifyPeer(tr.PeerID, protocol.MsgLeasePause, protocol.LeasePause{
 				LeaseID:             tr.LeaseID,
 				Paused:              false,
@@ -631,31 +499,14 @@ func (d *Server) handleQuotaTransition(tr QuotaTransition) {
 			})
 		})
 	case protocol.LeaseRevoked, protocol.LeaseExpired, protocol.LeaseReleased:
-		d.tripLeaseGate(tr.LeaseID, tr.Reason)
 		if d.proxy != nil {
 			// Revoke and expiry cut in-flight proxied streams; a pause doesn't.
 			d.proxy.closeLease(tr.LeaseID)
-		}
-		withSummary := d.cfg.SummaryOnCutoff
-		if tr.NewState == protocol.LeaseReleased {
-			withSummary = withSummary && d.takeReleaseSummary(tr.LeaseID)
 		}
 		d.goTeardown(func() {
 			if r, ok := d.quota.GetLease(tr.LeaseID); ok && r.Balance.Version != 0 {
 				d.notifyPeer(r.PeerID, protocol.MsgLeaseUsage, d.leaseStatus(r))
 			}
-			// Handoffs read the workspace, so they go before it is wiped.
-			var wg sync.WaitGroup
-			for _, s := range d.leaseSessions(tr.LeaseID) {
-				wg.Add(1)
-				go func(s *chatSession) {
-					defer wg.Done()
-					s.closeSession(tr.Reason, true, withSummary)
-				}(s)
-			}
-			wg.Wait()
-			d.cleanupLeaseWorkspace(tr.LeaseID)
-			_ = d.conversations.DropLease(tr.LeaseID)
 			d.notifyPeer(tr.PeerID, protocol.MsgLeaseRevoke, protocol.LeaseRevoke{
 				LeaseID:             tr.LeaseID,
 				ResetsAt:            tr.ResetsAt,
@@ -668,11 +519,9 @@ func (d *Server) handleQuotaTransition(tr QuotaTransition) {
 	}
 }
 
-// goTeardown runs fn on its own goroutine. Quota pauses and expiries fire
-// inside a turn's telemetry callback, and closing a session waits for its
-// turn, so doing that on the calling goroutine would wait on itself. The cutoff gate is
-// tripped before this, so tool calls are already refused. Once the daemon is
-// stopping, Stop tears every session down itself.
+// goTeardown runs fn on its own goroutine: quota transitions fire while a
+// request is being settled, which must not wait for a slow borrower to take a
+// notice. A stopping daemon closes its connections instead of notifying them.
 func (d *Server) goTeardown(fn func()) {
 	d.mu.Lock()
 	if d.stopped {
@@ -687,165 +536,15 @@ func (d *Server) goTeardown(fn func()) {
 	}()
 }
 
-func (d *Server) isStopped() bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.stopped
+// pauseText says why a lease is paused, for the borrower.
+func pauseText(cause PauseCause) string {
+	if cause == PauseFiveHourBurst {
+		return "this lease's 5-hour limit is used up"
+	}
+	return "the lender's 5-hour safety reserve was reached"
 }
 
-func (d *Server) getOrCreateLeaseGate(leaseID string) *CutoffGate {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if g, ok := d.leaseGates[leaseID]; ok {
-		return g
-	}
-	g := NewCutoffGate()
-	d.leaseGates[leaseID] = g
-	return g
-}
-
-func (d *Server) tripLeaseGate(leaseID, reason string) {
-	d.mu.Lock()
-	g := d.leaseGates[leaseID]
-	d.mu.Unlock()
-	if g != nil {
-		g.Trip(reason)
-	}
-}
-
-func (d *Server) resetLeaseGate(leaseID string) {
-	d.mu.Lock()
-	d.leaseGates[leaseID] = NewCutoffGate()
-	d.mu.Unlock()
-}
-
-func (d *Server) getOrCreateLeaseWorkspace(lease LeaseRecord) (*LeaseWorkspace, error) {
-	if cur, ok := d.quota.GetLease(lease.ID); !ok || cur.IsTerminal() {
-		return nil, errors.New("lease has ended")
-	}
-	d.mu.Lock()
-	if ws, ok := d.workspaces[lease.ID]; ok {
-		d.mu.Unlock()
-		return ws, nil
-	}
-	d.mu.Unlock()
-
-	ws, err := d.launcher.prepareLeaseWorkspaceForAgent(lease.ID, lease.Private, isClaudeLease(&lease))
-	if err != nil {
-		return nil, err
-	}
-
-	d.mu.Lock()
-	if d.stopped {
-		// Stop may already have swept d.workspaces; do not leave this one behind.
-		d.mu.Unlock()
-		_ = ws.Cleanup()
-		return nil, errors.New("lender daemon is shutting down")
-	}
-	if cur, ok := d.quota.GetLease(lease.ID); !ok || cur.IsTerminal() {
-		d.mu.Unlock()
-		_ = ws.Cleanup()
-		return nil, errors.New("lease has ended")
-	}
-	if existing, ok := d.workspaces[lease.ID]; ok {
-		d.mu.Unlock()
-		_ = ws.Cleanup()
-		return existing, nil
-	}
-	d.workspaces[lease.ID] = ws
-	d.mu.Unlock()
-	return ws, nil
-}
-
-func (d *Server) cleanupLeaseWorkspace(leaseID string) {
-	d.mu.Lock()
-	ws := d.workspaces[leaseID]
-	delete(d.workspaces, leaseID)
-	delete(d.leaseGates, leaseID)
-	d.mu.Unlock()
-	if ws != nil {
-		_ = ws.Cleanup()
-	}
-}
-
-func (d *Server) leaseSessions(leaseID string) []*chatSession {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	var out []*chatSession
-	for _, s := range d.sessions {
-		if s.leaseID == leaseID {
-			out = append(out, s)
-		}
-	}
-	return out
-}
-
-func (d *Server) lookupSession(id string) *chatSession {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.sessions[id]
-}
-
-func (d *Server) unregisterSession(s *chatSession) {
-	d.mu.Lock()
-	if d.sessions[s.id] == s {
-		delete(d.sessions, s.id)
-	}
-	d.mu.Unlock()
-	if s.pc != nil {
-		s.pc.mu.Lock()
-		if s.pc.sessions[s.id] == s {
-			delete(s.pc.sessions, s.id)
-		}
-		s.pc.mu.Unlock()
-	}
-}
-
-func (d *Server) setReleaseSummary(leaseID string, want bool) {
-	d.mu.Lock()
-	d.releaseSummary[leaseID] = want
-	d.mu.Unlock()
-}
-
-func (d *Server) takeReleaseSummary(leaseID string) bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	want := d.releaseSummary[leaseID]
-	delete(d.releaseSummary, leaseID)
-	return want
-}
-
-// currentUsage returns the latest usage reading, probing the account when
-// none is fresh. A failed probe leaves usage unknown.
-func (d *Server) currentUsage(cancel <-chan struct{}) UsageReading {
-	if r := d.quota.Reading(freshReadingAge); r.FiveHour != nil {
-		return r
-	}
-	d.probeMu.Lock()
-	defer d.probeMu.Unlock()
-	if r := d.quota.Reading(freshReadingAge); r.FiveHour != nil {
-		return r
-	}
-	ctx, stop := context.WithTimeout(context.Background(), probeTimeout)
-	defer stop()
-	go func() {
-		select {
-		case <-cancel:
-		case <-d.stopCh:
-		case <-ctx.Done():
-		}
-		stop()
-	}()
-	out, err := d.launcher.RunOneShot(ctx, "ok")
-	if out.RateLimit != nil {
-		_, _ = d.quota.IngestStatusLine("", "", *out.RateLimit)
-	} else if err != nil {
-		d.logf("quota probe failed: %v", err)
-	}
-	return d.quota.Reading(freshReadingAge)
-}
-
-// leaseStatus describes a lease for the borrower's /status.
+// leaseStatus describes a lease for the borrower's status line.
 func (d *Server) leaseStatus(rec LeaseRecord) protocol.LeaseStatus {
 	snap := d.quota.Snapshot()
 	st := protocol.LeaseStatus{
@@ -863,8 +562,6 @@ func (d *Server) leaseStatus(rec LeaseRecord) protocol.LeaseStatus {
 		FiveHourCapPct:      rec.FiveHourCapPct,
 		UsedUSD:             rec.UsedUSD,
 		MaxUSD:              rec.MaxUSD,
-		UsedTurns:           rec.UsedTurns,
-		MaxTurns:            rec.MaxTurns,
 		UsedTokens:          rec.UsedInputTokens + rec.UsedOutputTokens,
 		MaxTokens:           rec.MaxTokens,
 		FiveHourUtilization: d.quota.leaseFiveHourUtilization(&rec),
@@ -876,10 +573,10 @@ func (d *Server) leaseStatus(rec LeaseRecord) protocol.LeaseStatus {
 		}
 	}
 	if rec.State == protocol.LeasePaused {
-		st.ResetsAt = timeOrNil(rec.FiveHourResetsAt)
+		st.ResetsAt = timePtr(rec.FiveHourResetsAt)
 		st.Reason = pauseText(rec.PauseCause)
 	} else if !rec.FiveHourResetsAt.IsZero() {
-		st.ResetsAt = timeOrNil(rec.FiveHourResetsAt)
+		st.ResetsAt = timePtr(rec.FiveHourResetsAt)
 	}
 	if rec.Balance.Version != 0 {
 		st.ReservePct = 0
@@ -889,7 +586,6 @@ func (d *Server) leaseStatus(rec LeaseRecord) protocol.LeaseStatus {
 			st.Reason = exhaustedMessage(rec.Balance)
 		}
 	}
-	st.ActiveSessions = len(d.leaseSessions(rec.ID))
 	return st
 }
 

@@ -75,7 +75,8 @@ func formatAutoApprove(p *config.AutoApprovePolicy) string {
 		parts = append(parts, fmt.Sprintf("<=$%.2f", p.MaxUSD))
 	}
 	if p.MaxTurns > 0 {
-		parts = append(parts, fmt.Sprintf("<=%d turns", p.MaxTurns))
+		// Saved by a version with chat mode. No request can meet it now.
+		return fmt.Sprintf("popup (the rule's cap of %d turns can't be enforced any more)", p.MaxTurns)
 	}
 	if len(p.AllowedAgents) > 0 {
 		parts = append(parts, strings.Join(p.AllowedAgents, "/"))
@@ -275,9 +276,8 @@ func cmdPeersTrust(a *app, args []string) error {
 	max5h := fs.Float64("5h", 0, "maximum 5-hour quota % to auto-approve (0 = no cap)")
 	maxWeekly := fs.Float64("weekly", 0, "maximum weekly quota % to auto-approve (0 = no cap)")
 	maxUSD := fs.Float64("usd", 0, "maximum USD budget to auto-approve (0 = no cap)")
-	maxTurns := fs.Int64("turns", 0, "maximum turns to auto-approve (0 = no cap)")
 	var agents listFlag
-	fs.Var(&agents, "agents", "comma-separated allowed agents (default: any non-experimental)")
+	fs.Var(&agents, "agents", "comma-separated allowed agents (default: any)")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
@@ -339,7 +339,6 @@ func cmdPeersTrust(a *app, args []string) error {
 		MaxFiveHourPct: *max5h,
 		MaxWeeklyPct:   *maxWeekly,
 		MaxUSD:         *maxUSD,
-		MaxTurns:       *maxTurns,
 		AllowedAgents:  []string(agents),
 	}
 	if !hasAnyLeaseLimitFlag(explicit) && !explicit["agents"] {
@@ -347,7 +346,7 @@ func cmdPeersTrust(a *app, args []string) error {
 			"Up to 2 hours, 10% 5-hour cap (Recommended)",
 			"Up to 4 hours, 20% 5-hour cap",
 			"Up to 8 hours, 30% 5-hour cap",
-			"Any non-experimental request (no cap)",
+			"Any request (no cap)",
 			"Custom limits...",
 		}, 0)
 		if err != nil {

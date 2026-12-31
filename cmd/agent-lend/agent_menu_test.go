@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -28,8 +31,19 @@ func (f fakeSource) LendableAgents(context.Context) ([]protocol.LendableAgent, e
 var mixedLendable = lendableAgents{
 	{Name: "claude", Reason: "not installed on the lender", QuotaKind: protocol.QuotaPercentWindows},
 	{Name: "codex", Available: true, QuotaKind: protocol.QuotaPercentWindows},
-	{Name: "opencode", Available: true, USDVersion: protocol.USDVersion, QuotaKind: protocol.QuotaUSDTokensTurns, Providers: []string{"openai", "groq"}},
-	{Name: "agy", Experimental: true, Reason: "lender hasn't enabled experimental agents", QuotaKind: protocol.QuotaUSDTokensTurns},
+	{Name: "opencode", Available: true, USDVersion: protocol.USDVersion, QuotaKind: protocol.QuotaUSDTokensTurns, Modes: []string{protocol.ModeProxy}, Providers: []string{"openai", "groq"}, ProxyProviders: []string{"openai", "groq"}},
+	{Name: "agy", Reason: "needs a Gemini API key; subscriptions can't be lent", QuotaKind: protocol.QuotaUSDTokensTurns},
+}
+
+// prepareLease runs the picker the way `use` does.
+func prepareLease(a *app, src lendableSource, lender string, req *protocol.LeaseRequest, agentSpecified, interactive bool) error {
+	req.Mode = protocol.ModeProxy
+	list, err := a.borrowCatalog(context.Background(), src, lender)
+	if err != nil {
+		return err
+	}
+	_, err = a.prepareLeaseFromList(lender, req, agentSpecified, interactive, list)
+	return err
 }
 
 func lineApp(stdin string) (*app, *bytes.Buffer) {
@@ -60,7 +74,7 @@ func TestPickAgent_OffersOnlyLendableAgents(t *testing.T) {
 			"-) claude: not installed on the lender",
 			"2) codex",
 			"3) opencode",
-			"-) agy: lender hasn't enabled experimental agents",
+			"-) agy: needs a Gemini API key; subscriptions can't be lent",
 			"OpenCode provider:", "1) OpenAI", "2) groq",
 			"That option isn't available; pick another.",
 		} {
@@ -118,8 +132,8 @@ func TestPrepareLease(t *testing.T) {
 		a, errBuf := lineApp("1\n")
 		src := fakeSource{list: []protocol.LendableAgent{mixedLendable[0], mixedLendable[3]}}
 		req := protocol.LeaseRequest{Agent: "claude"}
-		err := a.prepareLease(context.Background(), src, "alice", &req, false, true)
-		want := "alice has no agents to lend right now (claude: not installed on the lender; agy: lender hasn't enabled experimental agents)"
+		err := prepareLease(a, src, "alice", &req, false, true)
+		want := "alice has no agents to lend right now (claude: not installed on the lender; agy: needs a Gemini API key; subscriptions can't be lent)"
 		if err == nil || err.Error() != want {
 			t.Fatalf("err = %v\nwant %s", err, want)
 		}
@@ -132,22 +146,22 @@ func TestPrepareLease(t *testing.T) {
 		t.Parallel()
 		src := fakeSource{list: mixedLendable}
 		for _, tt := range []struct{ agent, provider, want string }{
-			{"agy", "", "agy: lender hasn't enabled experimental agents"},
-			{"antigravity", "", "agy: lender hasn't enabled experimental agents"},
+			{"agy", "", "agy: needs a Gemini API key; subscriptions can't be lent"},
+			{"antigravity", "", "agy: needs a Gemini API key; subscriptions can't be lent"},
 			{"claude", "", "claude: not installed on the lender"},
 			{"opencode", "anthropic", `opencode: lender hasn't shared provider "anthropic" (shared: openai, groq)`},
 			{"opencode", "", "opencode: pass --provider (shared: openai, groq)"},
 		} {
 			a, _ := lineApp("")
 			req := protocol.LeaseRequest{Agent: tt.agent, Provider: tt.provider}
-			err := a.prepareLease(context.Background(), src, "alice", &req, true, false)
+			err := prepareLease(a, src, "alice", &req, true, false)
 			if err == nil || err.Error() != tt.want {
 				t.Errorf("--agent %s --provider %q: err = %v, want %q", tt.agent, tt.provider, err, tt.want)
 			}
 		}
 		a, _ := lineApp("")
 		req := protocol.LeaseRequest{Agent: "opencode", Provider: "GROQ", MaxUSD: 1, Budget: 1000000000000}
-		if err := a.prepareLease(context.Background(), src, "alice", &req, true, false); err != nil || req.Provider != "groq" {
+		if err := prepareLease(a, src, "alice", &req, true, false); err != nil || req.Provider != "groq" {
 			t.Errorf("shared provider: err = %v, provider = %q", err, req.Provider)
 		}
 	})
@@ -160,15 +174,15 @@ func TestPrepareLease(t *testing.T) {
 		if err != nil || lendable != nil {
 			t.Fatalf("fetchLendable = %v, %v", lendable, err)
 		}
-		req := protocol.LeaseRequest{Agent: "agy"}
-		if err := a.prepareLease(context.Background(), fakeSource{}, "alice", &req, true, false); err != nil {
+		req := protocol.LeaseRequest{Agent: "codex"}
+		if err := prepareLease(a, fakeSource{}, "alice", &req, true, false); err != nil {
 			t.Fatalf("old lender refused a flag: %v", err)
 		}
 		req = protocol.LeaseRequest{}
 		if err := a.pickAgent(&req, lendable); err != nil || req.Agent != "agy" {
 			t.Fatalf("agent = %q, %v", req.Agent, err)
 		}
-		if !strings.Contains(errBuf.String(), "4) agy (experimental)") {
+		if !strings.Contains(errBuf.String(), "4) agy") {
 			t.Errorf("old-lender picker:\n%s", errBuf.String())
 		}
 		a, errBuf = lineApp("openrouter/anthropic\n")
@@ -215,19 +229,15 @@ func (c *countingApprover) RequestApproval(ctx context.Context, r platform.Appro
 // lender whose agents are stubbed: a flag naming something the lender can't
 // lend fails with the lender's reason, and no approval is ever requested.
 func TestUse_RefusesUnlendableAgentsBeforeApproval(t *testing.T) {
-	t.Parallel()
+	stubAgentCLIs(t)
 	lenderSide := newHarness(t)
 	borrower := newHarness(t)
 
 	oc := adapters.DetectResult{Agent: "opencode", Binary: "/usr/bin/opencode", AuthOK: true, KeyProviders: []string{"openai", "anthropic"}}
-	reg, err := adapters.NewRegistry(
+	reg := adapters.NewRegistry(
 		&stubDetect{Adapter: adapters.NewCodex(), res: adapters.DetectResult{Agent: "codex", Problem: "codex is not installed"}},
 		&stubDetect{Adapter: adapters.NewOpenCode(), res: oc},
-		&stubDetect{Adapter: adapters.NewAntigravity(), res: adapters.DetectResult{Agent: "agy", Binary: "/usr/bin/agy", AuthOK: true}},
 	)
-	if err != nil {
-		t.Fatal(err)
-	}
 	approver := &countingApprover{}
 	cfg := config.DefaultLenderConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
@@ -250,11 +260,10 @@ func TestUse_RefusesUnlendableAgentsBeforeApproval(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"use", "--chat", "--agent", "agy", "--exec", "hi"}, "agy: lender hasn't enabled experimental agents"},
-		{[]string{"use", "--chat", "agy", "hi"}, "agy: lender hasn't enabled experimental agents"},
-		{[]string{"request", "--agent", "codex", "--hours", "1"}, "codex: not installed on the lender"},
-		{[]string{"use", "--exec", "hi"}, "claude: not installed on the lender"},
-		{[]string{"use", "--agent", "opencode", "--provider", "anthropic", "--exec", "hi"}, `opencode: lender hasn't shared provider "anthropic" (shared: openai)`},
+		{[]string{"use", "agy", "--usd", "1", "--exec", "hi"}, "agy: needs a Gemini API key; subscriptions can't be lent"},
+		{[]string{"use", "codex", "--hours", "1"}, "codex: not installed on the lender"},
+		{[]string{"use", "claude", "hi"}, "claude: not installed on the lender"},
+		{[]string{"use", "--agent", "opencode", "--provider", "anthropic", "--usd", "1", "--exec", "hi"}, `opencode: lender hasn't shared provider "anthropic" (shared: openai)`},
 	} {
 		code := borrower.run(t, "", tt.args...)
 		stderr := borrower.stderr.String()
@@ -275,146 +284,15 @@ func TestUse_RefusesUnlendableAgentsBeforeApproval(t *testing.T) {
 	}
 	doc := lenderSide.stdout.String()
 	for _, want := range []string{
-		"agent:agy (exp)",
-		"not lendable: lender hasn't enabled experimental agents",
-		"fix: agent-lend config set lender.allow_experimental_agents true",
+		"agent:agy",
+		"not lendable: needs a Gemini API key; subscriptions can't be lent",
+		"fix: agent-lend config gemini",
 		"agent:opencode",
 		"lendable: /usr/bin/opencode; providers: openai",
 		"fix: install codex, or: agent-lend config set lender.codex_binary /path/to/codex",
 	} {
 		if !strings.Contains(doc, want) {
 			t.Errorf("doctor output missing %q:\n%s", want, doc)
-		}
-	}
-}
-
-func pct(v float64) *float64 { return &v }
-
-// agyWithModels is a lender's agy entry listing models with quota left,
-// most headroom first.
-var agyWithModels = lendableAgents{{
-	Name: "agy", Available: true, Experimental: true, QuotaKind: protocol.QuotaPercentWindows,
-	Models: []protocol.LendableModel{
-		{ID: "gemini-4-neon-high", Group: "Gemini Models", FiveHourPct: pct(70.25), WeeklyPct: pct(98.28)},
-		{ID: "gemini-4-neon-low", Group: "Gemini Models", FiveHourPct: pct(70.25), WeeklyPct: pct(98.28)},
-		{ID: "gpt-x", Group: "Other", WeeklyPct: pct(40)},
-	},
-}}
-
-func TestPickAgyModel(t *testing.T) {
-	t.Parallel()
-
-	t.Run("enter takes the default with the most headroom", func(t *testing.T) {
-		t.Parallel()
-		a, errBuf := lineApp("\n\n\n\n\n")
-		req := protocol.LeaseRequest{Agent: "agy"}
-		if err := a.pickLeaseRequestFrom(&req, true, agyWithModels); err != nil {
-			t.Fatal(err)
-		}
-		if req.RequestedModel != "gemini-4-neon-high" {
-			t.Fatalf("model = %q", req.RequestedModel)
-		}
-		out := errBuf.String()
-		for _, want := range []string{"Model:", "1) gemini-4-neon-high  5h 70% · wk 98%", "3) gpt-x  5h – · wk 40%", "% of 5h window"} {
-			if !strings.Contains(out, want) {
-				t.Errorf("picker output missing %q:\n%s", want, out)
-			}
-		}
-	})
-
-	t.Run("another model can be picked", func(t *testing.T) {
-		t.Parallel()
-		a, _ := lineApp("2\n")
-		req := protocol.LeaseRequest{Agent: "agy"}
-		if err := a.pickAgyModel(&req, agyWithModels); err != nil || req.RequestedModel != "gemini-4-neon-low" {
-			t.Fatalf("model = %q, %v", req.RequestedModel, err)
-		}
-	})
-
-	t.Run("no list or --model skips the step", func(t *testing.T) {
-		t.Parallel()
-		a, errBuf := lineApp("\n\n\n\n")
-		req := protocol.LeaseRequest{Agent: "agy"}
-		noModels := lendableAgents{{Name: "agy", Available: true, QuotaKind: protocol.QuotaPercentWindows}}
-		if err := a.pickLeaseRequestFrom(&req, true, noModels); err != nil || req.RequestedModel != "" {
-			t.Fatalf("model = %q, %v", req.RequestedModel, err)
-		}
-		a2, errBuf2 := lineApp("\n\n\n\n")
-		req = protocol.LeaseRequest{Agent: "agy", RequestedModel: "gemini-4-neon-low"}
-		if err := a2.pickLeaseRequestFrom(&req, true, agyWithModels); err != nil || req.RequestedModel != "gemini-4-neon-low" {
-			t.Fatalf("model = %q, %v", req.RequestedModel, err)
-		}
-		if strings.Contains(errBuf.String()+errBuf2.String(), "Model:") {
-			t.Errorf("model step shown:\n%s%s", errBuf.String(), errBuf2.String())
-		}
-	})
-}
-
-func TestPrepareLeaseAgyModel(t *testing.T) {
-	t.Parallel()
-
-	t.Run("non-interactive without --model takes the default", func(t *testing.T) {
-		t.Parallel()
-		a, _ := lineApp("")
-		req := protocol.LeaseRequest{Agent: "agy"}
-		if err := a.prepareLease(context.Background(), fakeSource{list: agyWithModels}, "alice", &req, true, false); err != nil {
-			t.Fatal(err)
-		}
-		if req.RequestedModel != "gemini-4-neon-high" {
-			t.Fatalf("model = %q, want the default", req.RequestedModel)
-		}
-	})
-
-	t.Run("--model is kept", func(t *testing.T) {
-		t.Parallel()
-		a, _ := lineApp("")
-		req := protocol.LeaseRequest{Agent: "agy", RequestedModel: "gpt-x"}
-		if err := a.prepareLease(context.Background(), fakeSource{list: agyWithModels}, "alice", &req, true, false); err != nil || req.RequestedModel != "gpt-x" {
-			t.Fatalf("model = %q, %v", req.RequestedModel, err)
-		}
-	})
-
-	t.Run("every group exhausted refuses with the reset time", func(t *testing.T) {
-		t.Parallel()
-		a, _ := lineApp("")
-		exhausted := []protocol.LendableAgent{{Name: "agy", QuotaKind: protocol.QuotaPercentWindows,
-			Reason: "Lender has no quota to lend for any model until 03:27."}}
-		req := protocol.LeaseRequest{Agent: "agy"}
-		err := a.prepareLease(context.Background(), fakeSource{list: exhausted}, "alice", &req, true, false)
-		if err == nil || !strings.Contains(err.Error(), "until 03:27") {
-			t.Fatalf("err = %v", err)
-		}
-	})
-
-	t.Run("the lender's choice becomes the session model", func(t *testing.T) {
-		t.Parallel()
-		a, errBuf := lineApp("")
-		model := ""
-		sf := &sessionFlags{model: &model}
-		a.adoptLeaseModel(sf, protocol.LeaseApproval{Model: "gemini-4-neon-high"})
-		if model != "gemini-4-neon-high" || !strings.Contains(errBuf.String(), "Model: gemini-4-neon-high") {
-			t.Fatalf("model = %q, out = %q", model, errBuf.String())
-		}
-		model = "mine"
-		a.adoptLeaseModel(sf, protocol.LeaseApproval{Model: "gemini-4-neon-high"})
-		if model != "mine" {
-			t.Fatalf("--model overridden: %q", model)
-		}
-	})
-}
-
-func TestModeSpecificPickerRestrictions(t *testing.T) {
-	t.Parallel()
-	for _, tt := range []struct{ available, wanted string }{
-		{protocol.ModeChat, protocol.ModeProxy},
-		{protocol.ModeProxy, protocol.ModeChat},
-	} {
-		a, _ := lineApp("")
-		src := fakeSource{list: []protocol.LendableAgent{{Name: "codex", Available: true, Modes: []string{tt.available}}}}
-		req := protocol.LeaseRequest{Agent: "codex", Mode: tt.wanted}
-		err := a.prepareLease(context.Background(), src, "test", &req, true, false)
-		if err == nil || !strings.Contains(err.Error(), "--chat") || !src.list[0].Available {
-			t.Fatalf("got %v, source %v", err, src)
 		}
 	}
 }
@@ -443,4 +321,37 @@ func TestCodexProxyWindowPicker(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBorrowCatalog_ChatOnlyLender(t *testing.T) {
+	t.Parallel()
+	for agent, want := range map[string]string{
+		"codex": "lender offers only chat mode, which was removed",
+		"agy":   "lender hasn't shared a Gemini API key",
+	} {
+		a, _ := lineApp("")
+		src := fakeSource{list: []protocol.LendableAgent{{Name: agent, Available: true, Modes: []string{protocol.ModeChat}}}}
+		req := protocol.LeaseRequest{Agent: agent}
+		if err := prepareLease(a, src, "test", &req, true, false); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v", agent, err)
+		}
+		if !src.list[0].Available {
+			t.Errorf("%s: the lender's list was modified", agent)
+		}
+	}
+}
+
+// stubAgentCLIs puts agent CLIs on PATH that are found but never run.
+func stubAgentCLIs(t *testing.T) {
+	t.Helper()
+	bin := t.TempDir()
+	for _, name := range []string{"claude", "codex", "opencode", "agy"} {
+		if runtime.GOOS == "windows" {
+			name += ".exe"
+		}
+		if err := os.WriteFile(filepath.Join(bin, name), nil, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin)
 }

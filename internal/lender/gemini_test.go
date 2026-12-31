@@ -4,7 +4,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/adapters"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 	"github.com/agent-lend/agent-lend/internal/proxypolicy"
@@ -15,20 +14,15 @@ func TestGeminiSubscriptionIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range []LeaseCreateParams{
-		{ID: "chat", PeerID: "p", Agent: "agy", Mode: protocol.ModeChat},
-		{ID: "native", PeerID: "p", Agent: "agy", Mode: protocol.ModeProxy, Provider: "gemini", Budget: proxypolicy.Dollar, MaxUSD: 1},
-	} {
-		if _, err := e.CreateLease(p); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := e.CreateLease(LeaseCreateParams{ID: "native", PeerID: "p", Agent: "agy", Mode: protocol.ModeProxy, Provider: "gemini", Budget: proxypolicy.Dollar, MaxUSD: 1}); err != nil {
+		t.Fatal(err)
 	}
 	now := time.Now()
 	for _, at := range []time.Time{now, now.Add(7 * 24 * time.Hour)} {
-		_, err := e.IngestAdapterSample("chat", adapters.TelemetrySample{FiveHourUsedPct: pf(99), FiveHourResetsAt: pi(at.Add(time.Hour).Unix()), SevenDayUsedPct: pf(90), SevenDayResetsAt: pi(at.Add(time.Hour).Unix())})
-		if err != nil {
-			t.Fatal(err)
-		}
+		e.ObserveExternal("agy", proxypolicy.Windows{
+			FiveHour: &proxypolicy.Window{UsedPct: 99, ResetsAt: at.Add(time.Hour)},
+			SevenDay: &proxypolicy.Window{UsedPct: 90, ResetsAt: at.Add(time.Hour)},
+		})
 		r, _ := e.GetLease("native")
 		if r.State != protocol.LeaseActive || r.UsedFiveHourPct != 0 || r.UsedWeeklyPct != 0 || !r.FiveHourResetsAt.IsZero() {
 			t.Fatalf("subscription leaked into Gemini: %+v", r)
@@ -47,7 +41,7 @@ func TestGeminiCatalogAndApproval(t *testing.T) {
 	}
 	d := &Server{paths: paths, cfg: cfg}
 	r := protocol.LeaseRequest{Agent: "agy", Provider: "gemini", Mode: protocol.ModeProxy, RequestedModel: proxypolicy.GeminiLite, Budget: proxypolicy.Dollar, MaxUSD: 1, USDVersion: protocol.USDVersion}
-	if !manualUSD("agy", r) || d.geminiLease(r) != nil || protocol.UsesUSD("agy", protocol.ModeChat) {
+	if !manualUSD("agy", r) || d.geminiLease(r) != nil {
 		t.Fatal("incorrect financial policy")
 	}
 	r.Budget, r.MaxUSD = 50*proxypolicy.Cent, 0.5

@@ -16,7 +16,7 @@ func TestWriteAndReadStreamHeader(t *testing.T) {
 	}{
 		{name: "control stream empty session", hdr: StreamHeader{Type: StreamControl}},
 		{name: "chat stream with session id", hdr: StreamHeader{Type: StreamChat, SessionID: "sess-abc-123"}},
-		{name: "mcp stream with session id", hdr: StreamHeader{Type: StreamMCP, SessionID: "sess-xyz"}},
+		{name: "api stream with lease id", hdr: StreamHeader{Type: StreamAPI, SessionID: "lease-xyz"}},
 	}
 
 	for _, tt := range tests {
@@ -71,7 +71,7 @@ func TestReadStreamHeader_RejectsInvalid(t *testing.T) {
 
 	var buf bytes.Buffer
 	err := WriteStreamHeader(&buf, StreamHeader{
-		Type:      StreamChat,
+		Type:      StreamAPI,
 		SessionID: strings.Repeat("a", MaxSessionIDLen+1),
 	})
 	if !errors.Is(err, ErrInvalidStreamHeader) {

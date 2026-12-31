@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -28,24 +29,20 @@ const (
 // Borrower-facing reasons. They name the blocker without lender-local
 // detail such as paths or version strings; doctor shows those instead.
 const (
-	reasonExperimentalOff = "lender hasn't enabled experimental agents"
-	reasonNotInstalled    = "not installed on the lender"
-	reasonNoAPIKeys       = "no supported API key is available on the lender"
-	reasonOpenCodeOff     = "lender disabled all OpenCode providers"
-	reasonCheckFailed     = "command check failed on the lender. Run agent-lend doctor there"
+	reasonNotInstalled = "not installed on the lender"
+	reasonNoAPIKeys    = "no supported API key is available on the lender"
+	reasonOpenCodeOff  = "lender disabled all OpenCode providers"
+	reasonNoGeminiKey  = "needs a Gemini API key; subscriptions can't be lent"
+	reasonCheckFailed  = "command check failed on the lender. Run agent-lend doctor there"
 )
 
 // AgentDetection is one agent's detection result plus the static facts the
 // availability rules need.
 type AgentDetection struct {
-	Name         string
-	Experimental bool
-	Limits       adapters.QuotaCapabilities
-	Result       adapters.DetectResult
-	skipped      bool // Disabled by policy, so no CLI was started.
-	// ModelGroups is set for agents whose quota is per model (agy) when they
-	// are usable and the groups could be read.
-	ModelGroups []adapters.ModelGroup
+	Name    string
+	Limits  adapters.QuotaCapabilities
+	Result  adapters.DetectResult
+	skipped bool // Disabled by policy, so no CLI was started.
 }
 
 // AgentAvailability is what the lender can lend for one agent. The embedded
@@ -62,21 +59,13 @@ type AgentAvailability struct {
 }
 
 // claudeLimits are the caps the Claude lease path enforces.
-var claudeLimits = adapters.QuotaCapabilities{FiveHourPct: true, WeeklyPct: true, USD: true, Turns: true}
+var claudeLimits = adapters.QuotaCapabilities{FiveHourPct: true, WeeklyPct: true}
 
 func quotaKind(l adapters.QuotaCapabilities) protocol.QuotaKind {
 	if l.HasPercentWindows() {
 		return protocol.QuotaPercentWindows
 	}
 	return protocol.QuotaUSDTokensTurns
-}
-
-// binaryConfigKey is the lender config key that points at an agent's binary.
-func binaryConfigKey(agent string) string {
-	if agent == "agy" {
-		return "antigravity_binary"
-	}
-	return agent + "_binary"
 }
 
 // signInCommand is the command that signs the lender in to an agent.
@@ -121,9 +110,8 @@ func BuildAgentAvailability(dets []AgentDetection, cfg config.LenderConfig) []Ag
 		r := det.Result
 		a := AgentAvailability{
 			LendableAgent: protocol.LendableAgent{
-				Name:         det.Name,
-				QuotaKind:    quotaKind(det.Limits),
-				Experimental: det.Experimental,
+				Name:      det.Name,
+				QuotaKind: quotaKind(det.Limits),
 			},
 			Binary:  r.Binary,
 			Version: r.Version,
@@ -135,26 +123,17 @@ func BuildAgentAvailability(dets []AgentDetection, cfg config.LenderConfig) []Ag
 			}
 		}
 
-		// The lender's deliberate choice is the borrower's most useful reason.
-		if det.Experimental && !cfg.AllowExperimentalAgents {
-			reasons = append(reasons, reasonExperimentalOff)
-			details = append(details, "experimental agents are disabled in the lender config")
-		}
 		switch {
 		case det.skipped:
 			// The policy check is sufficient. We have no evidence that
 			// the disabled executable is missing or signed out.
-			if det.Name == "opencode" {
-				reasons = append(reasons, reasonOpenCodeOff)
-				details = append(details, "allowed_opencode_providers is empty")
-				addFix("agent-lend config set lender.allowed_opencode_providers <name>")
-			} else if len(reasons) == 0 {
-				reasons = append(reasons, "agent check pending")
-			}
+			reasons = append(reasons, reasonOpenCodeOff)
+			details = append(details, "allowed_opencode_providers is empty")
+			addFix("agent-lend config set lender.allowed_opencode_providers <name>")
 		case r.Binary == "":
 			reasons = append(reasons, reasonNotInstalled)
 			details = append(details, nonEmpty(r.Problem, det.Name+" was not found on PATH"))
-			addFix(fmt.Sprintf("install %s, or: agent-lend config set lender.%s /path/to/%s", det.Name, binaryConfigKey(det.Name), det.Name))
+			addFix(fmt.Sprintf("install %s, or: agent-lend config set lender.%s_binary /path/to/%s", det.Name, det.Name, det.Name))
 		case r.CheckFailed:
 			reasons = append(reasons, reasonCheckFailed)
 			details = append(details, r.Problem)
@@ -198,51 +177,14 @@ func BuildAgentAvailability(dets []AgentDetection, cfg config.LenderConfig) []Ag
 			}
 			a.Providers = shared
 		}
-		if det.ModelGroups != nil && len(reasons) == 0 {
-			c := lendableModels(det.ModelGroups, ClampReservePct(cfg.ReservePct), cfg.AllowedModels)
-			if c.Considered && len(c.Models) == 0 {
-				reason, _ := noModelQuotaReason(c.FreesAt)
-				reasons = append(reasons, reason)
-				details = append(details, "every "+det.Name+" model group is inside the reserve or past its weekly limit")
-			}
-			a.Models = c.Models
-		}
-		if det.Experimental && !cfg.AllowExperimentalAgents {
-			addFix("agent-lend config set lender.allow_experimental_agents true")
-		}
-
 		a.Available = len(reasons) == 0
 		if !a.Available {
 			a.Reason = reasons[0]
 			a.Providers = nil
-			a.Models = nil
 		}
 		a.Detail = strings.Join(details, "; ")
 		a.Fixes = fixes
 		setLendModes(&a.LendableAgent, cfg)
-		if a.Available && r.ProxyProblem != "" {
-			if slices.Contains(a.Modes, protocol.ModeChat) {
-				a.Modes = []string{protocol.ModeChat}
-			} else {
-				a.Available = false
-				a.Reason = "native proxy unavailable on the lender"
-				a.Modes = nil
-				a.Providers, a.ProxyProviders = nil, nil
-			}
-			a.ProxyVersion = 0
-			a.Detail = "native unavailable: " + r.ProxyProblem
-		}
-		if a.Available && r.ChatProblem != "" {
-			if !slices.Contains(a.Modes, protocol.ModeProxy) {
-				a.Modes = nil
-				a.Available = false
-				a.Reason = "lender has no compatible native or chat mode"
-				a.Detail += "; chat unavailable: " + r.ChatProblem
-			} else {
-				a.Modes = []string{protocol.ModeProxy}
-				a.Detail = "native only. Chat unavailable: " + r.ChatProblem
-			}
-		}
 		out = append(out, a)
 	}
 	return out
@@ -257,41 +199,30 @@ func nonEmpty(s, fallback string) string {
 
 func (d *Server) detectAgents(ctx context.Context) []AgentDetection {
 	cfg := d.policyConfig()
-	return detectAgents(ctx, d.adapters, d.launcher, d.proxy.creds, cfg)
+	return detectAgents(ctx, d.adapters, d.proxy.creds, cfg)
 }
 
 func (det AgentDetection) enabled(cfg config.LenderConfig) bool {
-	return (!det.Experimental || cfg.AllowExperimentalAgents) &&
-		(det.Name != "opencode" || len(cfg.AllowedOpenCodeProviders) > 0 || cfg.OpenCodeGoEnabled)
+	return det.Name != "opencode" || len(cfg.AllowedOpenCodeProviders) > 0 || cfg.OpenCodeGoEnabled
 }
 
 // Running an agent for a menu lookup can spawn CLI helpers on the lender.
-// Probe only enabled integrations. Native Gemini is handled by withGemini
-// and never requires invoking the experimental Antigravity CLI.
-func detectAgents(ctx context.Context, reg *adapters.Registry, launcher *Launcher, creds *credStore, cfg config.LenderConfig) []AgentDetection {
+// Probe only enabled integrations. Antigravity is lent through a Gemini API
+// key, so its CLI is never run (see antigravityAvailability).
+func detectAgents(ctx context.Context, reg *adapters.Registry, creds *credStore, cfg config.LenderConfig) []AgentDetection {
 	ads := reg.All()
 	out := make([]AgentDetection, 1+len(ads))
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		out[0] = AgentDetection{Name: "claude", Limits: claudeLimits, Result: launcher.detectClaude(ctx, creds)}
+		out[0] = AgentDetection{Name: "claude", Limits: claudeLimits, Result: detectClaude(ctx, cfg.ClaudeBinary, creds)}
 	})
 	for i, ad := range ads {
-		out[i+1] = AgentDetection{Name: ad.Name(), Experimental: ad.Experimental(), Limits: ad.Limits()}
+		out[i+1] = AgentDetection{Name: ad.Name(), Limits: ad.Limits()}
 		if !out[i+1].enabled(cfg) {
 			out[i+1].skipped = true
 			continue
 		}
-		wg.Add(1)
-		go func(i int, ad adapters.Adapter) {
-			defer wg.Done()
-			out[i+1].Result = ad.Detect(ctx)
-			r := out[i+1].Result
-			if lister, ok := ad.(adapters.ModelLister); ok && r.Binary != "" && r.AuthOK && r.Problem == "" {
-				if groups, err := lister.ModelGroups(ctx); err == nil {
-					out[i+1].ModelGroups = groups
-				}
-			}
-		}(i, ad)
+		wg.Go(func() { out[i+1].Result = ad.Detect(ctx) })
 	}
 	wg.Wait()
 	return out
@@ -299,16 +230,8 @@ func detectAgents(ctx context.Context, reg *adapters.Registry, launcher *Launche
 
 // Check the same local login the proxy uses. A valid local token cannot
 // prove the provider has not revoked it, so upstream 401 handling still applies.
-func (l *Launcher) detectClaude(ctx context.Context, creds *credStore) adapters.DetectResult {
+func detectClaude(ctx context.Context, bin string, creds *credStore) adapters.DetectResult {
 	res := adapters.DetectResult{Agent: "claude", AuthOK: true}
-	bin := l.claudeBinary()
-	switch l.runner.(type) {
-	case ExecRunner, *ExecRunner:
-	default:
-		// A substitute runner (tests) starts the process itself.
-		res.Binary = bin
-		return res
-	}
 	p, err := platform.AgentPath(bin)
 	if err != nil {
 		res.Problem = fmt.Sprintf("%q was not found on PATH", bin)
@@ -419,8 +342,7 @@ func (d *Server) LendableAgents(ctx context.Context, refresh bool) ([]AgentAvail
 			return nil, err
 		}
 	}
-	list := withGemini(BuildAgentAvailability(dets, cfg), d.paths, cfg)
-	list = append(list, openCodeGoAvailability(dets, cfg))
+	list := agentAvailability(dets, d.paths, cfg)
 	if cfg.SharesUsageSummary() {
 		d.refreshCatalogUsage(ctx, list)
 	}
@@ -446,9 +368,6 @@ func applyUsageSharing(list []AgentAvailability, cfg config.LenderConfig, quota 
 		a := &list[i]
 		a.Usage = nil
 		if !share {
-			for j := range a.Models {
-				a.Models[j].FiveHourPct, a.Models[j].WeeklyPct = nil, nil
-			}
 			continue
 		}
 		if !a.Available || !slices.Contains(usageSummaryAgents, a.Name) {
@@ -494,19 +413,43 @@ func DetectLendableAgents(ctx context.Context, cfg config.LenderConfig) []AgentA
 	if cfg.ClaudeBinary == "" {
 		cfg.ClaudeBinary = config.DefaultClaudeBinary
 	}
-	l := NewLauncher(cfg, nil)
-	creds := newCredStore(l.credentialsDir, cfg.ClaudeBinary, "", "", "", nil)
+	creds := newCredStore(defaultCredentialsDir(), cfg.ClaudeBinary, "", "", "", nil)
 	ctx, cancel := context.WithTimeout(ctx, agentDetectTimeout)
 	defer cancel()
 	paths, _ := config.ResolvePaths()
-	dets := detectAgents(ctx, buildAdapterRegistry(cfg), l, creds, cfg)
-	return append(withGemini(BuildAgentAvailability(dets, cfg), paths, cfg), openCodeGoAvailability(dets, cfg))
+	dets := detectAgents(ctx, buildAdapterRegistry(cfg), creds, cfg)
+	return agentAvailability(dets, paths, cfg)
 }
 
-// policyConfig returns the daemon's config with the lending policy
-// (allow_experimental_agents, allowed_opencode_providers) re-read from
-// lender.json, so `agent-lend config set` applies without a restart. If the
-// file becomes unreadable, disable OpenCode requests until repaired.
+// agentAvailability is everything a lender could lend, in menu order.
+func agentAvailability(dets []AgentDetection, paths config.Paths, cfg config.LenderConfig) []AgentAvailability {
+	return append(BuildAgentAvailability(dets, cfg), antigravityAvailability(paths, cfg), openCodeGoAvailability(dets, cfg))
+}
+
+func buildAdapterRegistry(cfg config.LenderConfig) *adapters.Registry {
+	codex := adapters.NewCodex()
+	if cfg.CodexBinary != "" {
+		codex.Binary = cfg.CodexBinary
+	}
+	oc := adapters.NewOpenCode()
+	if cfg.OpenCodeBinary != "" {
+		oc.Binary = cfg.OpenCodeBinary
+	}
+	return adapters.NewRegistry(codex, oc)
+}
+
+func defaultCredentialsDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".claude")
+}
+
+// policyConfig returns the daemon's config with the lending policy (OpenCode
+// providers and Go, usage sharing) re-read from lender.json, so `agent-lend
+// config set` applies without a restart. If the file becomes unreadable,
+// disable OpenCode requests until repaired.
 func (d *Server) policyConfig() config.LenderConfig {
 	cfg := d.cfg
 	if d.configPath == "" {
@@ -522,7 +465,6 @@ func (d *Server) policyConfig() config.LenderConfig {
 		cfg.OpenCodeGoEnabled = false
 		return cfg
 	}
-	cfg.AllowExperimentalAgents = fresh.AllowExperimentalAgents
 	cfg.AllowedOpenCodeProviders = fresh.AllowedOpenCodeProviders
 	cfg.OpenCodeProviderEndpoints = fresh.OpenCodeProviderEndpoints
 	cfg.OpenCodeGoEnabled = fresh.OpenCodeGoEnabled
@@ -556,41 +498,26 @@ func (pc *peerConn) handleAgentsList(env protocol.Envelope) {
 	_ = pc.codec.WriteMessage(protocol.MsgAgentsListResponse, env.ID, resp)
 }
 
-// setLendModes advertises the modes an available agent can be lent in.
-// Proxy mode covers claude, codex and OpenCode providers with a known
-// endpoint. withGemini adds native agy separately from subscription detection.
+// setLendModes advertises how an available agent can be lent. OpenCode needs at
+// least one provider with a known endpoint and verified pricing.
 func setLendModes(a *protocol.LendableAgent, cfg config.LenderConfig) {
 	if !a.Available {
 		return
 	}
-	a.Modes = []string{protocol.ModeChat}
-	chat := true
-	proxy := false
-	switch a.Name {
-	case "claude", "codex":
-		proxy = true
-	case "opencode":
+	if a.Name == "opencode" {
 		for _, p := range a.Providers {
 			if _, reason := selectUSDModel(cfg, protocol.LeaseRequest{Provider: p}); reason == "" && verifiedProvider(cfg, p) {
 				a.ProxyProviders = append(a.ProxyProviders, p)
 			}
 		}
 		a.Providers = a.ProxyProviders
-		proxy = len(a.ProxyProviders) > 0
-		chat = slices.ContainsFunc(a.Providers, func(p string) bool { return !strings.EqualFold(p, proxypolicy.OpenCodeConsoleProvider) })
-		if proxy {
-			a.USDVersion = protocol.USDVersion
-		} else {
+		if len(a.ProxyProviders) == 0 {
 			a.Available = false
 			a.Reason = "no verified USD provider pricing"
-			a.Modes = nil
+			return
 		}
+		a.USDVersion = protocol.USDVersion
 	}
-	if proxy {
-		a.Modes = []string{protocol.ModeProxy}
-		if chat {
-			a.Modes = append(a.Modes, protocol.ModeChat)
-		}
-		a.ProxyVersion = protocol.ProxyProtocolVersion
-	}
+	a.Modes = []string{protocol.ModeProxy}
+	a.ProxyVersion = protocol.ProxyProtocolVersion
 }

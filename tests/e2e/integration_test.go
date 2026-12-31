@@ -6,6 +6,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,6 +33,18 @@ func buildCLI(t *testing.T) string {
 		t.Fatalf("build agent-lend: %v\n%s", err, out)
 	}
 	return bin
+}
+
+// waitFor polls cond until it holds or the timeout passes.
+func waitFor(tb testing.TB, what string, timeout time.Duration, cond func() bool) {
+	tb.Helper()
+	deadline := time.Now().Add(timeout)
+	for !cond() {
+		if time.Now().After(deadline) {
+			tb.Fatalf("timed out after %v waiting for %s", timeout, what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 type cli struct {
@@ -59,22 +74,65 @@ func (c cli) run(t *testing.T, stdin string, args ...string) (string, string, in
 	return stdout.String(), stderr.String(), code
 }
 
-// TestIntegration_CLI runs the compiled binary for every borrower step and
-// for the MCP bridge and status line helpers Claude would spawn.
+// fakeClaudeEnv makes the test binary act as the borrower's own Claude CLI.
+const fakeClaudeEnv = "AGENT_LEND_E2E_CLAUDE"
+
+func TestMain(m *testing.M) {
+	if os.Getenv(fakeClaudeEnv) != "" {
+		os.Exit(fakeClaude(os.Args[1:]))
+	}
+	os.Exit(m.Run())
+}
+
+// fakeClaude answers `claude [flags] --print -- PROMPT` through the API it was
+// pointed at.
+func fakeClaude(args []string) int {
+	if len(args) < 3 || args[len(args)-3] != "--print" || args[len(args)-2] != "--" {
+		fmt.Fprintf(os.Stderr, "unexpected arguments: %q\n", args)
+		return 2
+	}
+	body, _ := json.Marshal(map[string]any{
+		"model": "claude-haiku-4-5", "max_tokens": 5, "stream": true,
+		"messages": []map[string]string{{"role": "user", "content": args[len(args)-1]}},
+	})
+	req, err := http.NewRequest(http.MethodPost, os.Getenv("ANTHROPIC_BASE_URL")+"/v1/messages", bytes.NewReader(body))
+	if err != nil {
+		return 2
+	}
+	req.Header.Set("Authorization", "Bearer "+os.Getenv("ANTHROPIC_AUTH_TOKEN"))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(os.Stdout, resp.Body)
+	fmt.Println(args[len(args)-1])
+	return 0
+}
+
+// TestIntegration_CLI runs the compiled binary for every borrower step. The
+// agent CLI it starts is a fake.
 func TestIntegration_CLI(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("XDG path overrides do not apply on Windows")
 	}
 	bin := buildCLI(t)
-	now := time.Now().UTC()
-	w := newWorld(t, claudeScript{
-		helperBin:  bin,
-		readFile:   "hello.txt",
-		runArgv:    []string{"echo", "ran-on-borrower"},
-		statusLine: statusPayload(5, now.Add(3*time.Hour), 10, now.Add(48*time.Hour), 0.1),
-	})
-	borrower := cli{bin: bin, root: filepath.Dir(filepath.Dir(w.borrowerPaths.ConfigDir))}
+	up := &e2eUpstream{reset: time.Now().Add(3 * time.Hour)}
+	w, _, _ := proxyWorld(t, up, noAdapters)
+	borrower := cli{bin: bin, root: shortTempDir(t)}
 	lenderCLI := cli{bin: bin, root: filepath.Dir(filepath.Dir(w.lenderPaths.ConfigDir))}
+
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeBin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fakeBin, "claude"), []byte("#!/bin/sh\n"+fakeClaudeEnv+"=1 exec '"+self+"' \"$@\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	out, errOut, code := lenderCLI.run(t, "", "invite")
 	if code != 0 {
@@ -100,18 +158,18 @@ func TestIntegration_CLI(t *testing.T) {
 		t.Fatal("replayed invite was accepted or echoed")
 	}
 
-	out, errOut, code = borrower.run(t, "", "request", "--hours", "1", "--weekly", "20",
-		"--mode", "auto", "--project", w.project, "--exec", "summarize hello.txt")
+	out, errOut, code = borrower.run(t, "", "use", "claude", "--hours", "1", "--weekly", "20",
+		"--project", t.TempDir(), "--exec", "--model is not a flag here")
 	if code != 0 {
-		t.Fatalf("request --exec: %d\nstdout: %s\nstderr: %s", code, out, errOut)
+		t.Fatalf("use --exec: %d\nstdout: %s\nstderr: %s", code, out, errOut)
 	}
-	for _, want := range []string{"borrower-secret-sauce", "ran-on-borrower"} {
+	for _, want := range []string{"PONG", "--model is not a flag here"} {
 		if !strings.Contains(out, want) {
-			t.Errorf("request --exec output missing %q:\n%s", want, out)
+			t.Errorf("use --exec output missing %q:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "\x1b]52") {
-		t.Error("OSC 52 reached stdout")
+	if strings.Contains(out+errOut, e2eLenderToken) {
+		t.Error("the lender's token reached the borrower")
 	}
 
 	out, _, code = borrower.run(t, "", "status", "--json")
@@ -139,7 +197,7 @@ func TestIntegration_CLI(t *testing.T) {
 	}
 
 	// The token stays in peers.json (0600) and never reaches argv or output.
-	info, err := os.Stat(w.borrowerPaths.PeersPath())
+	info, err := os.Stat(filepath.Join(borrower.root, "config", "agent-lend", "peers.json"))
 	if err != nil || info.Mode().Perm() != 0o600 {
 		t.Errorf("borrower peers.json: %v %v", info, err)
 	}

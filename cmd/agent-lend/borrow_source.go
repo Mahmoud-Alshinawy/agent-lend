@@ -20,7 +20,7 @@ const (
 	openCodeGo                      = proxypolicy.OpenCodeGoProvider
 )
 
-func parseBorrowSource(agent, mode, provider, raw string, explicit bool) (borrowSource, error) {
+func parseBorrowSource(agent, provider, raw string, explicit bool) (borrowSource, error) {
 	source := borrowSource(strings.ToLower(strings.TrimSpace(raw)))
 	if !explicit && agent == "opencode" && isOpenCodeGo(provider) {
 		source = sourceSubscription
@@ -28,8 +28,8 @@ func parseBorrowSource(agent, mode, provider, raw string, explicit bool) (borrow
 	if !explicit && source == "" {
 		return "", nil
 	}
-	if mode != protocol.ModeProxy || agent == "agy" {
-		return "", usagef("source selection requires native Claude, Codex or OpenCode (without --chat or a positional prompt)")
+	if agent == "agy" {
+		return "", usagef("--source is for claude, codex and opencode; agy always uses the lender's Gemini API key")
 	}
 	switch source {
 	case sourceSubscription, sourceAPIKey:
@@ -202,7 +202,7 @@ func nativeAgentMenu(list lendableAgents) lendableAgents {
 func (a *app) prepareProxyRequest(ctx context.Context, src lendableSource, peer string, r proxyRun) (string, protocol.LeaseRequest, error) {
 	req := r.req
 	req.Mode = protocol.ModeProxy
-	list, err := a.borrowCatalog(ctx, src, peer, req.Mode)
+	list, err := a.borrowCatalog(ctx, src, peer)
 	if err != nil {
 		return "", req, err
 	}

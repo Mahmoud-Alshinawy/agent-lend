@@ -24,7 +24,7 @@ type DaemonOptions struct {
 	Paths      config.Paths
 	// Config overrides lender.json.
 	Config *config.LenderConfig
-	// Lender passes through test hooks (Platform, LauncherOpts, QuotaOpts,
+	// Lender passes through test hooks (Platform, CredentialsDir, QuotaOpts,
 	// TimerInterval). Its Config and Paths fields are ignored.
 	Lender lender.ServerOptions
 	// DetectEndpoints finds this host's LAN and Tailscale addresses for

@@ -3,11 +3,11 @@ package lender
 import (
 	"math"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 func TestValidateReservePct(t *testing.T) {
@@ -63,16 +63,10 @@ func TestQuotaEngine_LenderReserveHardPauseAndAutoResume(t *testing.T) {
 	}
 
 	// Hit 75% 5h utilization -> 25% reserve breached -> BOTH leases paused account-wide.
-	_, err = eng.IngestStatusLine("lease-1", "sess-1", StatusLinePayload{
-		Cost: &StatusLineCost{TotalCostUSD: 0.50},
-		RateLimits: &RateLimits{
-			FiveHour: &RateLimitWindow{Utilization: 75.0, ResetsAt: FlexibleTime{fiveHourReset}},
-			SevenDay: &RateLimitWindow{Utilization: 20.0, ResetsAt: FlexibleTime{weekReset}},
-		},
+	observe(t, eng, "lease-1", 1, proxypolicy.Windows{
+		FiveHour: &proxypolicy.Window{UsedPct: 75.0, ResetsAt: fiveHourReset},
+		SevenDay: &proxypolicy.Window{UsedPct: 20.0, ResetsAt: weekReset},
 	})
-	if err != nil {
-		t.Fatalf("IngestStatusLine: %v", err)
-	}
 
 	for _, id := range []string{"lease-1", "lease-2"} {
 		rec, ok := eng.GetLease(id)
@@ -88,11 +82,6 @@ func TestQuotaEngine_LenderReserveHardPauseAndAutoResume(t *testing.T) {
 	}
 	if transitions[0].ResetsAt == nil || !transitions[0].ResetsAt.Equal(fiveHourReset) {
 		t.Fatalf("pause transition ResetsAt = %v, want %v", transitions[0].ResetsAt, fiveHourReset)
-	}
-
-	bar := eng.FormatStatusBar("lease-1")
-	if !strings.Contains(bar, "PAUSED (lender reserve)") || !strings.Contains(bar, "2h00m") {
-		t.Fatalf("unexpected status bar: %q", bar)
 	}
 
 	// Advance clock past fiveHourReset -> CheckTimers auto-resumes both without popup.
@@ -130,23 +119,15 @@ func TestQuotaEngine_BorrowerFiveHourBurstCapPauseAndResume(t *testing.T) {
 	}
 
 	// Baseline tick at 20% 5h utilization.
-	_, _ = eng.IngestStatusLine("lease-burst", "s1", StatusLinePayload{
-		RateLimits: &RateLimits{
-			FiveHour: &RateLimitWindow{Utilization: 20, ResetsAt: FlexibleTime{fhReset}},
-			SevenDay: &RateLimitWindow{Utilization: 10, ResetsAt: FlexibleTime{wkReset}},
-		},
+	observe(t, eng, "lease-burst", 0, proxypolicy.Windows{
+		FiveHour: &proxypolicy.Window{UsedPct: 20, ResetsAt: fhReset},
+		SevenDay: &proxypolicy.Window{UsedPct: 10, ResetsAt: wkReset},
 	})
-	// Borrower incurs cost and 5h utilization jumps +10% (to 30%, well below 75% lender reserve).
-	trs, err := eng.IngestStatusLine("lease-burst", "s1", StatusLinePayload{
-		Cost: &StatusLineCost{TotalCostUSD: 1.25},
-		RateLimits: &RateLimits{
-			FiveHour: &RateLimitWindow{Utilization: 30, ResetsAt: FlexibleTime{fhReset}},
-			SevenDay: &RateLimitWindow{Utilization: 12, ResetsAt: FlexibleTime{wkReset}},
-		},
+	// Borrower uses tokens and 5h utilization jumps +10% (to 30%, well below 75% lender reserve).
+	trs := observe(t, eng, "lease-burst", 1, proxypolicy.Windows{
+		FiveHour: &proxypolicy.Window{UsedPct: 30, ResetsAt: fhReset},
+		SevenDay: &proxypolicy.Window{UsedPct: 12, ResetsAt: wkReset},
 	})
-	if err != nil {
-		t.Fatalf("IngestStatusLine: %v", err)
-	}
 	if len(trs) != 1 || trs[0].NewState != protocol.LeasePaused || trs[0].PauseCause != PauseFiveHourBurst {
 		t.Fatalf("unexpected transitions: %+v", trs)
 	}
@@ -154,16 +135,10 @@ func TestQuotaEngine_BorrowerFiveHourBurstCapPauseAndResume(t *testing.T) {
 	// 5h epoch rolls over -> resumes automatically and resets UsedFiveHourPct to 0.
 	nextFHReset := fhReset.Add(5 * time.Hour)
 	now = fhReset.Add(time.Minute)
-	trs, err = eng.IngestStatusLine("lease-burst", "s1", StatusLinePayload{
-		Cost: &StatusLineCost{TotalCostUSD: 1.25},
-		RateLimits: &RateLimits{
-			FiveHour: &RateLimitWindow{Utilization: 2, ResetsAt: FlexibleTime{nextFHReset}},
-			SevenDay: &RateLimitWindow{Utilization: 12, ResetsAt: FlexibleTime{wkReset}},
-		},
+	trs = observe(t, eng, "lease-burst", 0, proxypolicy.Windows{
+		FiveHour: &proxypolicy.Window{UsedPct: 2, ResetsAt: nextFHReset},
+		SevenDay: &proxypolicy.Window{UsedPct: 12, ResetsAt: wkReset},
 	})
-	if err != nil {
-		t.Fatalf("IngestStatusLine after reset: %v", err)
-	}
 	if len(trs) != 1 || trs[0].NewState != protocol.LeaseActive {
 		t.Fatalf("expected resume transition, got %+v", trs)
 	}
@@ -188,50 +163,38 @@ func TestQuotaEngine_ConcurrentAttributionAndLagFix(t *testing.T) {
 	_, _ = eng.CreateLease(LeaseCreateParams{ID: "lease-b", PeerID: "peer-b", WeeklyCapPct: 50})
 
 	// Initial baseline: 10% weekly.
-	_, _ = eng.IngestStatusLine("lease-a", "sa", StatusLinePayload{
-		RateLimits: &RateLimits{
-			FiveHour: &RateLimitWindow{Utilization: 10, ResetsAt: FlexibleTime{fhReset}},
-			SevenDay: &RateLimitWindow{Utilization: 10, ResetsAt: FlexibleTime{wkReset}},
-		},
+	observe(t, eng, "lease-a", 0, proxypolicy.Windows{
+		FiveHour: &proxypolicy.Window{UsedPct: 10, ResetsAt: fhReset},
+		SevenDay: &proxypolicy.Window{UsedPct: 10, ResetsAt: wkReset},
 	})
 
-	// Pure lender usage: weekly jumps 10% -> 15% while neither borrower incurs cost.
-	_, _ = eng.IngestStatusLine("lease-a", "sa", StatusLinePayload{
-		Cost: &StatusLineCost{TotalCostUSD: 0},
-		RateLimits: &RateLimits{
-			FiveHour: &RateLimitWindow{Utilization: 15, ResetsAt: FlexibleTime{fhReset}},
-			SevenDay: &RateLimitWindow{Utilization: 15, ResetsAt: FlexibleTime{wkReset}},
-		},
+	// Pure lender usage: weekly jumps 10% -> 15% while neither borrower uses tokens.
+	observe(t, eng, "lease-a", 0, proxypolicy.Windows{
+		FiveHour: &proxypolicy.Window{UsedPct: 15, ResetsAt: fhReset},
+		SevenDay: &proxypolicy.Window{UsedPct: 15, ResetsAt: wkReset},
 	})
 	if recA, _ := eng.GetLease("lease-a"); recA.UsedWeeklyPct != 0 {
 		t.Fatalf("lender-only usage charged lease-a %.2f%%, want 0%%", recA.UsedWeeklyPct)
 	}
 
-	// Tick 1 (1-tick lag): lease-a incurs $3.00, lease-b incurs $1.00, but utilization hasn't updated yet (still 15%).
-	_, _ = eng.IngestStatusLine("lease-a", "sa", StatusLinePayload{
-		Cost: &StatusLineCost{TotalCostUSD: 3.00},
-		RateLimits: &RateLimits{
-			FiveHour: &RateLimitWindow{Utilization: 15, ResetsAt: FlexibleTime{fhReset}},
-			SevenDay: &RateLimitWindow{Utilization: 15, ResetsAt: FlexibleTime{wkReset}},
-		},
+	// Tick 1 (1-tick lag): lease-a uses 3 tokens, lease-b uses 1, but utilization hasn't updated yet (still 15%).
+	observe(t, eng, "lease-a", 3, proxypolicy.Windows{
+		FiveHour: &proxypolicy.Window{UsedPct: 15, ResetsAt: fhReset},
+		SevenDay: &proxypolicy.Window{UsedPct: 15, ResetsAt: wkReset},
 	})
-	_, _ = eng.IngestStatusLine("lease-b", "sb", StatusLinePayload{
-		Cost: &StatusLineCost{TotalCostUSD: 1.00},
-		RateLimits: &RateLimits{
-			FiveHour: &RateLimitWindow{Utilization: 15, ResetsAt: FlexibleTime{fhReset}},
-			SevenDay: &RateLimitWindow{Utilization: 15, ResetsAt: FlexibleTime{wkReset}},
-		},
+	observe(t, eng, "lease-b", 1, proxypolicy.Windows{
+		FiveHour: &proxypolicy.Window{UsedPct: 15, ResetsAt: fhReset},
+		SevenDay: &proxypolicy.Window{UsedPct: 15, ResetsAt: wkReset},
 	})
 
-	// Tick 2: no new cost on either session, but utilization catches up +4.0% (15% -> 19%).
-	// Accumulated pending cost ($3 vs $1) must attribute 3.0% to lease-a and 1.0% to lease-b (no free quota!).
-	_, _ = eng.IngestStatusLine("lease-a", "sa", StatusLinePayload{
-		Cost: &StatusLineCost{TotalCostUSD: 3.00},
-		RateLimits: &RateLimits{
-			FiveHour: &RateLimitWindow{Utilization: 19, ResetsAt: FlexibleTime{fhReset}},
-			SevenDay: &RateLimitWindow{Utilization: 19, ResetsAt: FlexibleTime{wkReset}},
-		},
-	})
+	// Tick 2: no new tokens on either lease, but utilization catches up +4.0% (15% -> 19%).
+	// Accumulated pending use (3 vs 1) must attribute 3.0% to lease-a and 1.0% to lease-b (no free quota!).
+	if _, err := eng.ingestProxy("lease-a", proxyUsage{borrowerObservation: true, windows: proxypolicy.Windows{
+		FiveHour: &proxypolicy.Window{UsedPct: 19, ResetsAt: fhReset},
+		SevenDay: &proxypolicy.Window{UsedPct: 19, ResetsAt: wkReset},
+	}}); err != nil {
+		t.Fatal(err)
+	}
 
 	recA, _ := eng.GetLease("lease-a")
 	recB, _ := eng.GetLease("lease-b")
@@ -264,20 +227,18 @@ func TestQuotaEngine_WeeklyResetRolloverPolicies(t *testing.T) {
 	_, _ = eng.CreateLease(LeaseCreateParams{ID: "lease-roll", PeerID: "p2", WeeklyCapPct: 20, AllowRollover: true})
 
 	// Baseline in epoch 1 at 50%.
-	_, _ = eng.IngestStatusLine("lease-roll", "sr", StatusLinePayload{
-		RateLimits: &RateLimits{SevenDay: &RateLimitWindow{Utilization: 50, ResetsAt: FlexibleTime{wkReset1}}},
+	observe(t, eng, "lease-roll", 0, proxypolicy.Windows{
+		SevenDay: &proxypolicy.Window{UsedPct: 50, ResetsAt: wkReset1},
 	})
 	// Use 12% in epoch 1 (50 -> 62%).
-	_, _ = eng.IngestStatusLine("lease-roll", "sr", StatusLinePayload{
-		Cost:       &StatusLineCost{TotalCostUSD: 2.0},
-		RateLimits: &RateLimits{SevenDay: &RateLimitWindow{Utilization: 62, ResetsAt: FlexibleTime{wkReset1}}},
+	observe(t, eng, "lease-roll", 2, proxypolicy.Windows{
+		SevenDay: &proxypolicy.Window{UsedPct: 62, ResetsAt: wkReset1},
 	})
 
 	// Weekly reset happens -> epoch 2 starts at 0% (resets_at advances to wkReset2).
 	now = wkReset1.Add(time.Minute)
-	_, _ = eng.IngestStatusLine("lease-roll", "sr", StatusLinePayload{
-		Cost:       &StatusLineCost{TotalCostUSD: 2.0},
-		RateLimits: &RateLimits{SevenDay: &RateLimitWindow{Utilization: 0, ResetsAt: FlexibleTime{wkReset2}}},
+	observe(t, eng, "lease-roll", 0, proxypolicy.Windows{
+		SevenDay: &proxypolicy.Window{UsedPct: 0, ResetsAt: wkReset2},
 	})
 
 	recStop, _ := eng.GetLease("lease-stop")
@@ -294,50 +255,12 @@ func TestQuotaEngine_WeeklyResetRolloverPolicies(t *testing.T) {
 	}
 
 	// Using 8% more in epoch 2 hits the 20% monotonic cap (12% + 8% = 20%) and ends lease-roll.
-	trs, _ := eng.IngestStatusLine("lease-roll", "sr", StatusLinePayload{
-		Cost:       &StatusLineCost{TotalCostUSD: 3.5},
-		RateLimits: &RateLimits{SevenDay: &RateLimitWindow{Utilization: 8, ResetsAt: FlexibleTime{wkReset2}}},
+	trs := observe(t, eng, "lease-roll", 1, proxypolicy.Windows{
+		SevenDay: &proxypolicy.Window{UsedPct: 8, ResetsAt: wkReset2},
 	})
 	recRoll, _ = eng.GetLease("lease-roll")
 	if recRoll.State != protocol.LeaseExpired {
 		t.Fatalf("lease-roll state = %s, want expired at 20%% cumulative cap (transitions=%+v)", recRoll.State, trs)
-	}
-}
-
-func TestQuotaEngine_USDFallbackForAPIKeyLender(t *testing.T) {
-	t.Parallel()
-
-	storePath := filepath.Join(t.TempDir(), "leases.json")
-	store := NewLeaseStore(storePath)
-	eng, err := NewQuotaEngine(store, 25)
-	if err != nil {
-		t.Fatalf("NewQuotaEngine: %v", err)
-	}
-	_, _ = eng.CreateLease(LeaseCreateParams{ID: "lease-usd", PeerID: "p1", MaxUSD: 5.0})
-
-	// rate_limits is nil (API-key lender).
-	_, _ = eng.IngestStatusLine("lease-usd", "s1", StatusLinePayload{
-		Cost: &StatusLineCost{TotalCostUSD: 3.25},
-	})
-	if rec, _ := eng.GetLease("lease-usd"); rec.State != protocol.LeaseActive {
-		t.Fatalf("expected active at $3.25/$5.00, got %s", rec.State)
-	}
-
-	_, _ = eng.IngestStatusLine("lease-usd", "s1", StatusLinePayload{
-		Cost: &StatusLineCost{TotalCostUSD: 5.10},
-	})
-	if rec, _ := eng.GetLease("lease-usd"); rec.State != protocol.LeaseExpired {
-		t.Fatalf("expected expired at $5.10/$5.00, got %s", rec.State)
-	}
-
-	// Reload from leases.json and verify persisted numeric metadata.
-	reloaded, err := NewQuotaEngine(NewLeaseStore(storePath), 25)
-	if err != nil {
-		t.Fatalf("reload QuotaEngine: %v", err)
-	}
-	rec, ok := reloaded.GetLease("lease-usd")
-	if !ok || rec.State != protocol.LeaseExpired || math.Abs(rec.UsedUSD-5.10) > 1e-6 {
-		t.Fatalf("reloaded lease mismatch: %+v (ok=%v)", rec, ok)
 	}
 }
 
@@ -351,19 +274,14 @@ func TestQuotaEngine_OmittedResetsAtStillAttributesDeltas(t *testing.T) {
 	_, _ = eng.CreateLease(LeaseCreateParams{ID: "lease-no-reset", PeerID: "p1", WeeklyCapPct: 20, FiveHourCapPct: 15})
 
 	// First sample omits resets_at (zero time) -> establishes baseline at 10% weekly / 20% 5h.
-	_, _ = eng.IngestStatusLine("lease-no-reset", "s1", StatusLinePayload{
-		RateLimits: &RateLimits{
-			FiveHour: &RateLimitWindow{Utilization: 20},
-			SevenDay: &RateLimitWindow{Utilization: 10},
-		},
+	observe(t, eng, "lease-no-reset", 0, proxypolicy.Windows{
+		FiveHour: &proxypolicy.Window{UsedPct: 20},
+		SevenDay: &proxypolicy.Window{UsedPct: 10},
 	})
-	// Second sample also omits resets_at, incurs cost, and utilization increases +5% weekly / +6% 5h.
-	_, _ = eng.IngestStatusLine("lease-no-reset", "s1", StatusLinePayload{
-		Cost: &StatusLineCost{TotalCostUSD: 1.0},
-		RateLimits: &RateLimits{
-			FiveHour: &RateLimitWindow{Utilization: 26},
-			SevenDay: &RateLimitWindow{Utilization: 15},
-		},
+	// Second sample also omits resets_at, uses a token, and utilization increases +5% weekly / +6% 5h.
+	observe(t, eng, "lease-no-reset", 1, proxypolicy.Windows{
+		FiveHour: &proxypolicy.Window{UsedPct: 26},
+		SevenDay: &proxypolicy.Window{UsedPct: 15},
 	})
 
 	rec, _ := eng.GetLease("lease-no-reset")
@@ -375,35 +293,99 @@ func TestQuotaEngine_OmittedResetsAtStillAttributesDeltas(t *testing.T) {
 	}
 }
 
-func TestQuotaEngine_RecordTurn(t *testing.T) {
-	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+func TestQuotaEngine_CodexAttributionAndClaudeIsolation(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	fhReset := now.Add(4 * time.Hour)
+	wkReset := now.Add(72 * time.Hour)
+
 	eng, err := NewQuotaEngine(nil, 25, WithQuotaClock(func() time.Time { return now }))
 	if err != nil {
-		t.Fatalf("NewQuotaEngine: %v", err)
+		t.Fatal(err)
 	}
-	if _, err := eng.CreateLease(LeaseCreateParams{ID: "lease-claude-turns", PeerID: "p1", Agent: "claude", MaxTurns: 2}); err != nil {
-		t.Fatalf("CreateLease: %v", err)
+	if _, err := eng.CreateLease(LeaseCreateParams{ID: "lease-claude", PeerID: "p1", Agent: "claude", WeeklyCapPct: 30}); err != nil {
+		t.Fatal(err)
 	}
-	trs, err := eng.RecordTurn("lease-claude-turns")
+	if _, err := eng.CreateLease(LeaseCreateParams{ID: "lease-codex", PeerID: "p2", Agent: "codex", WeeklyCapPct: 10, FiveHourCapPct: 50}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Baseline for Codex (20% 5h, 15% 7d).
+	observe(t, eng, "lease-codex", 0, proxypolicy.Windows{
+		FiveHour: &proxypolicy.Window{UsedPct: 20, ResetsAt: fhReset},
+		SevenDay: &proxypolicy.Window{UsedPct: 15, ResetsAt: wkReset},
+	})
+
+	// Codex uses tokens and hits 80% 5h (inside 25% reserve) + 20% 7d (+5% weekly).
+	observe(t, eng, "lease-codex", 700, proxypolicy.Windows{
+		FiveHour: &proxypolicy.Window{UsedPct: 80, ResetsAt: fhReset},
+		SevenDay: &proxypolicy.Window{UsedPct: 20, ResetsAt: wkReset},
+	})
+
+	codexRec, _ := eng.GetLease("lease-codex")
+	if codexRec.State != protocol.LeasePaused || codexRec.PauseCause != PauseLenderReserve {
+		t.Fatalf("codex lease = (%s, %s), want (paused, lender_reserve)", codexRec.State, codexRec.PauseCause)
+	}
+	if codexRec.UsedWeeklyPct < 4.9 {
+		t.Fatalf("codex UsedWeeklyPct = %.2f, want ~5.0 (attributed from tokens)", codexRec.UsedWeeklyPct)
+	}
+
+	// Claude lease and Claude's global snapshot MUST be completely unaffected.
+	claudeRec, _ := eng.GetLease("lease-claude")
+	if claudeRec.State != protocol.LeaseActive || claudeRec.UsedWeeklyPct != 0 {
+		t.Fatalf("claude lease contaminated by codex telemetry: %+v", claudeRec)
+	}
+	if snap := eng.Snapshot(); snap.FiveHourUtilization != 0 {
+		t.Fatalf("claude global FiveHourUtilization = %.2f, want 0", snap.FiveHourUtilization)
+	}
+
+	// Another Codex tick (+5% weekly -> 10% total) hits Codex WeeklyCapPct=10% -> expires Codex.
+	observe(t, eng, "lease-codex", 700, proxypolicy.Windows{
+		FiveHour: &proxypolicy.Window{UsedPct: 80, ResetsAt: fhReset},
+		SevenDay: &proxypolicy.Window{UsedPct: 25, ResetsAt: wkReset},
+	})
+	codexRec, _ = eng.GetLease("lease-codex")
+	if codexRec.State != protocol.LeaseExpired {
+		t.Fatalf("codex lease after hitting 10%% weekly cap = %s, want expired", codexRec.State)
+	}
+	claudeRec, _ = eng.GetLease("lease-claude")
+	if claudeRec.State != protocol.LeaseActive {
+		t.Fatalf("claude lease state = %s, want active", claudeRec.State)
+	}
+}
+
+func TestQuotaEngine_ClaudeResetDoesNotAffectCodexLease(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	eng, err := NewQuotaEngine(nil, 25, WithQuotaClock(func() time.Time { return now }))
 	if err != nil {
-		t.Fatalf("RecordTurn 1: %v", err)
+		t.Fatal(err)
 	}
-	if len(trs) != 0 {
-		t.Fatalf("turn 1 transitions = %+v, want none", trs)
+	if _, err := eng.CreateLease(LeaseCreateParams{ID: "lease-claude", PeerID: "p1", Agent: "claude"}); err != nil {
+		t.Fatal(err)
 	}
-	rec, _ := eng.GetLease("lease-claude-turns")
-	if rec.UsedTurns != 1 || rec.State != protocol.LeaseActive {
-		t.Fatalf("after turn 1: UsedTurns=%d State=%s", rec.UsedTurns, rec.State)
+	if _, err := eng.CreateLease(LeaseCreateParams{ID: "lease-codex", PeerID: "p2", Agent: "codex"}); err != nil {
+		t.Fatal(err)
 	}
-	trs, err = eng.RecordTurn("lease-claude-turns")
-	if err != nil {
-		t.Fatalf("RecordTurn 2: %v", err)
+	// Pause Codex via Codex's own 5h reserve breach.
+	observe(t, eng, "lease-codex", 0, proxypolicy.Windows{FiveHour: &proxypolicy.Window{UsedPct: 80, ResetsAt: now.Add(2 * time.Hour)}})
+	if rec, _ := eng.GetLease("lease-codex"); rec.State != protocol.LeasePaused {
+		t.Fatalf("codex state = %s, want paused", rec.State)
 	}
-	if len(trs) != 1 || trs[0].NewState != protocol.LeaseExpired {
-		t.Fatalf("turn 2 transitions = %+v, want expired", trs)
+	// Claude reports low 5h usage and rolls over its weekly window; Codex must stay paused (not resumed or expired).
+	observe(t, eng, "lease-claude", 0, proxypolicy.Windows{
+		FiveHour: &proxypolicy.Window{UsedPct: 10, ResetsAt: now.Add(time.Hour)},
+		SevenDay: &proxypolicy.Window{UsedPct: 20, ResetsAt: now.Add(24 * time.Hour)},
+	})
+	observe(t, eng, "lease-claude", 0, proxypolicy.Windows{
+		FiveHour: &proxypolicy.Window{UsedPct: 15, ResetsAt: now.Add(time.Hour)},
+		SevenDay: &proxypolicy.Window{UsedPct: 1, ResetsAt: now.Add(8 * 24 * time.Hour)},
+	})
+	if rec, _ := eng.GetLease("lease-claude"); rec.State != protocol.LeaseExpired {
+		t.Fatalf("claude state after weekly reset = %s, want expired", rec.State)
 	}
-	rec, _ = eng.GetLease("lease-claude-turns")
-	if rec.UsedTurns != 2 || rec.State != protocol.LeaseExpired {
-		t.Fatalf("after turn 2: UsedTurns=%d State=%s", rec.UsedTurns, rec.State)
+	if rec, _ := eng.GetLease("lease-codex"); rec.State != protocol.LeasePaused {
+		t.Fatalf("codex state after claude weekly reset + low 5h = %s, want paused", rec.State)
 	}
 }

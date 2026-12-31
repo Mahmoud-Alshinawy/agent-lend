@@ -164,9 +164,6 @@ func (a *app) printAgentChecks(ctx context.Context, paths config.Paths) {
 			}
 		}
 		label := "agent:" + ag.Name
-		if ag.Experimental {
-			label += " (exp)"
-		}
 		if ag.Available {
 			detail := ag.Binary
 			if ag.Version != "" {

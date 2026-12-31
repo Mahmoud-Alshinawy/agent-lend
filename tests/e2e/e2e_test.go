@@ -3,8 +3,7 @@ package e2e
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
+	"net/http"
 	"runtime"
 	"strings"
 	"testing"
@@ -14,9 +13,8 @@ import (
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/daemon"
-	"github.com/agent-lend/agent-lend/internal/gate"
-	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 const stepTimeout = 15 * time.Second
@@ -24,59 +22,8 @@ const stepTimeout = 15 * time.Second
 type world struct {
 	lenderPaths   config.Paths
 	borrowerPaths config.Paths
-	project       string
 	plat          *fakePlatform
-	runner        *mockRunner
 	daemon        *daemon.Daemon
-	approver      *fakeApprover
-}
-
-func newWorld(t *testing.T, script claudeScript) *world {
-	t.Helper()
-	root := shortTempDir(t)
-	w := &world{
-		lenderPaths:   sidePaths(filepath.Join(root, "l")),
-		borrowerPaths: sidePaths(filepath.Join(root, "b")),
-		project:       filepath.Join(root, "proj"),
-		plat:          &fakePlatform{base: filepath.Join(root, "eph"), approve: true},
-		runner:        &mockRunner{script: script},
-		approver:      &fakeApprover{},
-	}
-	if err := os.MkdirAll(w.project, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(w.project, "hello.txt"), []byte("borrower-secret-sauce\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.borrowerPaths.EnsureDirs(); err != nil {
-		t.Fatal(err)
-	}
-
-	cfg := config.DefaultLenderConfig()
-	cfg.ListenAddr = "127.0.0.1:0"
-	cfg.DisplayName = "lender-box"
-	cfg.ReservePct = 25
-	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{
-		Paths:  w.lenderPaths,
-		Config: &cfg,
-		Lender: lender.ServerOptions{
-			Platform: w.plat,
-			LauncherOpts: []lender.LauncherOption{
-				lender.WithProcessRunner(w.runner),
-				lender.WithLaunchStagger(0),
-				lender.WithCredentialsDir(filepath.Join(root, "no-creds")),
-			},
-			TimerInterval: 50 * time.Millisecond,
-			// Claude only: agents.list must never run real agent binaries.
-			Adapters: noAdapters,
-		},
-	})
-	if err != nil {
-		t.Fatalf("StartDaemon: %v", err)
-	}
-	w.daemon = d
-	t.Cleanup(func() { _ = d.Stop() })
-	return w
 }
 
 // join pairs the borrower through the daemon's control channel and returns
@@ -107,48 +54,6 @@ func (w *world) join(t *testing.T) config.Peer {
 		t.Fatal(err)
 	}
 	return peer
-}
-
-func (w *world) session(conn *borrower.Conn, leaseID string, term borrower.Terminal) borrower.SessionOptions {
-	paths := w.borrowerPaths
-	return borrower.SessionOptions{
-		LeaseID:      leaseID,
-		PeerName:     "lender-box",
-		ProjectDir:   w.project,
-		Mode:         gate.ModeAsk,
-		Approver:     w.approver,
-		AuditLogPath: paths.AuditLogPath(),
-		AppPaths:     &paths,
-		Terminal:     term,
-	}
-}
-
-type sessionOutcome struct {
-	res borrower.SessionResult
-	err error
-}
-
-func startSession(conn *borrower.Conn, opts borrower.SessionOptions) <-chan sessionOutcome {
-	ch := make(chan sessionOutcome, 1)
-	go func() {
-		res, err := borrower.RunSession(context.Background(), conn, opts)
-		ch <- sessionOutcome{res, err}
-	}()
-	return ch
-}
-
-func awaitSession(t *testing.T, ch <-chan sessionOutcome) borrower.SessionResult {
-	t.Helper()
-	select {
-	case out := <-ch:
-		if out.err != nil {
-			t.Fatalf("RunSession: %v", out.err)
-		}
-		return out.res
-	case <-time.After(stepTimeout):
-		t.Fatal("session did not end")
-	}
-	return borrower.SessionResult{}
 }
 
 // awaitEvent reads borrower notifications until one matches.
@@ -189,34 +94,33 @@ func (w *world) leaseState(leaseID string) protocol.LeaseState {
 	return rec.State
 }
 
+// lenderUsage reports the lender's own use of its Claude account.
+func (w *world) lenderUsage(fiveHourPct float64, fiveHourReset time.Time, weeklyPct float64, weeklyReset time.Time) {
+	w.daemon.Quota().ObserveExternal("claude", proxypolicy.Windows{
+		FiveHour: &proxypolicy.Window{UsedPct: fiveHourPct, ResetsAt: fiveHourReset},
+		SevenDay: &proxypolicy.Window{UsedPct: weeklyPct, ResetsAt: weeklyReset},
+	})
+}
+
 func TestEndToEnd(t *testing.T) {
 	base := runtime.NumGoroutine()
-	start := time.Now()
 	now := time.Now().UTC()
 	fiveHourReset := now.Add(4 * time.Hour).Truncate(time.Second)
 	weeklyReset := now.Add(72 * time.Hour).Truncate(time.Second)
-
-	argv := []string{"echo", "ran-on-borrower"}
-	if runtime.GOOS == "windows" {
-		argv = []string{"cmd", "/c", "echo", "ran-on-borrower"}
-	}
-	w := newWorld(t, claudeScript{
-		readFile:   "hello.txt",
-		runArgv:    argv,
-		statusLine: statusPayload(10, fiveHourReset, 20, weeklyReset, 0.25),
-	})
+	up := &e2eUpstream{reset: fiveHourReset}
+	w, peer, _ := proxyWorld(t, up, noAdapters)
 	ctx := context.Background()
-
-	// pair -> join
-	peer := w.join(t)
 
 	conn, err := borrower.Connect(ctx, peer, borrower.DialOptions{})
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
+	request := func(r protocol.LeaseRequest) (protocol.LeaseApproval, error) {
+		r.Agent, r.Mode, r.MaxHours = "claude", protocol.ModeProxy, 1
+		return conn.RequestLease(ctx, r)
+	}
 
-	// request -> approve
-	leaseA, err := conn.RequestLease(ctx, protocol.LeaseRequest{WeeklyPct: 50, FiveHourPct: 40, MaxHours: 1})
+	leaseA, err := request(protocol.LeaseRequest{WeeklyPct: 50, FiveHourPct: 40})
 	if err != nil {
 		t.Fatalf("request: %v", err)
 	}
@@ -226,84 +130,44 @@ func TestEndToEnd(t *testing.T) {
 	if leaseA.ExpiresAt == nil || time.Until(*leaseA.ExpiresAt) > time.Hour+time.Minute {
 		t.Errorf("lease expiry %v not bounded by --hours 1", leaseA.ExpiresAt)
 	}
+	proxyA := leaseProxy(t, conn, leaseA.LeaseID, proxypolicy.WireAnthropic)
 
-	t.Run("terminal with remote tools and status line", func(t *testing.T) {
-		term := newPipeTerminal()
-		done := startSession(conn, w.session(conn, leaseA.LeaseID, term))
-
-		term.typeKeys(t, "run-tools\n")
-		waitFor(t, "remote tool results", stepTimeout, func() bool {
-			s := term.screen()
-			return strings.Contains(s, "echo:run-tools") || strings.Contains(s, "TOOL-ERROR:")
-		})
-		screen := term.screen()
-		for _, want := range []string{"claude-mock ready", "TOOL:", "borrower-secret-sauce", "ran-on-borrower"} {
-			if !strings.Contains(screen, want) {
-				t.Errorf("screen missing %q:\n%q", want, screen)
-			}
+	t.Run("lease outlives the borrower's proxy", func(t *testing.T) {
+		px := leaseProxy(t, conn, leaseA.LeaseID, proxypolicy.WireAnthropic)
+		claudeGeneration(t, px, http.StatusOK)
+		_ = px.Close()
+		if st := w.leaseState(leaseA.LeaseID); st != protocol.LeaseActive {
+			t.Errorf("lease state after the CLI exited = %s, want active", st)
 		}
-		if strings.Contains(screen, "\x1b]52") || strings.Contains(screen, "pwned") {
-			t.Errorf("remote clipboard/title escape reached the borrower terminal: %q", screen)
-		}
-		if w.approver.count() != 1 {
-			t.Errorf("borrower approvals = %d, want 1 (run_command in ask mode)", w.approver.count())
-		}
-		audit, err := os.ReadFile(w.borrowerPaths.AuditLogPath())
-		if err != nil || !strings.Contains(string(audit), "run_command") {
-			t.Errorf("audit log missing run_command: %v %s", err, audit)
-		}
-
-		term.typeKeys(t, "hello\n")
-		waitFor(t, "echo", stepTimeout, func() bool { return strings.Contains(term.screen(), "echo:hello") })
-		term.typeKeys(t, "/exit\n")
-		res := awaitSession(t, done)
-		if !res.Disconnected {
-			t.Errorf("result = %+v, want local disconnect", res)
-		}
-		if w.leaseState(leaseA.LeaseID) != protocol.LeaseActive {
-			t.Errorf("lease state after disconnect = %s, want active", w.leaseState(leaseA.LeaseID))
-		}
-		_ = term.key.Close()
 	})
 
 	t.Run("5h reserve pauses then resumes", func(t *testing.T) {
-		term := newPipeTerminal()
-		done := startSession(conn, w.session(conn, leaseA.LeaseID, term))
-		term.typeKeys(t, "ping\n")
-		waitFor(t, "ready", stepTimeout, func() bool { return strings.Contains(term.screen(), "echo:ping") })
-
 		// 80% of the 5h window used crosses the 25% lender reserve.
-		if _, err := w.daemon.Quota().IngestStatusLine(leaseA.LeaseID, "", statusSample(80, fiveHourReset, 20, weeklyReset)); err != nil {
-			t.Fatal(err)
-		}
+		w.lenderUsage(80, fiveHourReset, 20, weeklyReset)
 		if st := w.leaseState(leaseA.LeaseID); st != protocol.LeasePaused {
 			t.Fatalf("lease state = %s, want paused", st)
 		}
+		awaitEvent(t, conn, protocol.MsgLeasePause, leaseA.LeaseID)
+		claudeGeneration(t, proxyA, http.StatusTooManyRequests)
 
-		// A new 5h window resumes the lease without closing the chat session.
+		// A new 5h window resumes the lease.
 		fiveHourReset = fiveHourReset.Add(5 * time.Hour)
-		if _, err := w.daemon.Quota().IngestStatusLine(leaseA.LeaseID, "", statusSample(1, fiveHourReset, 20, weeklyReset)); err != nil {
-			t.Fatal(err)
-		}
+		up.setReset(fiveHourReset)
+		w.lenderUsage(1, fiveHourReset, 20, weeklyReset)
 		if st := w.leaseState(leaseA.LeaseID); st != protocol.LeaseActive {
 			t.Fatalf("lease state after new window = %s, want active", st)
 		}
-		term.typeKeys(t, "/exit\n")
-		_ = awaitSession(t, done)
-		_ = term.key.Close()
+		claudeGeneration(t, proxyA, http.StatusOK)
 	})
 
 	var leaseB protocol.LeaseApproval
 	t.Run("weekly reset stops a lease unless rollover was allowed", func(t *testing.T) {
 		var err error
-		leaseB, err = conn.RequestLease(ctx, protocol.LeaseRequest{WeeklyPct: 50, MaxHours: 1, AllowRollover: true})
+		leaseB, err = request(protocol.LeaseRequest{WeeklyPct: 50, AllowRollover: true})
 		if err != nil {
 			t.Fatal(err)
 		}
-		weeklyReset = weeklyReset.Add(7 * 24 * time.Hour)
-		if _, err := w.daemon.Quota().IngestStatusLine(leaseB.LeaseID, "", statusSample(1, fiveHourReset, 0, weeklyReset)); err != nil {
-			t.Fatal(err)
-		}
+		w.lenderUsage(1, fiveHourReset, 0, weeklyReset.Add(7*24*time.Hour))
 		awaitEvent(t, conn, protocol.MsgLeaseRevoke, leaseA.LeaseID)
 		if st := w.leaseState(leaseA.LeaseID); st != protocol.LeaseExpired {
 			t.Errorf("lease A = %s, want expired at weekly reset", st)
@@ -311,14 +175,12 @@ func TestEndToEnd(t *testing.T) {
 		if st := w.leaseState(leaseB.LeaseID); st != protocol.LeaseActive {
 			t.Errorf("lease B = %s, want active (rollover allowed)", st)
 		}
+		claudeGeneration(t, proxyA, http.StatusForbidden)
 	})
 
 	t.Run("lender revoke through the control channel", func(t *testing.T) {
-		term := newPipeTerminal()
-		done := startSession(conn, w.session(conn, leaseB.LeaseID, term))
-		term.typeKeys(t, "before-revoke\n")
-		waitFor(t, "ready", stepTimeout, func() bool { return strings.Contains(term.screen(), "echo:before-revoke") })
-
+		proxyB := leaseProxy(t, conn, leaseB.LeaseID, proxypolicy.WireAnthropic)
+		claudeGeneration(t, proxyB, http.StatusOK)
 		resp, err := daemon.Call(ctx, w.lenderPaths, daemon.ControlRequest{Op: daemon.OpRevoke, LeaseID: leaseB.LeaseID, Reason: "need it back"})
 		if err != nil {
 			t.Fatal(err)
@@ -326,28 +188,29 @@ func TestEndToEnd(t *testing.T) {
 		if resp.Lease.State != string(protocol.LeaseRevoked) || resp.Lease.Peer != "borrower-laptop" {
 			t.Errorf("revoke reply = %+v", resp.Lease)
 		}
-		if res := awaitSession(t, done); !strings.Contains(res.Reason, "need it back") {
-			t.Errorf("session reason = %q", res.Reason)
+		env := awaitEvent(t, conn, protocol.MsgLeaseRevoke, leaseB.LeaseID)
+		if m, _ := protocol.DecodePayload[protocol.LeaseRevoke](env); !strings.Contains(m.Reason, "need it back") {
+			t.Errorf("revoke reason = %q", m.Reason)
 		}
+		claudeGeneration(t, proxyB, http.StatusForbidden)
 		status, err := daemon.Call(ctx, w.lenderPaths, daemon.ControlRequest{Op: daemon.OpStatus})
 		if err != nil || len(status.Status.Leases) != 2 {
 			t.Fatalf("status = %+v, %v", status.Status, err)
 		}
-		_ = term.key.Close()
 	})
 
 	t.Run("borrower release", func(t *testing.T) {
-		leaseC, err := conn.RequestLease(ctx, protocol.LeaseRequest{MaxHours: 1})
+		leaseC, err := request(protocol.LeaseRequest{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := conn.ReleaseLease(ctx, leaseC.LeaseID, "", false); err != nil {
+		if err := conn.ReleaseLease(ctx, leaseC.LeaseID, ""); err != nil {
 			t.Fatal(err)
 		}
 		if st := w.leaseState(leaseC.LeaseID); st != protocol.LeaseReleased {
 			t.Errorf("lease C = %s, want released", st)
 		}
-		if err := conn.ReleaseLease(ctx, "lease-unknown", "", false); err == nil {
+		if err := conn.ReleaseLease(ctx, "lease-unknown", ""); err == nil {
 			t.Error("releasing an unknown lease succeeded")
 		}
 	})
@@ -356,40 +219,20 @@ func TestEndToEnd(t *testing.T) {
 		w.plat.mu.Lock()
 		w.plat.approve = false
 		w.plat.mu.Unlock()
-		if _, err := conn.RequestLease(ctx, protocol.LeaseRequest{MaxHours: 1}); err == nil || !strings.Contains(err.Error(), "denied") {
+		if _, err := request(protocol.LeaseRequest{}); err == nil || !strings.Contains(err.Error(), "denied") {
 			t.Errorf("request = %v, want denial", err)
 		}
 	})
 
-	t.Run("cleanup", func(t *testing.T) {
-		_ = conn.Close()
-		_ = w.daemon.Stop()
-		for _, dir := range w.plat.createdDirs() {
-			if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
-				t.Errorf("ephemeral lease dir %s survived", dir)
-			}
-		}
-		for _, p := range w.runner.started() {
-			if !p.exited() {
-				t.Error("a mock claude process outlived the daemon")
-			}
-		}
-		if _, err := daemon.Call(ctx, w.lenderPaths, daemon.ControlRequest{Op: daemon.OpStatus}); !errors.Is(err, daemon.ErrDaemonNotRunning) {
-			t.Errorf("control channel still answers after Stop: %v", err)
-		}
-	})
-	checkNoGoroutineLeak(t, base)
-
-	if elapsed := time.Since(start); elapsed > 60*time.Second {
-		t.Errorf("e2e took %v, budget is 60s", elapsed)
+	_ = proxyA.Close()
+	_ = conn.Close()
+	_ = w.daemon.Stop()
+	http.DefaultClient.CloseIdleConnections()
+	if _, err := daemon.Call(ctx, w.lenderPaths, daemon.ControlRequest{Op: daemon.OpStatus}); !errors.Is(err, daemon.ErrDaemonNotRunning) {
+		t.Errorf("control channel still answers after Stop: %v", err)
 	}
+	checkNoGoroutineLeak(t, base)
 }
 
 // noAdapters lends Claude only, so agent detection never runs real binaries.
-var noAdapters = func() *adapters.Registry {
-	r, err := adapters.NewRegistry()
-	if err != nil {
-		panic(err)
-	}
-	return r
-}()
+var noAdapters = adapters.NewRegistry()

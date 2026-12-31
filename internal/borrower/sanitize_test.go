@@ -84,21 +84,6 @@ func TestSanitizer_FilterByteAtATime(t *testing.T) {
 	}
 }
 
-func TestSanitizingWriter_Write(t *testing.T) {
-	t.Parallel()
-	var buf bytes.Buffer
-	w := newSanitizingWriter(&buf)
-	for _, chunk := range []string{"a\x1b]5", "2;c;?", "\x07b\x1b[", "1mc"} {
-		n, err := w.Write([]byte(chunk))
-		if err != nil || n != len(chunk) {
-			t.Fatalf("Write(%q) = %d, %v", chunk, n, err)
-		}
-	}
-	if got := buf.String(); got != "ab\x1b[1mc" {
-		t.Errorf("got %q", got)
-	}
-}
-
 // checkSafe fails if out contains any OSC other than an allowed OSC 8, any
 // DCS/APC/PM/SOS introducer, or invalid UTF-8 (which covers raw C1 bytes).
 func checkSafe(t *testing.T, out []byte) {

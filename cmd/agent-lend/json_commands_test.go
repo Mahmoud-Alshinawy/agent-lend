@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,14 +21,6 @@ import (
 	"github.com/agent-lend/agent-lend/internal/platform"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
-
-// noProcesses is a substitute lender process runner: Claude counts as
-// installed and signed in, and nothing is ever executed.
-type noProcesses struct{}
-
-func (noProcesses) Start(context.Context, lender.ProcessSpec) (lender.Process, error) {
-	return nil, errors.New("no processes in tests")
-}
 
 // fakeAnthropic answers every upstream request with a small generation.
 type fakeAnthropic struct{}
@@ -63,6 +54,12 @@ func startAPILender(t *testing.T, h *harness, native platform.Platform) *daemon.
 	cfg := config.DefaultLenderConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
 	cfg.DisplayName = "lender box"
+	// Claude counts as installed; the lender never runs it.
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ClaudeBinary = self
 	if err := config.SaveLenderConfig(h.paths.LenderConfigPath(), cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +77,7 @@ func startAPILender(t *testing.T, h *harness, native platform.Platform) *daemon.
 		Paths: h.paths,
 		Lender: lender.ServerOptions{
 			Platform:       native,
-			LauncherOpts:   []lender.LauncherOption{lender.WithProcessRunner(noProcesses{}), lender.WithCredentialsDir(credDir)},
+			CredentialsDir: credDir,
 			TimerInterval:  time.Hour,
 			ProxyTransport: fakeAnthropic{},
 		},
@@ -391,8 +388,9 @@ func TestAPI_ConfigTrustRemoveAndInit(t *testing.T) {
 		Lender   config.LenderConfig   `json:"lender_config"`
 		Borrower config.BorrowerConfig `json:"borrower_config"`
 	}
-	p.lender.apiJSON(t, &cfgs, "api", "config", "set", "--json", `{"lender":{"reserve_pct":40,"summary_on_cutoff":false},"borrower":{"prefer_tailscale":true}}`)
-	if cfgs.Lender.ReservePct != 40 || cfgs.Lender.SummaryOnCutoff || !cfgs.Borrower.PreferTailscale {
+	// Apps from the time of chat mode still send its keys.
+	p.lender.apiJSON(t, &cfgs, "api", "config", "set", "--json", `{"lender":{"reserve_pct":40,"summary_on_cutoff":false,"allow_experimental_agents":true},"borrower":{"prefer_tailscale":true}}`)
+	if cfgs.Lender.ReservePct != 40 || !cfgs.Borrower.PreferTailscale {
 		t.Fatalf("configs = %+v", cfgs)
 	}
 	for _, bad := range []string{`{"lender":{"reserve_pct":0}}`, `{"lender":{"nope":1}}`, `{}`, `not json`} {

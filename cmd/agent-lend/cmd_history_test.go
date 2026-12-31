@@ -193,8 +193,8 @@ exit 0
 		Paths:  l.paths,
 		Config: &cfg,
 		Lender: lender.ServerOptions{
-			Platform:     approver,
-			LauncherOpts: []lender.LauncherOption{lender.WithCredentialsDir(credsDir)},
+			Platform:       approver,
+			CredentialsDir: credsDir,
 		},
 	})
 	if err != nil {

@@ -1,15 +1,12 @@
 package lender
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"sort"
 	"sync"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
@@ -19,86 +16,6 @@ var (
 	ErrLeaseNotFound     = errors.New("lease not found")
 	ErrLeaseNotActive    = errors.New("lease is not active")
 )
-
-// FlexibleTime unmarshals either an RFC3339 string or a Unix epoch timestamp (seconds).
-type FlexibleTime struct {
-	time.Time
-}
-
-func (ft *FlexibleTime) UnmarshalJSON(b []byte) error {
-	if string(b) == "null" || len(b) == 0 {
-		ft.Time = time.Time{}
-		return nil
-	}
-	var s string
-	if err := json.Unmarshal(b, &s); err == nil {
-		if s == "" {
-			ft.Time = time.Time{}
-			return nil
-		}
-		t, err := time.Parse(time.RFC3339Nano, s)
-		if err != nil {
-			t, err = time.Parse(time.RFC3339, s)
-			if err != nil {
-				return fmt.Errorf("parse timestamp %q: %w", s, err)
-			}
-		}
-		ft.Time = t.UTC()
-		return nil
-	}
-	var sec float64
-	if err := json.Unmarshal(b, &sec); err == nil {
-		whole, frac := math.Modf(sec)
-		ft.Time = time.Unix(int64(whole), int64(frac*1e9)).UTC()
-		return nil
-	}
-	return fmt.Errorf("unsupported timestamp format: %s", string(b))
-}
-
-// RateLimitWindow mirrors Claude Code statusLine rate_limits window fields.
-type RateLimitWindow struct {
-	Utilization float64      `json:"utilization"`
-	ResetsAt    FlexibleTime `json:"resets_at"`
-}
-
-// UnmarshalJSON reads Claude Code's documented `used_percentage` field and
-// falls back to `utilization`; both are percentages from 0 to 100.
-func (w *RateLimitWindow) UnmarshalJSON(b []byte) error {
-	var raw struct {
-		UsedPercentage *float64     `json:"used_percentage"`
-		Utilization    *float64     `json:"utilization"`
-		ResetsAt       FlexibleTime `json:"resets_at"`
-	}
-	if err := json.Unmarshal(b, &raw); err != nil {
-		return err
-	}
-	*w = RateLimitWindow{ResetsAt: raw.ResetsAt}
-	switch {
-	case raw.UsedPercentage != nil:
-		w.Utilization = *raw.UsedPercentage
-	case raw.Utilization != nil:
-		w.Utilization = *raw.Utilization
-	}
-	return nil
-}
-
-// RateLimits mirrors Claude Code statusLine rate_limits payload (nil for API-key lenders).
-type RateLimits struct {
-	FiveHour *RateLimitWindow `json:"five_hour,omitempty"`
-	SevenDay *RateLimitWindow `json:"seven_day,omitempty"`
-}
-
-// StatusLineCost mirrors Claude Code statusLine cost payload.
-type StatusLineCost struct {
-	TotalCostUSD float64 `json:"total_cost_usd"`
-}
-
-// StatusLinePayload is the JSON object Claude Code writes to the statusLine command on stdin.
-type StatusLinePayload struct {
-	SessionID  string          `json:"session_id,omitempty"`
-	Cost       *StatusLineCost `json:"cost,omitempty"`
-	RateLimits *RateLimits     `json:"rate_limits,omitempty"`
-}
 
 // QuotaTransition describes a lease state transition triggered by quota enforcement.
 type QuotaTransition struct {
@@ -135,10 +52,8 @@ type LeaseCreateParams struct {
 	WeeklyCapPct     float64
 	FiveHourCapPct   float64
 	MaxUSD           float64
-	MaxTurns         int64
 	MaxTokens        int64
 	AllowRollover    bool
-	Private          bool
 	ExpiresAt        *time.Time
 }
 
@@ -152,12 +67,8 @@ type QuotaEngine struct {
 	now        func() time.Time
 	onChange   func(QuotaTransition)
 
-	leases           map[string]*LeaseRecord
-	sessionLastCost  map[string]float64
-	sessionMaxTurns  map[string]int64
-	sessionMaxInTok  map[string]int64
-	sessionMaxOutTok map[string]int64
-	agentWindows     map[string]*agentWindowState
+	leases       map[string]*LeaseRecord
+	agentWindows map[string]*agentWindowState
 	// Claude uses the embedded state for legacy snapshot compatibility.
 	agentWindowState
 	snapshotPath string
@@ -200,32 +111,17 @@ func ValidateReservePct(reservePct int) error {
 	return nil
 }
 
-// ClampReservePct clamps reservePct into (0, 100), defaulting to config.DefaultReservePct when <= 0.
-func ClampReservePct(reservePct int) int {
-	if reservePct <= 0 {
-		return config.DefaultReservePct
-	}
-	if reservePct >= 100 {
-		return 99
-	}
-	return reservePct
-}
-
 // NewQuotaEngine constructs a QuotaEngine and loads any persisted leases from store.
 func NewQuotaEngine(store *LeaseStore, reservePct int, opts ...QuotaOption) (*QuotaEngine, error) {
 	if err := ValidateReservePct(reservePct); err != nil {
 		return nil, err
 	}
 	e := &QuotaEngine{
-		store:            store,
-		reservePct:       reservePct,
-		now:              time.Now,
-		leases:           make(map[string]*LeaseRecord),
-		sessionLastCost:  make(map[string]float64),
-		sessionMaxTurns:  make(map[string]int64),
-		sessionMaxInTok:  make(map[string]int64),
-		sessionMaxOutTok: make(map[string]int64),
-		agentWindows:     make(map[string]*agentWindowState),
+		store:        store,
+		reservePct:   reservePct,
+		now:          time.Now,
+		leases:       make(map[string]*LeaseRecord),
+		agentWindows: make(map[string]*agentWindowState),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -242,6 +138,7 @@ func NewQuotaEngine(store *LeaseStore, reservePct int, opts ...QuotaOption) (*Qu
 		e.windowsLocked(agent).restoreSnapshot(doc, now)
 	}
 	e.loadRateSnapshot(now)
+	endedChat := false
 	for _, rec := range storeData.Leases {
 		// Legacy versions added repeated rises even in a single 5h window.
 		// A lease cannot have consumed more than the whole window.
@@ -253,6 +150,15 @@ func NewQuotaEngine(store *LeaseStore, reservePct int, opts ...QuotaOption) (*Qu
 			return nil, err
 		}
 		rec.restoreTokenUsage()
+		// Chat leases ran the agent on this machine. Nothing can serve or
+		// meter one any more, so it ends here instead of idling until expiry.
+		if rec.Mode != protocol.ModeProxy && !rec.IsTerminal() {
+			rec.State = protocol.LeaseRevoked
+			rec.PauseCause = PauseNone
+			rec.UpdatedAt = now
+			rec.EndedAt = &now
+			endedChat = true
+		}
 		e.leases[rec.ID] = &rec
 		if rec.restoresQuota(now) {
 			e.restoreLeaseWindows(&rec, storeData.Windows[leaseAgent(&rec)], now)
@@ -267,6 +173,11 @@ func NewQuotaEngine(store *LeaseStore, reservePct int, opts ...QuotaOption) (*Qu
 	e.agentWindowState.dropExpired(now)
 	for _, ws := range e.agentWindows {
 		ws.dropExpired(now)
+	}
+	if endedChat {
+		if err := e.persistLocked(); err != nil {
+			return nil, err
+		}
 	}
 	return e, nil
 }
@@ -315,12 +226,10 @@ func (e *QuotaEngine) CreateLease(p LeaseCreateParams) (LeaseRecord, error) {
 		GoKeyFingerprint:  p.GoKeyFingerprint,
 		Mode:              p.Mode,
 		State:             protocol.LeaseActive,
-		Private:           p.Private,
 		StopAtWeeklyReset: !p.AllowRollover,
 		WeeklyCapPct:      p.WeeklyCapPct,
 		FiveHourCapPct:    p.FiveHourCapPct,
 		MaxUSD:            p.MaxUSD,
-		MaxTurns:          p.MaxTurns,
 		MaxTokens:         p.MaxTokens,
 		CreatedAt:         now,
 		UpdatedAt:         now,
@@ -331,7 +240,7 @@ func (e *QuotaEngine) CreateLease(p LeaseCreateParams) (LeaseRecord, error) {
 		return LeaseRecord{}, errors.New("lease already exists")
 	}
 	if p.Budget != 0 || protocol.UsesUSD(agent, p.Mode) {
-		if p.Budget < proxypolicy.Cent || p.Budget%proxypolicy.Cent != 0 || p.Budget.Float64() != p.MaxUSD || p.WeeklyCapPct != 0 || p.FiveHourCapPct != 0 || p.MaxTokens != 0 || p.MaxTurns != 0 || p.AllowRollover {
+		if p.Budget < proxypolicy.Cent || p.Budget%proxypolicy.Cent != 0 || p.Budget.Float64() != p.MaxUSD || p.WeeklyCapPct != 0 || p.FiveHourCapPct != 0 || p.MaxTokens != 0 || p.AllowRollover {
 			e.mu.Unlock()
 			return LeaseRecord{}, errors.New("invalid USD lease")
 		}
@@ -518,94 +427,6 @@ func (e *QuotaEngine) CheckTimers() []QuotaTransition {
 	return transitions
 }
 
-// IngestStatusLine processes a Claude Code statusLine telemetry sample for leaseID/sessionID,
-// updates quota counters, enforces all caps/reserve/rollover rules, and returns any transitions.
-func (e *QuotaEngine) IngestStatusLine(leaseID, sessionID string, payload StatusLinePayload) ([]QuotaTransition, error) {
-	e.mu.Lock()
-	now := e.now().UTC()
-
-	// An empty leaseID records account-wide readings only (the lease-request
-	// probe); its cost belongs to the lender.
-	rec, ok := e.leases[leaseID]
-	if !ok && leaseID != "" {
-		e.mu.Unlock()
-		return nil, ErrLeaseNotFound
-	}
-
-	if rec != nil && rec.Balance.Version != 0 {
-		e.mu.Unlock()
-		return nil, nil
-	}
-	// 1. Track per-session cost delta and accumulate unattributed borrower cost.
-	var deltaCost float64
-	if rec != nil && payload.Cost != nil && payload.Cost.TotalCostUSD >= 0 {
-		costKey := sessionID
-		if costKey == "" {
-			costKey = leaseID
-		}
-		prevCost := e.sessionLastCost[costKey]
-		if payload.Cost.TotalCostUSD > prevCost {
-			deltaCost = payload.Cost.TotalCostUSD - prevCost
-			e.sessionLastCost[costKey] = payload.Cost.TotalCostUSD
-		} else if prevCost == 0 && payload.Cost.TotalCostUSD > 0 {
-			deltaCost = payload.Cost.TotalCostUSD
-			e.sessionLastCost[costKey] = payload.Cost.TotalCostUSD
-		}
-	}
-	if deltaCost > 0 {
-		// An ended lease still pays for its handoff summary.
-		rec.UsedUSD += deltaCost
-		rec.UpdatedAt = now
-		if !rec.IsTerminal() {
-			rec.addActivity(activityCost, deltaCost, now)
-		}
-	}
-
-	var windows proxypolicy.Windows
-	if payload.RateLimits != nil {
-		if w := payload.RateLimits.FiveHour; w != nil {
-			windows.FiveHour = &proxypolicy.Window{UsedPct: w.Utilization, ResetsAt: w.ResetsAt.Time}
-		}
-		if w := payload.RateLimits.SevenDay; w != nil {
-			windows.SevenDay = &proxypolicy.Window{UsedPct: w.Utilization, ResetsAt: w.ResetsAt.Time}
-		}
-	}
-	trs := e.accountLocked("claude", windows, now, now, rec != nil)
-	return e.finishSampleLocked(trs)
-}
-
-// RecordTurn increments the completed turn counter for leaseID and expires the
-// lease if MaxTurns has been reached.
-func (e *QuotaEngine) RecordTurn(leaseID string) ([]QuotaTransition, error) {
-	e.mu.Lock()
-	rec, ok := e.leases[leaseID]
-	if !ok {
-		e.mu.Unlock()
-		return nil, ErrLeaseNotFound
-	}
-	now := e.now().UTC()
-	rec.UsedTurns++
-	rec.UpdatedAt = now
-	var transitions []QuotaTransition
-	if !rec.IsTerminal() && rec.MaxTurns > 0 && rec.UsedTurns >= rec.MaxTurns {
-		rec.State = protocol.LeaseExpired
-		rec.PauseCause = PauseNone
-		ended := now
-		rec.EndedAt = &ended
-		transitions = append(transitions, e.makeTransitionLocked(rec, fmt.Sprintf("turn cap reached (%d/%d turns)", rec.UsedTurns, rec.MaxTurns)))
-	}
-	err := e.persistLocked()
-	cb := e.onChange
-	e.mu.Unlock()
-
-	if cb != nil {
-		for _, tr := range transitions {
-			cb(tr)
-		}
-	}
-	return transitions, err
-}
-
 func (e *QuotaEngine) isReserveBreachedLocked() bool {
 	threshold := float64(100 - e.reservePct)
 	return e.fiveHour.UsedPct >= threshold-1e-9
@@ -658,80 +479,4 @@ func cloneTimePtr(t *time.Time) *time.Time {
 	}
 	cp := t.UTC()
 	return &cp
-}
-
-// FormatStatusBar renders a concise single-line status string for Claude Code's statusLine.
-func (e *QuotaEngine) FormatStatusBar(leaseID string) string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	rec, ok := e.leases[leaseID]
-	if !ok {
-		return "[agent-lend] unknown lease"
-	}
-	if b := rec.Balance; b.Version != 0 {
-		if b.Exhausted() {
-			return exhaustedMessage(b)
-		}
-		return fmt.Sprintf("[agent-lend] %s · %s / %s · %s remaining", proxypolicy.ProviderLabel(rec.Provider), b.Spent(), b.Limit, b.Available())
-	}
-	now := e.now().UTC()
-
-	if rec.State == protocol.LeasePaused {
-		cause := "paused"
-		switch rec.PauseCause {
-		case PauseLenderReserve:
-			cause = "lender reserve"
-		case PauseFiveHourBurst:
-			cause = "5h burst cap"
-		}
-		if !rec.FiveHourResetsAt.IsZero() && rec.FiveHourResetsAt.After(now) {
-			return fmt.Sprintf("[agent-lend] PAUSED (%s) | reset %s", cause, formatCountdown(rec.FiveHourResetsAt.Sub(now)))
-		}
-		return fmt.Sprintf("[agent-lend] PAUSED (%s)", cause)
-	}
-
-	if rec.IsTerminal() {
-		return fmt.Sprintf("[agent-lend] %s", rec.State)
-	}
-
-	var parts string
-	if rec.WeeklyCapPct > 0 {
-		parts = fmt.Sprintf("wk %.1f/%.1f%%", rec.UsedWeeklyPct, rec.WeeklyCapPct)
-	} else if rec.MaxUSD > 0 {
-		parts = fmt.Sprintf("usd $%.2f/$%.2f", rec.UsedUSD, rec.MaxUSD)
-	} else {
-		parts = fmt.Sprintf("wk %.1f%%", rec.UsedWeeklyPct)
-	}
-
-	if rec.FiveHourCapPct > 0 {
-		parts += fmt.Sprintf(" | 5h %.1f/%.1f%%", rec.UsedFiveHourPct, rec.FiveHourCapPct)
-	} else {
-		parts += fmt.Sprintf(" | 5h %.1f%% (res %d%%)", e.fiveHour.UsedPct, e.reservePct)
-	}
-
-	if !rec.FiveHourResetsAt.IsZero() && rec.FiveHourResetsAt.After(now) {
-		parts += fmt.Sprintf(" | 5h-rst %s", formatCountdown(rec.FiveHourResetsAt.Sub(now)))
-	}
-	return "[agent-lend] " + parts
-}
-
-func formatCountdown(d time.Duration) string {
-	if d <= 0 {
-		return "0m"
-	}
-	d = d.Round(time.Minute)
-	days := d / (24 * time.Hour)
-	d -= days * 24 * time.Hour
-	hours := d / time.Hour
-	d -= hours * time.Hour
-	mins := d / time.Minute
-	switch {
-	case days > 0:
-		return fmt.Sprintf("%dd%dh", days, hours)
-	case hours > 0:
-		return fmt.Sprintf("%dh%02dm", hours, mins)
-	default:
-		return fmt.Sprintf("%dm", mins)
-	}
 }

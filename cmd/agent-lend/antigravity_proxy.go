@@ -32,32 +32,23 @@ func (a *app) prepareAgyProxy(ctx context.Context, req *protocol.LeaseRequest, a
 	return nil
 }
 
-// Never use the subscription catalog to select a model for a paid lease,
-// or offer chat just because the lender has a Gemini key.
-func agyMode(list lendableAgents, mode string) {
+// requireGeminiKey hides agy on lenders that can't meter it. An older lender
+// lists it for the subscription chat that was removed.
+func requireGeminiKey(list lendableAgents) {
 	for i := range list {
 		ag := &list[i]
 		if ag.Name != "agy" {
 			continue
 		}
-		if mode == protocol.ModeProxy {
-			ag.Models = nil
-			ag.QuotaKind = protocol.QuotaUSDTokensTurns
-			if !containsFold(ag.Modes, protocol.ModeProxy) || ag.USDVersion != protocol.USDVersion || !containsFold(ag.ProxyProviders, "gemini") {
-				ag.Available = false
-				ag.Reason = "native Gemini API lending unavailable; update the lender or use explicit --chat"
-			}
-		} else {
-			ag.Experimental = true
-			if len(ag.Modes) > 0 && !containsFold(ag.Modes, protocol.ModeChat) {
-				ag.Available = false
-				ag.Reason = "experimental Antigravity chat unavailable"
-			}
+		ag.QuotaKind = protocol.QuotaUSDTokensTurns
+		if ag.Available && (!containsFold(ag.Modes, protocol.ModeProxy) || ag.USDVersion != protocol.USDVersion || !containsFold(ag.ProxyProviders, "gemini")) {
+			ag.Available = false
+			ag.Reason = "lender hasn't shared a Gemini API key"
 		}
 	}
 }
 
-// Keep older lenders' menu order. In native Gemini mode put the two
+// Keep older lenders' menu order. When agy can be lent, put the two
 // dollar-billed agents after the subscription agents.
 func orderGeminiPicker(list lendableAgents) {
 	if ag, ok := list.find("agy"); !ok || !ag.Available || ag.USDVersion != protocol.USDVersion {

@@ -3,7 +3,6 @@ package lender
 import (
 	"context"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -200,43 +199,14 @@ func TestUSDInterruptedAndRetry(t *testing.T) {
 	}
 }
 
-func TestChatUSDGate(t *testing.T) {
-	h := newUSDHarness(t, "chat", 50*proxypolicy.Cent)
-	rec, _ := h.d.quota.GetLease(h.leaseID)
-	ln, key, err := h.d.proxy.chatListener(rec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	for _, auth := range []string{"invalid", key} {
-		req, _ := http.NewRequest("POST", "http://"+ln.Addr().String()+"/chat/completions", strings.NewReader(borrowerBody("deepseek-flash")))
-		req.Header.Set("Authorization", "Bearer "+auth)
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-		if (resp.StatusCode == 200) != (auth == key) {
-			t.Fatal(resp.StatusCode)
-		}
-	}
-	if h.up.n() != 1 || h.settled(t).Calculated == 0 {
-		t.Fatal("chat bypassed financial gate")
-	}
-}
-
 func TestFinancialApprovalPolicy(t *testing.T) {
 	for _, global := range []bool{true, false} {
-		h := newChatHarness(t, harnessOpts{noLease: true, cfg: func(c *config.LenderConfig) {
+		h := newServerHarness(t, harnessOpts{noLease: true, cfg: func(c *config.LenderConfig) {
 			c.AutoApproveTrusted = global
 		}})
 		det := installed("opencode")
 		det.KeyProviders = []string{"deepseek"}
-		reg, err := adapters.NewRegistry(&stubDetect{Adapter: adapters.NewOpenCode(), res: det})
-		if err != nil {
-			t.Fatal(err)
-		}
+		reg := adapters.NewRegistry(&stubDetect{Adapter: adapters.NewOpenCode(), res: det})
 		h.d.adapters = reg
 		peers, _ := config.LoadPeers(h.paths.PeersPath())
 		peer, _ := peers.GetByID(h.peerID)

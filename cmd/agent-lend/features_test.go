@@ -11,7 +11,6 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/daemon"
-	"github.com/agent-lend/agent-lend/internal/gate"
 	"github.com/agent-lend/agent-lend/internal/lender"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
@@ -204,6 +203,7 @@ func TestPeers_ListTrustUntrustAndRemove(t *testing.T) {
 		ID:        "lease-b1",
 		PeerID:    "b1",
 		Agent:     "claude",
+		Mode:      protocol.ModeProxy,
 		State:     protocol.LeaseActive,
 		CreatedAt: now,
 		UpdatedAt: now,
@@ -255,26 +255,5 @@ func TestPeers_ListTrustUntrustAndRemove(t *testing.T) {
 	loaded, _ = config.LoadPeers(h.paths.PeersPath())
 	if _, ok := loaded.GetByID("l1"); ok {
 		t.Fatal("expected lender alice removed from peers.json")
-	}
-}
-
-func TestGate_SetModeDynamic(t *testing.T) {
-	t.Parallel()
-	g, err := gate.New(gate.Config{ProjectDir: t.TempDir(), Mode: gate.ModeAsk})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = g.Close() }()
-	if g.Mode() != gate.ModeAsk {
-		t.Fatalf("initial mode = %s, want ask", g.Mode())
-	}
-	if err := g.SetMode(gate.ModeAuto); err != nil {
-		t.Fatalf("SetMode(auto): %v", err)
-	}
-	if g.Mode() != gate.ModeAuto {
-		t.Fatalf("updated mode = %s, want auto", g.Mode())
-	}
-	if err := g.SetMode("bogus"); err == nil {
-		t.Fatal("expected error for invalid mode")
 	}
 }

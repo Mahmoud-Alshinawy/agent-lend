@@ -7,6 +7,7 @@ import (
 	"os"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -270,6 +271,9 @@ func lookupField(ptr any, key string) (reflect.Value, error) {
 		if jsonName(v.Type().Field(i)) == key {
 			return v.Field(i), nil
 		}
+	}
+	if _, ok := ptr.(*config.LenderConfig); ok && slices.Contains(config.ChatOnlyLenderKeys, key) {
+		return reflect.Value{}, fmt.Errorf("lender.%s only affected chat mode, which was removed", key)
 	}
 	return reflect.Value{}, fmt.Errorf("unknown key %q (run `agent-lend config -h` for the list)", key)
 }

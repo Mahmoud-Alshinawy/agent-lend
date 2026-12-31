@@ -18,17 +18,16 @@ func TestApprovalExplainsProxyLimits(t *testing.T) {
 		{Mode: protocol.ModeProxy, WeeklyPct: 5},
 		{Mode: protocol.ModeProxy, FiveHourPct: 10},
 		{Mode: protocol.ModeProxy},
-		{MaxTokens: 500},
 	} {
-		body := buildApprovalPopup("peer", "codex", false, req, QuotaSnapshot{ReservePct: 20}, UsageReading{}, time.Hour, time.Minute).Body
+		body := buildApprovalPopup("peer", "codex", req, QuotaSnapshot{ReservePct: 20}, UsageReading{}, time.Hour, time.Minute).Body
 		if !strings.Contains(body, "Current 5h Usage: unknown (Lender Reserve: 20%)") ||
 			!strings.Contains(body, "Current Weekly Usage: unknown") ||
 			strings.Contains(body, "Lease percentages are estimates") ||
-			strings.Contains(body, "Input is estimated") != (req.Mode == protocol.ModeProxy && req.MaxTokens > 0) {
+			strings.Contains(body, "Input is estimated") != (req.MaxTokens > 0) {
 			t.Fatalf("unexpected approval for %+v: %s", req, body)
 		}
 	}
-	withUsage := buildApprovalPopup("peer", "claude", false, protocol.LeaseRequest{Mode: protocol.ModeProxy, FiveHourPct: 50, WeeklyPct: 10}, QuotaSnapshot{ReservePct: 25}, UsageReading{
+	withUsage := buildApprovalPopup("peer", "claude", protocol.LeaseRequest{Mode: protocol.ModeProxy, FiveHourPct: 50, WeeklyPct: 10}, QuotaSnapshot{ReservePct: 25}, UsageReading{
 		FiveHour: &windowSnapshot{UsedPct: 14.5},
 		SevenDay: &windowSnapshot{UsedPct: 22.0},
 	}, time.Hour, time.Minute).Body
@@ -70,12 +69,10 @@ func TestDaemon_AsyncApprovalDoesNotBlockHeartbeatAndCancelsOnStop(t *testing.T)
 	cfg.ApprovalTimeout = config.DurationOf(30 * time.Second)
 
 	d, err := NewServer(ServerOptions{
-		Config:   cfg,
-		Paths:    paths,
-		Platform: plat,
-		// A fake runner: the lender refuses Claude leases when the claude
-		// binary is missing, and CI has none.
-		LauncherOpts: []LauncherOption{WithProcessRunner(newFakeClaude()), WithLaunchStagger(0)},
+		Config:         cfg,
+		Paths:          paths,
+		Platform:       plat,
+		ProxyTransport: offline,
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
@@ -97,7 +94,7 @@ func TestDaemon_AsyncApprovalDoesNotBlockHeartbeatAndCancelsOnStop(t *testing.T)
 	_, _ = ctrl.ReadEnvelope()
 
 	// Send lease request that blocks in RequestApproval.
-	_ = ctrl.WriteMessage(protocol.MsgLeaseRequest, "3", protocol.LeaseRequest{RequestID: "slow-req", WeeklyPct: 10})
+	_ = ctrl.WriteMessage(protocol.MsgLeaseRequest, "3", protocol.LeaseRequest{RequestID: "slow-req", Mode: protocol.ModeProxy, WeeklyPct: 10})
 	select {
 	case <-plat.started:
 	case <-time.After(3 * time.Second):
@@ -139,12 +136,10 @@ func TestDaemon_PerPeerAutoApproveAndRevokePeer(t *testing.T) {
 	cfg.AutoApproveTrusted = false
 
 	d, err := NewServer(ServerOptions{
-		Config:   cfg,
-		Paths:    paths,
-		Platform: plat,
-		// A fake runner: the lender refuses Claude leases when the claude
-		// binary is missing, and CI has none.
-		LauncherOpts: []LauncherOption{WithProcessRunner(newFakeClaude()), WithLaunchStagger(0)},
+		Config:         cfg,
+		Paths:          paths,
+		Platform:       plat,
+		ProxyTransport: offline,
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
@@ -186,6 +181,7 @@ func TestDaemon_PerPeerAutoApproveAndRevokePeer(t *testing.T) {
 	// 1) Within policy -> auto-approved without popup (popup would deny!).
 	_ = ctrl.WriteMessage(protocol.MsgLeaseRequest, "3", protocol.LeaseRequest{
 		RequestID:   "ok-req",
+		Mode:        protocol.ModeProxy,
 		MaxHours:    1,
 		FiveHourPct: 10,
 	})
@@ -201,6 +197,7 @@ func TestDaemon_PerPeerAutoApproveAndRevokePeer(t *testing.T) {
 	// 2) AllowRollover -> falls back to popup (which denies).
 	_ = ctrl.WriteMessage(protocol.MsgLeaseRequest, "4", protocol.LeaseRequest{
 		RequestID:     "rollover-req",
+		Mode:          protocol.ModeProxy,
 		MaxHours:      1,
 		FiveHourPct:   10,
 		AllowRollover: true,

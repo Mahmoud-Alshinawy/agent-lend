@@ -24,7 +24,7 @@ const (
 )
 
 // LeaseRecord stores numeric-only quota and lifecycle metadata for a lease.
-// It deliberately never persists chat text, prompts, or free-form user strings.
+// It deliberately never persists prompts, replies, or free-form user strings.
 type LeaseRecord struct {
 	Balance  protocol.Balance                 `json:"balance,omitzero"`
 	Holds    [proxypolicy.MaxInFlight]usdHold `json:"holds,omitzero"`
@@ -32,21 +32,20 @@ type LeaseRecord struct {
 	PeerID   string                           `json:"peer_id"`
 	Agent    string                           `json:"agent,omitempty"`
 	Provider string                           `json:"provider,omitempty"`
-	Model    string                           `json:"model,omitempty"` // default model for sessions that name none
+	Model    string                           `json:"model,omitempty"`
 	// Only a digest of the OpenCode Go key reviewed at approval, kept local.
 	GoKeyFingerprint string `json:"opencode_go_key_fingerprint,omitempty"`
-	// Mode is protocol.ModeProxy or empty (chat).
+	// Mode is protocol.ModeProxy. Older files also hold chat leases, whose
+	// mode is empty; NewQuotaEngine ends those.
 	Mode              string              `json:"mode,omitempty"`
 	State             protocol.LeaseState `json:"state"`
 	PauseCause        PauseCause          `json:"pause_cause,omitempty"`
-	Private           bool                `json:"private,omitempty"`
 	StopAtWeeklyReset bool                `json:"stop_at_weekly_reset"`
 
 	// Approved caps (0 means uncapped on that dimension).
 	WeeklyCapPct   float64 `json:"weekly_cap_pct,omitempty"`
 	FiveHourCapPct float64 `json:"five_hour_cap_pct,omitempty"`
 	MaxUSD         float64 `json:"max_usd,omitempty"`
-	MaxTurns       int64   `json:"max_turns,omitempty"`
 	MaxTokens      int64   `json:"max_tokens,omitempty"`
 
 	// Monotonic cumulative usage and epoch tracking.
@@ -56,7 +55,6 @@ type LeaseRecord struct {
 	UsedFiveHourPct  float64             `json:"used_five_hour_pct"`
 	FiveHourResetsAt time.Time           `json:"five_hour_resets_at,omitempty"`
 	UsedUSD          float64             `json:"used_usd"`
-	UsedTurns        int64               `json:"used_turns,omitempty"`
 	UsedInputTokens  int64               `json:"used_input_tokens,omitempty"`
 	UsedOutputTokens int64               `json:"used_output_tokens,omitempty"`
 	TokenUsage       protocol.TokenUsage `json:"token_usage,omitzero"`

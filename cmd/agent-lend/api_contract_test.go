@@ -82,9 +82,9 @@ func (h *harness) write(t *testing.T, dir, name, raw string) {
 }
 
 const (
-	contractLender = `{"listen_addr":"127.0.0.1:0","display_name":"box","reserve_pct":30,"max_concurrent_sessions":2,"default_lease_duration":"2h0m0s","max_lease_duration":"24h0m0s",
-		"approval_timeout":"1m0s","claude_binary":"claude","allow_experimental_agents":false,"allowed_opencode_providers":["openai"],"opencode_go_enabled":false,
-		"auto_approve_trusted":false,"summary_on_cutoff":true}`
+	contractLender = `{"listen_addr":"127.0.0.1:0","display_name":"box","reserve_pct":30,"default_lease_duration":"2h0m0s","max_lease_duration":"24h0m0s",
+		"approval_timeout":"1m0s","claude_binary":"claude","allowed_opencode_providers":["openai"],"opencode_go_enabled":false,
+		"auto_approve_trusted":false}`
 	contractBorrower = `{"display_name":"box","connect_timeout":"10s","default_lease_duration":"1h0m0s","prefer_tailscale":false}`
 	// An unreachable lender and a revoked borrower with a trust rule.
 	contractPeers = `{"version":1,"peers":[
@@ -112,7 +112,7 @@ func TestAPIContract_Offline(t *testing.T) {
 			{"id":"gone","name":"friend","role":"lender","endpoints":{"lan":"127.0.0.1:1"},"spki_pin":"sha256:abababababababababababababababababababababababababababababababab","added_at":"<time>","last_seen_at":"0001-01-01T00:00:00Z","revoked":false,"auto_approve":null},
 			{"id":"b1","name":"laptop","role":"borrower","endpoints":{},"spki_pin":"","added_at":"<time>","last_seen_at":"0001-01-01T00:00:00Z","revoked":true,
 			 "auto_approve":{"enabled":true,"max_hours":2,"max_five_hour_pct":10,"max_weekly_pct":5,"max_usd":1.5,"max_turns":7,"allowed_agents":["claude"]}}],
-		"borrowed_leases":[{"lease_id":"l1","peer_id":"gone","peer_name":"friend","agent":"claude","granted_at":"<time>","expires_at":"<time>","session_id":"s1","mode":"proxy","model":"m","provider":"p","allowed_models":["m"]}],
+		"borrowed_leases":[{"lease_id":"l1","peer_id":"gone","peer_name":"friend","agent":"claude","granted_at":"<time>","expires_at":"<time>","mode":"proxy","model":"m","provider":"p","allowed_models":["m"]}],
 		"doctor":[]}`, nil)
 
 	// The other doctor checks depend on this machine; their keys do not.
@@ -155,9 +155,9 @@ func TestAPIContract_FreshMachine(t *testing.T) {
 	delete(rep, "borrower_config")
 	golden(t, "overview", rep, `{"version":"dev","installed":false,"daemon":{"running":false,"service_installed":false,"status":null},"peers":[],"borrowed_leases":[],"doctor":[]}`, nil)
 	golden(t, "init", h.api(t, "init", "--name", "box", "--reserve", "30"), `{"initialized":true,
-		"lender_config":{"listen_addr":":7433","display_name":"box","reserve_pct":30,"max_concurrent_sessions":2,"default_lease_duration":"2h0m0s","max_lease_duration":"24h0m0s",
-			"approval_timeout":"1m0s","claude_binary":"claude","allow_experimental_agents":false,"allowed_opencode_providers":["anthropic","deepseek","openai","openrouter"],
-			"opencode_go_enabled":false,"auto_approve_trusted":false,"summary_on_cutoff":true},
+		"lender_config":{"listen_addr":":7433","display_name":"box","reserve_pct":30,"default_lease_duration":"2h0m0s","max_lease_duration":"24h0m0s",
+			"approval_timeout":"1m0s","claude_binary":"claude","allowed_opencode_providers":["anthropic","deepseek","openai","openrouter"],
+			"opencode_go_enabled":false,"auto_approve_trusted":false},
 		"borrower_config":`+contractBorrower+`}`, nil)
 	for _, name := range []string{"lender.json", "borrower.json"} {
 		if _, err := os.Stat(filepath.Join(h.paths.ConfigDir, name)); err != nil {
@@ -247,7 +247,7 @@ func TestAPIContract_Live(t *testing.T) {
 	}
 	live["agents"] = claude
 	golden(t, "probe", probe, `{"peers":[{"peer_id":"<peer>","name":"friend","online":true,"latency_ms":0,"error":"","agents":[
-		{"name":"claude","available":true,"quota_kind":"percent_windows","modes":["proxy","chat"],"proxy_version":1,"usage":{"reserve_pct":25}}]}]}`, subs)
+		{"name":"claude","available":true,"quota_kind":"percent_windows","modes":["proxy"],"proxy_version":1,"usage":{"reserve_pct":25}}]}]}`, subs)
 
 	watch := lend.stream(t, ctx, "api", "approvals", "watch")
 	golden(t, "subscribed", watch.next(), `{"type":"subscribed"}`, nil)
@@ -363,11 +363,11 @@ func maskReady(t *testing.T, ev map[string]any) map[string]any {
 const (
 	contractServeLease = `{"balance":{"version":1,"sequence":3,"limit":5000000000000,"confirmed":1,"calculated":2,"reserved":4,"uncertain":5},
 		"lease_id":"l1","peer_id":"p1","peer_name":"friend","agent":"codex","granted_at":"2026-01-02T03:04:05Z","expires_at":"2099-01-02T03:04:05Z",
-		"session_id":"s1","mode":"proxy","model":"m","provider":"openai","allowed_models":["m"]}`
+		"mode":"proxy","model":"m","provider":"openai","allowed_models":["m"]}`
 	contractServeStatus = `{"token_usage":{"aggregate":1,"sequence":2,"in_flight":true,"legacy":true,"requests":3,"input":4,"cached":5,"cache_write":6,"output":7,"reasoning":8,"incomplete":9,"pending":true},
 		"balance":{"version":1,"sequence":3,"limit":5000000000000,"confirmed":1,"calculated":2,"reserved":4,"uncertain":5},
-		"provider":"openai","lease_id":"l1","agent":"opencode","state":"active","expires_at":"2099-01-02T03:04:05Z","resets_at":"2098-01-02T03:04:05Z","remaining_seconds":60,"active_sessions":1,
-		"reason":"why","used_weekly_pct":1.5,"weekly_cap_pct":2.5,"used_five_hour_pct":3.5,"five_hour_cap_pct":4.5,"used_usd":0.5,"max_usd":5.5,"used_turns":1,"max_turns":2,"used_tokens":3,"max_tokens":4,
+		"provider":"openai","lease_id":"l1","agent":"opencode","state":"active","expires_at":"2099-01-02T03:04:05Z","resets_at":"2098-01-02T03:04:05Z","remaining_seconds":60,
+		"reason":"why","used_weekly_pct":1.5,"weekly_cap_pct":2.5,"used_five_hour_pct":3.5,"five_hour_cap_pct":4.5,"used_usd":0.5,"max_usd":5.5,"used_tokens":3,"max_tokens":4,
 		"five_hour_utilization":0.5,"reserve_pct":25,"mode":"proxy","five_hour_resets_at":"2097-01-02T03:04:05Z","five_hour_known":true,"weekly_known":true,"weekly_resets_at":"2096-01-02T03:04:05Z"}`
 	contractCodexArgs = `["-c","model_provider=\"agentlend_api\"",
 		"-c","model_providers.agentlend_api={name=\"agent-lend\",base_url=\"<url>\",wire_api=\"responses\",env_key=\"AGENT_LEND_PROXY_TOKEN\",requires_openai_auth=false,supports_websockets=false}",

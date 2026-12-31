@@ -38,7 +38,7 @@ func TestShutdownRequestStopsDaemon(t *testing.T) {
 	}
 
 	exit := make(chan int, 1)
-	go func() { exit <- run(nil, strings.NewReader(""), &strings.Builder{}) }()
+	go func() { exit <- run(nil) }()
 
 	deadline := time.Now().Add(20 * time.Second)
 	for {

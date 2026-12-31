@@ -11,7 +11,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/agent-lend/agent-lend/internal/adapters"
 	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
@@ -31,7 +30,6 @@ type peerConn struct {
 	approvalSem chan struct{}
 
 	mu        sync.Mutex
-	sessions  map[string]*chatSession
 	closed    bool
 	closeOnce sync.Once
 }
@@ -42,17 +40,13 @@ func (pc *peerConn) isClosed() bool {
 	return pc.closed
 }
 
-// Close drops the connection. Its sessions stop their running turns but
-// keep their conversations, so `agent-lend open` can re-attach.
+// Close drops the connection. Its leases carry on, so the borrower can
+// reconnect to them.
 func (pc *peerConn) Close() {
 	pc.closeOnce.Do(func() {
 		close(pc.closeCh)
 		pc.mu.Lock()
 		pc.closed = true
-		active := make([]*chatSession, 0, len(pc.sessions))
-		for _, s := range pc.sessions {
-			active = append(active, s)
-		}
 		pc.mu.Unlock()
 
 		if pc.mux != nil {
@@ -61,15 +55,6 @@ func (pc *peerConn) Close() {
 		if pc.rawConn != nil {
 			_ = pc.rawConn.Close()
 		}
-		var wg sync.WaitGroup
-		for _, s := range active {
-			wg.Add(1)
-			go func(s *chatSession) {
-				defer wg.Done()
-				s.closeSession("borrower disconnected", false, false)
-			}(s)
-		}
-		wg.Wait()
 	})
 }
 
@@ -167,13 +152,12 @@ func (d *Server) handleConn(conn net.Conn) {
 			peer:        peer,
 			closeCh:     make(chan struct{}),
 			approvalSem: make(chan struct{}, maxConcurrentApprovals),
-			sessions:    make(map[string]*chatSession),
 		}
 		d.registerPeerConn(peer.ID, pc)
 		defer d.unregisterPeerConn(peer.ID, pc)
 		defer pc.Close()
 
-		// Accept data streams (StreamChat / StreamMCP) concurrently with the control loop.
+		// Accept data streams concurrently with the control loop.
 		streamDone := make(chan struct{})
 		go func() {
 			defer close(streamDone)
@@ -369,8 +353,8 @@ func (pc *peerConn) controlLoop() {
 			pc.handleSessionOpen(env)
 		case protocol.MsgLeaseStatus:
 			pc.handleLeaseStatus(env)
-		case protocol.MsgSessionClose:
-			pc.handleSessionClose(env)
+		case protocol.MsgSessionClose, protocol.MsgTurnRequest, protocol.MsgTurnInterrupt:
+			_ = pc.codec.WriteMessage(protocol.MsgError, env.ID, chatRemovedError(env.ID))
 		case protocol.MsgPeerUnpair:
 			pc.handleUnpair(env)
 		case protocol.MsgPairReverse:
@@ -428,7 +412,6 @@ func (pc *peerConn) handleLeaseRelease(env protocol.Envelope) {
 	if reason == "" {
 		reason = "released by borrower"
 	}
-	pc.daemon.setReleaseSummary(req.LeaseID, req.Summary)
 	_, _ = pc.daemon.quota.ReleaseLease(req.LeaseID, reason)
 }
 
@@ -455,164 +438,24 @@ func (pc *peerConn) handleLeaseStatus(env protocol.Envelope) {
 	_ = pc.codec.WriteMessage(protocol.MsgLeaseStatus, env.ID, st)
 }
 
-func (pc *peerConn) rejectOpen(env protocol.Envelope, sessionID, reason string) {
+// handleSessionOpen refuses the chat sessions of older borrowers. Nothing in
+// the request is used: the lender never runs an agent for someone else.
+func (pc *peerConn) handleSessionOpen(env protocol.Envelope) {
+	req, _ := protocol.DecodePayload[protocol.SessionOpen](env)
+	pc.daemon.logf("peer %s (%s): refused a chat session; the borrower's agent-lend is outdated", pc.peer.Name, pc.peer.ID)
 	_ = pc.codec.WriteMessage(protocol.MsgSessionOpenAck, env.ID, protocol.SessionOpenAck{
-		SessionID: sessionID,
-		Accepted:  false,
-		Reason:    reason,
+		SessionID: req.SessionID,
+		Reason:    protocol.ChatRemovedReason,
 		Chat:      true,
 	})
 }
 
-// outdatedClientReason answers clients that still expect Claude's TUI.
-const outdatedClientReason = "this agent-lend is too old for this lender: please update agent-lend"
-
-func (pc *peerConn) handleSessionOpen(env protocol.Envelope) {
-	req, err := protocol.DecodePayload[protocol.SessionOpen](env)
-	if err != nil {
-		pc.rejectOpen(env, "", "invalid session.open payload")
-		return
-	}
-	if !pc.daemon.isPeerActive(pc.peer.ID) {
-		pc.rejectOpen(env, req.SessionID, "peer access has been revoked")
-		pc.Close()
-		return
-	}
-	if !req.Chat {
-		pc.daemon.logf("peer %s (%s): refused a session from an outdated agent-lend that expects a terminal session", pc.peer.Name, pc.peer.ID)
-		pc.rejectOpen(env, req.SessionID, outdatedClientReason)
-		return
-	}
-	if req.SessionID == "" || req.LeaseID == "" || len(req.SessionID) > 128 || strings.ContainsAny(req.SessionID, "/#") {
-		pc.rejectOpen(env, req.SessionID, "a valid lease_id and session_id are required")
-		return
-	}
-
-	pc.daemon.quota.CheckTimers()
-	rec, ok := pc.daemon.quota.GetLease(req.LeaseID)
-	if !ok || rec.PeerID != pc.peer.ID {
-		pc.rejectOpen(env, req.SessionID, "lease not found")
-		return
-	}
-	if rec.State != protocol.LeaseActive && rec.State != protocol.LeasePaused {
-		pc.rejectOpen(env, req.SessionID, fmt.Sprintf("lease is %s", rec.State))
-		return
-	}
-	if rec.Mode == protocol.ModeProxy {
-		pc.rejectOpen(env, req.SessionID, "this is a proxy-mode lease; run `agent-lend use` (or request a new lease with --chat)")
-		return
-	}
-	if req.Model != "" && !pc.daemon.launcher.isModelAllowed(req.Model) {
-		pc.rejectOpen(env, req.SessionID, fmt.Sprintf("model %q is not allowed by the lender", req.Model))
-		return
-	}
-
-	// Re-opening a session takes it over from a connection that is gone or
-	// about to be: its running turn stops and the conversation carries on.
-	if old := pc.daemon.lookupSession(req.SessionID); old != nil {
-		if old.peerID != pc.peer.ID || old.leaseID != req.LeaseID {
-			pc.rejectOpen(env, req.SessionID, "session_id is in use")
-			return
-		}
-		old.closeSession("session re-opened", false, false)
-	}
-
-	releaseSlot, err := pc.daemon.launcher.AcquireSlot()
-	if err != nil {
-		pc.rejectOpen(env, req.SessionID, "the lender is already running its maximum number of sessions")
-		return
-	}
-	ws, err := pc.daemon.getOrCreateLeaseWorkspace(rec)
-	if err != nil {
-		releaseSlot()
-		pc.rejectOpen(env, req.SessionID, fmt.Sprintf("prepare workspace: %v", err))
-		return
-	}
-
-	var ad adapters.Adapter
-	if rec.Agent != "" && rec.Agent != "claude" {
-		var err error
-		ad, err = pc.daemon.adapters.Resolve(rec.Agent, pc.daemon.policyConfig().AllowExperimentalAgents)
-		if err != nil {
-			releaseSlot()
-			pc.rejectOpen(env, req.SessionID, err.Error())
-			return
-		}
-		// A session that names another model than the lease's must still
-		// draw on a group with room.
-		if lister, ok := ad.(adapters.ModelLister); ok && req.Model != "" && !strings.EqualFold(strings.TrimSpace(req.Model), rec.Model) {
-			if _, reason, _ := chooseLeaseModel(context.Background(), pc.daemon.quota, ad, lister, pc.daemon.cfg.AllowedModels, req.Model); reason != "" {
-				releaseSlot()
-				pc.rejectOpen(env, req.SessionID, reason)
-				return
-			}
-		}
-	}
-
-	s := newChatSession(pc.daemon, pc, req, rec, ws, releaseSlot)
-	s.adapter = ad
-	resumed, lost := s.restoreConversation()
-	if err := pc.registerSession(s); err != nil {
-		releaseSlot()
-		pc.rejectOpen(env, req.SessionID, err.Error())
-		return
-	}
-
-	ack := protocol.SessionOpenAck{
-		SessionID:        req.SessionID,
-		Agent:            rec.Agent,
-		Accepted:         true,
-		Chat:             true,
-		Resumed:          resumed,
-		ConversationLost: lost,
-		ExpiresAt:        rec.ExpiresAt,
-		AllowedModels:    pc.daemon.cfg.AllowedModels,
-	}
-	if rec.State == protocol.LeasePaused {
-		ack.Paused = &protocol.LeasePause{
-			LeaseID:  rec.ID,
-			Paused:   true,
-			ResetsAt: timeOrNil(rec.FiveHourResetsAt),
-			Reason:   pauseText(rec.PauseCause),
-		}
-	}
-	_ = pc.codec.WriteMessage(protocol.MsgSessionOpenAck, env.ID, ack)
-
-	pc.daemon.wg.Add(1)
-	go func() {
-		defer pc.daemon.wg.Done()
-		s.awaitAttach()
-	}()
+func chatRemovedError(refID string) protocol.ErrorMessage {
+	return protocol.ErrorMessage{Code: "chat_removed", Message: protocol.ChatRemovedReason, RefID: refID}
 }
 
-// registerSession records s with the daemon and this connection.
-func (pc *peerConn) registerSession(s *chatSession) error {
-	d := pc.daemon
-	d.mu.Lock()
-	if d.stopped {
-		d.mu.Unlock()
-		return errors.New("lender daemon is shutting down")
-	}
-	if _, dup := d.sessions[s.id]; dup {
-		d.mu.Unlock()
-		return errors.New("session_id is in use")
-	}
-	pc.mu.Lock()
-	if pc.closed {
-		pc.mu.Unlock()
-		d.mu.Unlock()
-		return errors.New("connection closed")
-	}
-	d.sessions[s.id] = s
-	pc.sessions[s.id] = s
-	pc.mu.Unlock()
-	d.mu.Unlock()
-	return nil
-}
-
-// acceptDataStreams routes the chat stream of each session and the MCP
-// stream of each turn ("<session>/<turn>"). A bad stream is dropped; only a
-// closed connection ends the loop.
+// acceptDataStreams serves the API request streams. A bad stream is dropped;
+// only a closed connection ends the loop.
 func (pc *peerConn) acceptDataStreams() {
 	for {
 		stream, hdr, err := protocol.AcceptTypedStream(pc.mux)
@@ -626,11 +469,6 @@ func (pc *peerConn) acceptDataStreams() {
 			continue
 		}
 		switch hdr.Type {
-		case protocol.StreamChat:
-			s := pc.session(hdr.SessionID)
-			if s == nil || !s.attach(stream) {
-				_ = stream.Close()
-			}
 		case protocol.StreamAPI:
 			if pc.daemon.proxy == nil {
 				_ = stream.Close()
@@ -641,30 +479,12 @@ func (pc *peerConn) acceptDataStreams() {
 				defer pc.daemon.wg.Done()
 				pc.daemon.proxy.handleStream(pc, st, leaseID)
 			}(stream, hdr.SessionID)
-		case protocol.StreamMCP:
-			sid, turnID, ok := strings.Cut(hdr.SessionID, "/")
-			s := pc.session(sid)
-			if !ok || turnID == "" || s == nil || !s.deliverMCP(turnID, stream) {
-				_ = stream.Close()
-			}
+		case protocol.StreamChat:
+			_ = stream.SetWriteDeadline(time.Now().Add(time.Second))
+			_ = protocol.NewControlCodec(stream).WriteMessage(protocol.MsgError, "", chatRemovedError(""))
+			_ = stream.Close()
 		default:
 			_ = stream.Close()
 		}
-	}
-}
-
-func (pc *peerConn) session(id string) *chatSession {
-	pc.mu.Lock()
-	defer pc.mu.Unlock()
-	return pc.sessions[id]
-}
-
-func (pc *peerConn) handleSessionClose(env protocol.Envelope) {
-	req, err := protocol.DecodePayload[protocol.SessionClose](env)
-	if err != nil {
-		return
-	}
-	if s := pc.session(req.SessionID); s != nil {
-		go s.closeSession("closed by borrower", false, false)
 	}
 }

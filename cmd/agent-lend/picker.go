@@ -479,7 +479,7 @@ func (a *app) resolveOrPickLender(peersPath, name, fallback string, interactive 
 }
 
 func hasAnyLeaseLimitFlag(explicit map[string]bool) bool {
-	for _, f := range []string{"hours", "5h", "weekly", "usd", "turns", "tokens"} {
+	for _, f := range []string{"hours", "5h", "weekly", "usd", "tokens"} {
 		if explicit[f] {
 			return true
 		}
@@ -511,15 +511,10 @@ func (a *app) pickLeaseRequestFrom(req *protocol.LeaseRequest, agentSpecified bo
 	}
 
 	if protocol.UsesUSD(agent, req.Mode) {
-		if req.Mode == protocol.ModeProxy && agent == "opencode" && isOpenCodeZen(req.Provider) {
+		if agent == "opencode" && isOpenCodeZen(req.Provider) {
 			fmt.Fprintln(a.err, "OpenCode Console (Zen) requires at least $0.22 available per generation request.")
 		}
 		return a.pickUSD(req)
-	}
-	if agent == "agy" && req.RequestedModel == "" {
-		if err := a.pickAgyModel(req, lendable); err != nil {
-			return err
-		}
 	}
 
 	// Duration (hours).
@@ -546,7 +541,7 @@ func (a *app) pickLeaseRequestFrom(req *protocol.LeaseRequest, agentSpecified bo
 	}
 
 	ag, _ := lendable.find(agent)
-	if agent == "codex" && req.Mode == protocol.ModeProxy && !ag.CodexFiveHour {
+	if agent == "codex" && !ag.CodexFiveHour {
 		fmt.Fprintln(a.err, "No confirmed Codex 5-hour reading. Choose a weekly cap for this lease.")
 		return a.pickWeeklyCap(req, true)
 	}

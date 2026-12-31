@@ -9,7 +9,8 @@ import (
 
 const USDVersion = 1
 
-// UsesUSD selects financial admission independently of the agent's other modes.
+// UsesUSD reports whether a lease of agent is budgeted in dollars. Mode
+// matters only for records of leases from the time of chat mode.
 func UsesUSD(agent, mode string) bool {
 	return strings.EqualFold(strings.TrimSpace(agent), "opencode") || (mode == ModeProxy && strings.EqualFold(strings.TrimSpace(agent), "agy"))
 }
@@ -27,7 +28,7 @@ func (r LeaseRequest) ValidateUSD() error {
 	if r.MaxTokens != 0 || r.MaxTurns != 0 || r.WeeklyPct != 0 || r.FiveHourPct != 0 || r.AllowRollover {
 		return errors.New("USD leases cannot use percentage, token, turn or rollover caps")
 	}
-	if r.Mode != "" && r.Mode != ModeChat && r.Mode != ModeProxy {
+	if r.Mode != ModeProxy {
 		return errors.New("unknown USD lease mode")
 	}
 	return nil

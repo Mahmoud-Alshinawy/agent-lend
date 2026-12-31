@@ -66,17 +66,16 @@ func openCodeGoProblem(cfg config.LenderConfig, det adapters.DetectResult) strin
 		return reasonCheckFailed
 	case !slices.Contains(det.KeyProviders, openCodeGoIntegration):
 		return "lender has no OpenCode Console API key for Go"
-	default:
-		return det.ProxyProblem
 	}
+	return ""
 }
 
 func (d *Server) validateOpenCodeGoLease(ctx context.Context, cfg config.LenderConfig, req protocol.LeaseRequest) error {
 	switch {
 	case !cfg.OpenCodeGoEnabled:
 		return errors.New(reasonOpenCodeGoOff)
-	case req.Mode != protocol.ModeProxy || req.Provider != proxypolicy.OpenCodeGoProvider:
-		return errors.New("OpenCode Go requires proxy mode and provider " + proxypolicy.OpenCodeGoProvider)
+	case req.Provider != proxypolicy.OpenCodeGoProvider:
+		return errors.New("OpenCode Go requires provider " + proxypolicy.OpenCodeGoProvider)
 	case req.USDVersion != 0 || req.Budget != 0 || req.MaxUSD != 0:
 		return errors.New("OpenCode Go requires a zero paid budget")
 	case req.MaxTokens != 0 || req.MaxTurns != 0:
@@ -87,7 +86,7 @@ func (d *Server) validateOpenCodeGoLease(ctx context.Context, cfg config.LenderC
 	if model := strings.TrimPrefix(strings.TrimSpace(req.RequestedModel), proxypolicy.OpenCodeGoProvider+"/"); model != "" && !modelAllowed(cfg.AllowedModels, model) {
 		return errors.New("lender disallows OpenCode Go model " + model)
 	}
-	ad, err := d.adapters.Resolve(openCodeGoIntegration, false)
+	ad, err := d.adapters.Resolve(openCodeGoIntegration)
 	if err != nil {
 		return err
 	}

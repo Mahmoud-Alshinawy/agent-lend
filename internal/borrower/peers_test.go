@@ -111,3 +111,28 @@ func TestLeaseBook(t *testing.T) {
 		t.Error("removed lease still returned")
 	}
 }
+
+func TestLeaseBook_LatestForAgent(t *testing.T) {
+	t.Parallel()
+
+	book := NewLeaseBook(t.TempDir())
+	now := time.Now().UTC()
+	future := now.Add(time.Hour)
+	past := now.Add(-time.Hour)
+
+	_ = book.Add(BorrowedLease{LeaseID: "l-claude", PeerID: "p1", Agent: "claude", GrantedAt: now.Add(-2 * time.Minute), ExpiresAt: &future})
+	_ = book.Add(BorrowedLease{LeaseID: "l-codex", PeerID: "p1", Agent: "codex", GrantedAt: now.Add(-time.Minute), ExpiresAt: &future})
+	_ = book.Add(BorrowedLease{LeaseID: "l-expired", PeerID: "p1", Agent: "opencode", GrantedAt: now, ExpiresAt: &past})
+
+	got, ok, err := book.LatestForAgent("p1", "claude")
+	if err != nil || !ok || got.LeaseID != "l-claude" {
+		t.Fatalf("LatestForAgent(claude) = (%+v, %v, %v)", got, ok, err)
+	}
+	got, ok, err = book.LatestForAgent("p1", "codex")
+	if err != nil || !ok || got.LeaseID != "l-codex" {
+		t.Fatalf("LatestForAgent(codex) = (%+v, %v, %v)", got, ok, err)
+	}
+	if _, ok, _ := book.LatestForAgent("p1", "opencode"); ok {
+		t.Fatal("expired opencode lease should not be returned")
+	}
+}

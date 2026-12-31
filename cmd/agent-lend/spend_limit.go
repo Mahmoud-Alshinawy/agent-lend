@@ -14,9 +14,9 @@ import (
 
 const missingUSD = "metered borrowing requires --usd (minimum $0.01), e.g. agent-lend borrow agy --usd 2"
 
-func parseLeaseUSD(agent, mode, raw string, explicit map[string]bool) (float64, proxypolicy.USD, error) {
-	if protocol.UsesUSD(agent, mode) {
-		for _, name := range []string{"5h", "weekly", "tokens", "turns", "allow-rollover"} {
+func parseLeaseUSD(agent, raw string, explicit map[string]bool) (float64, proxypolicy.USD, error) {
+	if protocol.UsesUSD(agent, protocol.ModeProxy) {
+		for _, name := range []string{"5h", "weekly", "tokens", "allow-rollover"} {
 			if explicit[name] {
 				return 0, 0, usagef("%s uses --usd and does not accept --%s", agent, name)
 			}

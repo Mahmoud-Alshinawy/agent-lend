@@ -2,7 +2,10 @@
 
 package platform
 
-import "context"
+import (
+	"context"
+	"os"
+)
 
 type otherPlatform struct{}
 
@@ -18,6 +21,4 @@ func (p *otherPlatform) Notify(_ context.Context, _ Notification) error {
 	return ErrUnsupportedPlatform
 }
 
-func (p *otherPlatform) CreateEphemeralDir(prefix string) (*EphemeralDir, error) {
-	return createTempEphemeralDir("", prefix, false)
-}
+func (p *otherPlatform) EphemeralDirs() []string { return []string{os.TempDir()} }

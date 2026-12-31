@@ -30,13 +30,12 @@ func setWindows(q *QuotaEngine, agent string, fiveHour, weekly float64, observed
 }
 
 func summaryCatalog() []AgentAvailability {
-	pct := 12.5
 	return []AgentAvailability{
 		{LendableAgent: protocol.LendableAgent{Name: "claude", Available: true}},
 		{LendableAgent: protocol.LendableAgent{Name: "codex", Available: true}},
 		{LendableAgent: protocol.LendableAgent{Name: protocol.AgentOpenCodeGo, Available: true}},
 		{LendableAgent: protocol.LendableAgent{Name: "opencode", Available: true}},
-		{LendableAgent: protocol.LendableAgent{Name: "agy", Available: true, Models: []protocol.LendableModel{{ID: "m", FiveHourPct: &pct, WeeklyPct: &pct}}}},
+		{LendableAgent: protocol.LendableAgent{Name: "agy", Available: true}},
 		{LendableAgent: protocol.LendableAgent{Name: "claude", Available: false}},
 	}
 }
@@ -67,12 +66,9 @@ func TestApplyUsageSharing(t *testing.T) {
 		if list[3].Usage != nil || list[4].Usage != nil || list[5].Usage != nil {
 			t.Errorf("usage on USD/unavailable agents: %+v %+v %+v", list[3].Usage, list[4].Usage, list[5].Usage)
 		}
-		if list[4].Models[0].FiveHourPct == nil {
-			t.Error("model percentages were stripped while sharing is on")
-		}
 	})
 
-	t.Run("off strips usage and model percentages", func(t *testing.T) {
+	t.Run("off strips usage", func(t *testing.T) {
 		cfg := config.DefaultLenderConfig()
 		off := false
 		cfg.ShareUsageSummary = &off
@@ -83,9 +79,6 @@ func TestApplyUsageSharing(t *testing.T) {
 			if a.Usage != nil {
 				t.Errorf("%s usage = %+v, want none", a.Name, a.Usage)
 			}
-		}
-		if m := list[4].Models[0]; m.FiveHourPct != nil || m.WeeklyPct != nil || m.ID != "m" {
-			t.Errorf("model = %+v, want percentages stripped", m)
 		}
 	})
 

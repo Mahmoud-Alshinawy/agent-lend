@@ -23,27 +23,28 @@ var (
 type MessageType string
 
 const (
-	MsgPairRequest    MessageType = "pair.request"
-	MsgPairResponse   MessageType = "pair.response"
-	MsgAuthRequest    MessageType = "auth.request"
-	MsgAuthResponse   MessageType = "auth.response"
-	MsgLeaseRequest   MessageType = "lease.request"
-	MsgLeaseApproval  MessageType = "lease.approval"
-	MsgLeaseStatus    MessageType = "lease.status"
-	MsgLeasePause     MessageType = "lease.pause"
-	MsgLeaseRevoke    MessageType = "lease.revoke"
-	MsgLeaseRelease   MessageType = "lease.release"
+	MsgPairRequest   MessageType = "pair.request"
+	MsgPairResponse  MessageType = "pair.response"
+	MsgAuthRequest   MessageType = "auth.request"
+	MsgAuthResponse  MessageType = "auth.response"
+	MsgLeaseRequest  MessageType = "lease.request"
+	MsgLeaseApproval MessageType = "lease.approval"
+	MsgLeaseStatus   MessageType = "lease.status"
+	MsgLeasePause    MessageType = "lease.pause"
+	MsgLeaseRevoke   MessageType = "lease.revoke"
+	MsgLeaseRelease  MessageType = "lease.release"
+	// Chat mode was removed. Lenders still recognise what older borrowers
+	// send, to answer it with ChatRemovedReason.
 	MsgSessionOpen    MessageType = "session.open"
 	MsgSessionOpenAck MessageType = "session.open.ack"
 	MsgSessionClose   MessageType = "session.close"
-	MsgSessionHandoff MessageType = "session.handoff"
 	MsgTurnRequest    MessageType = "turn.request"
 	MsgTurnInterrupt  MessageType = "turn.interrupt"
-	MsgTurnEvent      MessageType = "turn.event"
-	MsgLeaseUsage     MessageType = "lease.usage"
-	MsgHeartbeat      MessageType = "heartbeat"
-	MsgHeartbeatAck   MessageType = "heartbeat.ack"
-	MsgError          MessageType = "error"
+
+	MsgLeaseUsage   MessageType = "lease.usage"
+	MsgHeartbeat    MessageType = "heartbeat"
+	MsgHeartbeatAck MessageType = "heartbeat.ack"
+	MsgError        MessageType = "error"
 )
 
 // LeaseState describes the lifecycle state of a lease.
@@ -138,11 +139,10 @@ type LeaseRequest struct {
 	MaxTokens      int64           `json:"max_tokens,omitempty"`
 	MaxHours       float64         `json:"max_hours,omitempty"`
 	AllowRollover  bool            `json:"allow_rollover,omitempty"`
-	Private        bool            `json:"private,omitempty"`
 	Reason         string          `json:"reason,omitempty"`
 	RequestedModel string          `json:"requested_model,omitempty"`
 	WorkdirHint    string          `json:"workdir_hint,omitempty"`
-	// Mode is ModeProxy or ModeChat; empty means chat (older borrowers).
+	// Mode is ModeProxy. Older borrowers mean chat with ModeChat or nothing.
 	Mode string `json:"mode,omitempty"`
 }
 
@@ -160,7 +160,7 @@ type LeaseApproval struct {
 	ResetsAt               *time.Time      `json:"resets_at,omitempty"`
 	AllowedModels          []string        `json:"allowed_models,omitempty"`
 	// Model is the model the lender picked for the lease when the request
-	// named none (agy picks the quota group with the most headroom).
+	// named none.
 	Model string `json:"model,omitempty"`
 	// Mode echoes the granted LeaseRequest.Mode. A lender that predates
 	// proxy mode leaves it empty, even for a proxy request.
@@ -178,7 +178,6 @@ type LeaseStatus struct {
 	ExpiresAt           *time.Time `json:"expires_at,omitempty"`
 	ResetsAt            *time.Time `json:"resets_at,omitempty"`
 	RemainingSeconds    int64      `json:"remaining_seconds,omitempty"`
-	ActiveSessions      int        `json:"active_sessions,omitempty"`
 	Reason              string     `json:"reason,omitempty"`
 	UsedWeeklyPct       float64    `json:"used_weekly_pct,omitempty"`
 	WeeklyCapPct        float64    `json:"weekly_cap_pct,omitempty"`
@@ -186,8 +185,6 @@ type LeaseStatus struct {
 	FiveHourCapPct      float64    `json:"five_hour_cap_pct,omitempty"`
 	UsedUSD             float64    `json:"used_usd,omitempty"`
 	MaxUSD              float64    `json:"max_usd,omitempty"`
-	UsedTurns           int64      `json:"used_turns,omitempty"`
-	MaxTurns            int64      `json:"max_turns,omitempty"`
 	UsedTokens          int64      `json:"used_tokens,omitempty"`
 	MaxTokens           int64      `json:"max_tokens,omitempty"`
 	FiveHourUtilization float64    `json:"five_hour_utilization,omitempty"`
@@ -214,8 +211,6 @@ type LeasePause struct {
 	FiveHourCapPct      float64    `json:"five_hour_cap_pct,omitempty"`
 	UsedUSD             float64    `json:"used_usd,omitempty"`
 	MaxUSD              float64    `json:"max_usd,omitempty"`
-	UsedTurns           int64      `json:"used_turns,omitempty"`
-	MaxTurns            int64      `json:"max_turns,omitempty"`
 	UsedTokens          int64      `json:"used_tokens,omitempty"`
 	MaxTokens           int64      `json:"max_tokens,omitempty"`
 	FiveHourUtilization float64    `json:"five_hour_utilization,omitempty"`
@@ -233,8 +228,6 @@ type LeaseRevoke struct {
 	FiveHourCapPct      float64    `json:"five_hour_cap_pct,omitempty"`
 	UsedUSD             float64    `json:"used_usd,omitempty"`
 	MaxUSD              float64    `json:"max_usd,omitempty"`
-	UsedTurns           int64      `json:"used_turns,omitempty"`
-	MaxTurns            int64      `json:"max_turns,omitempty"`
 	UsedTokens          int64      `json:"used_tokens,omitempty"`
 	MaxTokens           int64      `json:"max_tokens,omitempty"`
 	FiveHourUtilization float64    `json:"five_hour_utilization,omitempty"`
@@ -245,129 +238,22 @@ type LeaseRevoke struct {
 type LeaseRelease struct {
 	LeaseID string `json:"lease_id"`
 	Reason  string `json:"reason,omitempty"`
-	// Summary asks for a model-written summary in the handoff (lender permitting).
-	Summary bool `json:"summary,omitempty"`
 }
 
-// SessionOpen opens (or re-attaches to) a headless Claude conversation bound
-// to a lease. Reusing a SessionID re-attaches to that session's conversation.
+// SessionOpen is an older borrower's request for a chat session. Only the ID
+// is read, to address the refusal.
 type SessionOpen struct {
-	LeaseID             string `json:"lease_id"`
-	SessionID           string `json:"session_id"`
-	Workdir             string `json:"workdir,omitempty"`
-	SystemPromptContext string `json:"system_prompt_context,omitempty"`
-	Model               string `json:"model,omitempty"`
-	// Chat is set by every client that speaks the turn protocol. A lender
-	// refuses opens without it: older clients expected Claude's TUI.
-	Chat bool `json:"chat"`
+	SessionID string `json:"session_id"`
 }
 
-// SessionOpenAck acknowledges a SessionOpen request.
+// SessionOpenAck refuses a SessionOpen.
 type SessionOpenAck struct {
 	SessionID string `json:"session_id"`
-	Agent     string `json:"agent,omitempty"`
 	Accepted  bool   `json:"accepted"`
 	Reason    string `json:"reason,omitempty"`
-	// Chat is set by lenders that speak the turn protocol.
+	// Chat is set because borrowers with chat mode otherwise report an
+	// outdated lender instead of Reason.
 	Chat bool `json:"chat,omitempty"`
-	// Resumed reports that an earlier conversation of this session continues.
-	Resumed bool `json:"resumed,omitempty"`
-	// ConversationLost explains why an earlier conversation could not be resumed.
-	ConversationLost string `json:"conversation_lost,omitempty"`
-	// Paused is set when the lease is paused right now.
-	Paused *LeasePause `json:"paused,omitempty"`
-	// ExpiresAt is the lease's wall-clock expiry, if any.
-	ExpiresAt *time.Time `json:"expires_at,omitempty"`
-	// AllowedModels lists the lender's allowed models, if restricted.
-	AllowedModels []string `json:"allowed_models,omitempty"`
-}
-
-// SessionClose signals that a session has ended or should be closed.
-type SessionClose struct {
-	SessionID string `json:"session_id"`
-	ExitCode  int    `json:"exit_code,omitempty"`
-	Reason    string `json:"reason,omitempty"`
-}
-
-// MaxPromptBytes caps one borrower turn.
-const MaxPromptBytes = 100 * 1024
-
-// MaxHandoffBytes caps a SessionHandoff so it fits in one control frame.
-const MaxHandoffBytes = 900 * 1024
-
-// TurnRequest starts a borrower turn. Messages on a StreamChat carry no
-// lease: the stream belongs to one session.
-type TurnRequest struct {
-	SessionID string `json:"session_id"`
-	TurnID    string `json:"turn_id"`
-	Prompt    string `json:"prompt"`
-	// NewConversation drops the session's conversation and starts afresh.
-	NewConversation bool `json:"new_conversation,omitempty"`
-	// Model optionally overrides the session's model for this turn and
-	// subsequent turns ("default" clears any override).
-	Model string `json:"model,omitempty"`
-}
-
-// TurnInterrupt stops the running turn; the conversation is kept.
-type TurnInterrupt struct {
-	SessionID string `json:"session_id"`
-	TurnID    string `json:"turn_id,omitempty"`
-}
-
-// TurnEventKind names what a TurnEvent reports.
-type TurnEventKind string
-
-const (
-	TurnTextDelta  TurnEventKind = "text_delta"
-	TurnToolCall   TurnEventKind = "tool_call"
-	TurnToolResult TurnEventKind = "tool_result"
-	TurnUsage      TurnEventKind = "usage"
-	TurnEnd        TurnEventKind = "turn_end"
-	TurnError      TurnEventKind = "error"
-	TurnPaused     TurnEventKind = "paused"
-	TurnResumed    TurnEventKind = "resumed"
-)
-
-// TurnEvent streams what happens during a turn, plus session-wide pause and
-// resume notices. Text is untrusted model output; clients sanitize it.
-type TurnEvent struct {
-	Balance   Balance       `json:"balance,omitzero"`
-	Provider  string        `json:"provider,omitempty"`
-	SessionID string        `json:"session_id"`
-	TurnID    string        `json:"turn_id,omitempty"`
-	Kind      TurnEventKind `json:"kind"`
-	// Text is the delta (text_delta), the one-line summary (tool_call,
-	// tool_result) or the message (error, paused, turn_end).
-	Text    string `json:"text,omitempty"`
-	Tool    string `json:"tool,omitempty"`
-	IsError bool   `json:"is_error,omitempty"`
-	// Interrupted marks a turn_end that did not finish normally.
-	Interrupted     bool       `json:"interrupted,omitempty"`
-	FiveHourPct     *float64   `json:"five_hour_pct,omitempty"`
-	WeeklyPct       *float64   `json:"weekly_pct,omitempty"`
-	CostUSD         *float64   `json:"cost_usd,omitempty"`
-	UsedFiveHourPct *float64   `json:"used_five_hour_pct,omitempty"`
-	FiveHourCapPct  *float64   `json:"five_hour_cap_pct,omitempty"`
-	UsedWeeklyPct   *float64   `json:"used_weekly_pct,omitempty"`
-	WeeklyCapPct    *float64   `json:"weekly_cap_pct,omitempty"`
-	UsedUSD         *float64   `json:"used_usd,omitempty"`
-	MaxUSD          *float64   `json:"max_usd,omitempty"`
-	UsedTurns       int64      `json:"used_turns,omitempty"`
-	MaxTurns        int64      `json:"max_turns,omitempty"`
-	UsedTokens      int64      `json:"used_tokens,omitempty"`
-	MaxTokens       int64      `json:"max_tokens,omitempty"`
-	ExpiresAt       *time.Time `json:"expires_at,omitempty"`
-	ResetsAt        *time.Time `json:"resets_at,omitempty"`
-}
-
-// SessionHandoff carries the record of a session that ended for good, sent
-// before the session closes so the borrower can keep working elsewhere.
-type SessionHandoff struct {
-	LeaseID    string `json:"lease_id"`
-	SessionID  string `json:"session_id"`
-	Reason     string `json:"reason"`
-	Summary    string `json:"summary,omitempty"`
-	Transcript string `json:"transcript"`
 }
 
 // Heartbeat probes liveness over the control stream.

@@ -197,10 +197,7 @@ type BorrowedLease struct {
 	Agent     string           `json:"agent,omitempty"`
 	GrantedAt time.Time        `json:"granted_at"`
 	ExpiresAt *time.Time       `json:"expires_at,omitempty"`
-	// SessionID is the session `agent-lend open` re-attaches to, so the
-	// conversation carries on after a disconnect or a lender restart.
-	SessionID string `json:"session_id,omitempty"`
-	// Mode is protocol.ModeProxy for proxy leases; empty means chat.
+	// Mode is protocol.ModeProxy. Leases of the removed chat mode have none.
 	Mode string `json:"mode,omitempty"`
 	// Model and provider are the defaults granted by the lender.
 	Model    string `json:"model,omitempty"`
@@ -281,21 +278,6 @@ func (b *LeaseBook) SetBalance(id string, balance protocol.Balance) error {
 	for i, l := range leases {
 		if l.LeaseID == id && l.Balance.Sequence <= balance.Sequence {
 			leases[i].Balance = balance
-			return config.WriteJSONAtomic(b.path, leaseBookFile{Leases: leases})
-		}
-	}
-	return nil
-}
-
-// SetSession records the session to re-attach to on a lease.
-func (b *LeaseBook) SetSession(leaseID, sessionID string) error {
-	leases, err := b.List()
-	if err != nil {
-		return err
-	}
-	for i := range leases {
-		if leases[i].LeaseID == leaseID {
-			leases[i].SessionID = sessionID
 			return config.WriteJSONAtomic(b.path, leaseBookFile{Leases: leases})
 		}
 	}

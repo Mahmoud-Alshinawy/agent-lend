@@ -33,9 +33,12 @@ const (
 	StreamControl StreamType = 1
 	// 2 was the raw PTY stream. Borrowers never get Claude's TUI any more, so
 	// the value is retired and an old client opening it fails clearly.
+
+	// StreamMCP and StreamChat carried chat mode, which was removed. Only older
+	// borrowers still open them, and the lender refuses.
 	StreamMCP  StreamType = 3
 	StreamChat StreamType = 4
-	// StreamAPI carries one HTTP/1.1 request of a proxy-mode lease and its
+	// StreamAPI carries one HTTP/1.1 request of a lease and its
 	// response. The header's session ID is the lease ID.
 	StreamAPI StreamType = 5
 )

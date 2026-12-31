@@ -70,11 +70,8 @@ esac
 	cfg.AllowedOpenCodeProviders = []string{"deepseek"}
 	oc := adapters.NewOpenCode()
 	oc.Binary = bin
-	reg, err := adapters.NewRegistry(oc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	w := &world{lenderPaths: sidePaths(filepath.Join(root, "l")), borrowerPaths: sidePaths(filepath.Join(root, "b")), plat: &fakePlatform{base: filepath.Join(root, "eph"), approve: true}}
+	reg := adapters.NewRegistry(oc)
+	w := &world{lenderPaths: sidePaths(filepath.Join(root, "l")), borrowerPaths: sidePaths(filepath.Join(root, "b")), plat: &fakePlatform{approve: true}}
 	if err := w.borrowerPaths.EnsureDirs(); err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +101,7 @@ esac
 	}
 	defer px.Close()
 	home := t.TempDir()
-	spec, err := borrower.BuildLaunch(borrower.LaunchParams{Agent: "opencode", Provider: "deepseek", Model: a.Model, ProxyURL: px.URL(), Secret: px.Secret(), AgentArgs: []string{"run", "--format", "json", "--title", "OpenCode USD test", "say hello"}, BaseEnv: []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1", "OPENCODE_DISABLE_AUTOUPDATE=1", "OPENCODE_DISABLE_PROJECT_CONFIG=1"}})
+	spec, err := borrower.BuildLaunch(borrower.LaunchParams{Agent: "opencode", Provider: "deepseek", Model: a.Model, ProxyURL: px.URL(), Secret: px.Secret(), AgentArgs: []string{"run", "--format", "json", "--title", "OpenCode USD test", "--", "--model=say hello"}, BaseEnv: []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1", "OPENCODE_DISABLE_AUTOUPDATE=1", "OPENCODE_DISABLE_PROJECT_CONFIG=1"}})
 	if err != nil {
 		t.Fatal(err)
 	}

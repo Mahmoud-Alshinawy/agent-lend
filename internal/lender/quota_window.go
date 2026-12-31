@@ -20,11 +20,8 @@ func (e *QuotaEngine) windowsLocked(agent string) *agentWindowState {
 
 type activityUnit uint8
 
-const (
-	activityTurns activityUnit = iota + 1
-	activityTokens
-	activityCost
-)
+// Saved leases hold this number; 1 and 3 were chat mode's turns and dollars.
+const activityTokens activityUnit = 2
 
 func (r *LeaseRecord) addActivity(unit activityUnit, weight float64, now time.Time) {
 	if weight <= 0 || r.IsTerminal() {
@@ -88,10 +85,6 @@ func (e *QuotaEngine) accountLocked(agent string, windows proxypolicy.Windows, s
 		switch {
 		case l.WeeklyCapPct > 0 && l.UsedWeeklyPct >= l.WeeklyCapPct-1e-9:
 			reason = fmt.Sprintf("weekly quota cap reached (%.1f%%/%.1f%%)", l.UsedWeeklyPct, l.WeeklyCapPct)
-		case l.MaxUSD > 0 && l.UsedUSD >= l.MaxUSD-1e-9:
-			reason = fmt.Sprintf("USD budget cap reached ($%.2f/$%.2f)", l.UsedUSD, l.MaxUSD)
-		case l.MaxTurns > 0 && l.UsedTurns >= l.MaxTurns:
-			reason = fmt.Sprintf("turn cap reached (%d/%d turns)", l.UsedTurns, l.MaxTurns)
 		case l.MaxTokens > 0 && (l.UsedInputTokens+l.UsedOutputTokens) >= l.MaxTokens:
 			reason = fmt.Sprintf("token cap reached (%d/%d tokens)", l.UsedInputTokens+l.UsedOutputTokens, l.MaxTokens)
 		}
@@ -102,9 +95,9 @@ func (e *QuotaEngine) accountLocked(agent string, windows proxypolicy.Windows, s
 	return transitions
 }
 
-// applyWindowLocked handles account-wide readings identically for native
-// proxies and chat. The account reserve uses raw high-water readings even
-// when an increase cannot be attributed to any particular borrower.
+// applyWindowLocked handles account-wide readings. The account reserve uses raw
+// high-water readings even when an increase cannot be attributed to any
+// particular borrower.
 func (e *QuotaEngine) applyWindowLocked(agent string, ws *agentWindowState, w proxypolicy.Window, weekly, borrower bool, started, now time.Time) []QuotaTransition {
 	window, duration := &ws.fiveHour, 5*time.Hour
 	if weekly {
@@ -161,7 +154,7 @@ func (e *QuotaEngine) applyWindowLocked(agent string, ws *agentWindowState, w pr
 	matches := func(l *LeaseRecord) bool {
 		return !l.IsTerminal() && l.Balance.Version == 0 && leaseAgent(l) == agent
 	}
-	// A validated chat or proxy reading restores the same account window.
+	// A validated reading restores the same account window.
 	// A weekly-only Codex plan need not supply 5h data unless a 5h cap
 	// or a current reserve window still requires it.
 	weeklyOnly := weekly && agent == "codex"
@@ -186,8 +179,8 @@ func (e *QuotaEngine) applyWindowLocked(agent string, ws *agentWindowState, w pr
 		return &l.PendingFiveHourRequests
 	}
 	// Partition the delta by the number of active leases in each unit
-	// group, then split within a group by comparable weights. No exchange
-	// rate between tokens, turns and cost is available.
+	// group, then split within a group by comparable weights. Units
+	// can't be compared.
 	type group struct {
 		count int
 		total float64

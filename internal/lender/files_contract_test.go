@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/agent-lend/agent-lend/internal/config"
@@ -34,12 +35,11 @@ func TestFilesContract_LenderFiles(t *testing.T) {
 			{"balance":{"version":1,"sequence":2,"limit":3,"confirmed":4,"calculated":5,"reserved":6,"uncertain":7},
 			 "holds":[{"id":1,"amount":2},{"id":0,"amount":0},{"id":0,"amount":0},{"id":0,"amount":0}],
 			 "id":"l1","peer_id":"p1","agent":"codex","provider":"p","model":"m","opencode_go_key_fingerprint":"f","mode":"proxy","state":"paused","pause_cause":"lender_reserve",
-			 "private":true,"stop_at_weekly_reset":true,"weekly_cap_pct":1.5,"five_hour_cap_pct":2.5,"max_usd":3.5,"max_turns":4,"max_tokens":5,
-			 "used_weekly_pct":6.5,"last_pct":7.5,"last_resets_at":` + at + `,"used_five_hour_pct":8.5,"five_hour_resets_at":` + at + `,"used_usd":9.5,"used_turns":10,
+			 "stop_at_weekly_reset":true,"weekly_cap_pct":1.5,"five_hour_cap_pct":2.5,"max_usd":3.5,"max_tokens":5,
+			 "used_weekly_pct":6.5,"last_pct":7.5,"last_resets_at":` + at + `,"used_five_hour_pct":8.5,"five_hour_resets_at":` + at + `,"used_usd":9.5,
 			 "used_input_tokens":11,"used_output_tokens":12,"token_usage":{"requests":1,"input":2,"output":3},"last_activity_at":` + at + `,"pending_unit":2,
 			 "pending_weekly_cost":13.5,"pending_five_hour_cost":14.5,"pending_weekly_requests":15,"pending_five_hour_requests":16,"missing_five_hour":1,"missing_weekly":2,
 			 "created_at":` + at + `,"updated_at":` + at + `,"expires_at":` + at + `,"ended_at":` + at + `}]}`
-		conversations = `{"version":1,"conversations":[{"lease_id":"l1","session_id":"s1","claude_session_id":"c1","updated_at":` + at + `}]}`
 	)
 	same := func(name string, v any, golden string) {
 		t.Helper()
@@ -61,7 +61,8 @@ func TestFilesContract_LenderFiles(t *testing.T) {
 		return p
 	}
 
-	path := write("leases.json", leases)
+	// Older versions also saved what only chat mode used. It is dropped.
+	path := write("leases.json", strings.Replace(leases, `"id":"l1",`, `"id":"l1","private":true,"max_turns":4,"used_turns":10,`, 1))
 	store := NewLeaseStore(paths.LeasesPath())
 	file, err := store.load()
 	if err != nil {
@@ -81,14 +82,6 @@ func TestFilesContract_LenderFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	same("ratelimits.json", doc, windows)
-	var conv conversationsDoc
-	if err := config.ReadJSON(write("conversations.json", conversations), &conv); err != nil {
-		t.Fatal(err)
-	}
-	same("conversations.json", conv, conversations)
-	if cs, err := loadConversationStore(paths.DataDir); err != nil || len(cs.byID) != 1 {
-		t.Errorf("conversations.json was not loaded: %+v, %v", cs, err)
-	}
 	if rateSnapshotFile != "ratelimits.json" {
 		t.Errorf("rate snapshot file = %q", rateSnapshotFile)
 	}

@@ -113,11 +113,8 @@ func agentLabel(ag protocol.LendableAgent) string {
 	if !ag.Available {
 		return ag.Name + ": " + ag.Reason
 	}
-	if ag.Name == "agy" && !ag.Experimental {
+	if ag.Name == "agy" {
 		return "Antigravity · Gemini Developer API"
-	}
-	if ag.Experimental {
-		return ag.Name + " (experimental)"
 	}
 	return ag.Name
 }
@@ -125,8 +122,7 @@ func agentLabel(ag protocol.LendableAgent) string {
 // pickAgent asks which agent to borrow, offering only lendable ones.
 func (a *app) pickAgent(req *protocol.LeaseRequest, lendable lendableAgents) error {
 	if lendable == nil {
-		labels := []string{"claude", "codex", "opencode", "agy (experimental)"}
-		idx, err := a.pick("Agent:", "Pick an agent", labels, 0)
+		idx, err := a.pick("Agent:", "Pick an agent", knownAgents, 0)
 		if err != nil {
 			return err
 		}
@@ -190,71 +186,36 @@ func reasonOr(reason, fallback string) string {
 	return reason
 }
 
-// prepareLease checks the request against what the lender can lend and,
-// when interactive, walks the user through the picker. Everything here
-// happens before the approval request, so the borrower never waits on a
-// lease the lender would refuse.
-func (a *app) prepareLease(ctx context.Context, src lendableSource, lenderName string, req *protocol.LeaseRequest, agentSpecified, interactive bool) error {
-	_, err := a.prepareLeaseList(ctx, src, lenderName, req, agentSpecified, interactive)
-	return err
-}
-
-// prepareLeaseList is prepareLease that also returns the lender's list
-// (nil for lenders too old to send one).
-func (a *app) prepareLeaseList(ctx context.Context, src lendableSource, lenderName string, req *protocol.LeaseRequest, agentSpecified, interactive bool) (lendableAgents, error) {
-	lendable, err := a.borrowCatalog(ctx, src, lenderName, req.Mode)
-	if err != nil {
-		return nil, err
-	}
-	return a.prepareLeaseFromList(lenderName, req, agentSpecified, interactive, lendable)
-}
-
-func (a *app) borrowCatalog(ctx context.Context, src lendableSource, lenderName, mode string) (lendableAgents, error) {
+// borrowCatalog is the lender's list with what can't be borrowed marked so.
+func (a *app) borrowCatalog(ctx context.Context, src lendableSource, lenderName string) (lendableAgents, error) {
 	lendable, err := a.fetchLendable(ctx, src, lenderName)
 	if err != nil {
 		return nil, err
 	}
 	if lendable != nil {
 		lendable = append(lendableAgents{}, lendable...)
-		if mode != protocol.ModeProxy {
-			lendable = slices.DeleteFunc(lendable, func(ag protocol.LendableAgent) bool { return ag.Name == openCodeGo })
-		}
 	}
-	agyMode(lendable, mode)
+	requireGeminiKey(lendable)
 	for i := range lendable {
 		ag := &lendable[i]
 		if ag.Name == "opencode" {
-			ag.Providers = slices.DeleteFunc(slices.Clone(ag.Providers), func(p string) bool {
-				return isOpenCodeGo(p) || mode != protocol.ModeProxy && isOpenCodeZen(p)
-			})
+			ag.Providers = slices.DeleteFunc(slices.Clone(ag.Providers), isOpenCodeGo)
 			ag.ProxyProviders = slices.DeleteFunc(slices.Clone(ag.ProxyProviders), isOpenCodeGo)
-			if mode != protocol.ModeProxy && ag.Available && len(ag.Providers) == 0 && slices.ContainsFunc(ag.ProxyProviders, isOpenCodeZen) {
-				ag.Available = false
-				ag.Reason = "OpenCode Console (Zen) requires native mode without --chat"
-			}
 		}
-		if !ag.Available || len(ag.Modes) == 0 || ag.Name == "agy" {
-			continue
-		}
-		if mode != protocol.ModeProxy && !containsFold(ag.Modes, protocol.ModeChat) {
+		if ag.Available && len(ag.Modes) > 0 && ag.Name != "agy" && !containsFold(ag.Modes, protocol.ModeProxy) {
 			ag.Available = false
-			ag.Reason = "native mode only. Update the lender CLI or omit --chat"
-		}
-		if mode == protocol.ModeProxy && !containsFold(ag.Modes, protocol.ModeProxy) {
-			ag.Available = false
-			ag.Reason = "only --chat is available on the lender"
+			ag.Reason = "lender offers only chat mode, which was removed"
 		}
 	}
-	if mode == protocol.ModeProxy {
-		orderGeminiPicker(lendable)
-	}
+	orderGeminiPicker(lendable)
 	return lendable, nil
 }
 
+// prepareLeaseFromList checks the request against what the lender can lend
+// and, when interactive, walks the user through the picker. Everything here
+// happens before the approval request, so the borrower never waits on a
+// lease the lender would refuse.
 func (a *app) prepareLeaseFromList(lenderName string, req *protocol.LeaseRequest, agentSpecified, interactive bool, lendable lendableAgents) (lendableAgents, error) {
-	if req.Mode != protocol.ModeProxy && req.Agent == "opencode" && isOpenCodeZen(req.Provider) {
-		return nil, usagef("OpenCode Console (Zen) requires native mode without --chat or a positional prompt")
-	}
 	if lendable != nil && !lendable.anyAvailable() {
 		return nil, lendable.nothingToLend(lenderName)
 	}
@@ -282,7 +243,7 @@ func (a *app) prepareLeaseFromList(lenderName string, req *protocol.LeaseRequest
 			fmt.Fprintln(a.err, "Antigravity · Gemini Developer API billing (paid by the lender)")
 		}
 		fmt.Fprintln(a.err, "Warning: A low balance can shorten replies or block new requests even when some money remains.")
-		if req.Mode == protocol.ModeProxy && req.Agent == "opencode" {
+		if req.Agent == "opencode" {
 			for i := range lendable {
 				if lendable[i].Name == req.Agent {
 					lendable[i].Providers = ag.ProxyProviders
@@ -297,11 +258,6 @@ func (a *app) prepareLeaseFromList(lenderName string, req *protocol.LeaseRequest
 	}
 	if err := lendable.check(req.Agent, req.Provider); err != nil {
 		return nil, err
-	}
-	// No --model and no picker: take the lender's default, the model whose
-	// quota group has the most headroom (Models[0]).
-	if ag, ok := lendable.find(req.Agent); ok && strings.TrimSpace(req.RequestedModel) == "" && len(ag.Models) > 0 {
-		req.RequestedModel = ag.Models[0].ID
 	}
 	if ag, ok := lendable.find(req.Agent); ok && ag.Name == "opencode" {
 		if req.Provider == "" {
@@ -318,47 +274,4 @@ func (a *app) prepareLeaseFromList(lenderName string, req *protocol.LeaseRequest
 		}
 	}
 	return lendable, nil
-}
-
-// modelLabel is how the picker shows one lendable model: its id and the
-// current usage of its quota group.
-func modelLabel(m protocol.LendableModel) string {
-	pct := func(p *float64) string {
-		if p == nil {
-			return "–"
-		}
-		return fmt.Sprintf("%.0f%%", *p)
-	}
-	return fmt.Sprintf("%s  5h %s · wk %s", m.ID, pct(m.FiveHourPct), pct(m.WeeklyPct))
-}
-
-// pickAgyModel asks which model to run, from the lender's models with quota
-// left. The default is the first, which has the most headroom. Lenders that
-// don't list models skip the step; the lender then picks.
-func (a *app) pickAgyModel(req *protocol.LeaseRequest, lendable lendableAgents) error {
-	ag, ok := lendable.find("agy")
-	if !ok || len(ag.Models) == 0 {
-		return nil
-	}
-	labels := make([]string, len(ag.Models))
-	for i, m := range ag.Models {
-		labels[i] = modelLabel(m)
-	}
-	idx, err := a.pick("Model:", "Pick a model", labels, 0)
-	if err != nil {
-		return err
-	}
-	req.RequestedModel = ag.Models[idx].ID
-	return nil
-}
-
-// adoptLeaseModel runs the session on the model the lender chose for the
-// lease when the borrower named none.
-func (a *app) adoptLeaseModel(sf *sessionFlags, approval protocol.LeaseApproval) {
-	m := sanitizeMenuText(strings.TrimSpace(approval.Model))
-	if m == "" || sf == nil || sf.model == nil || *sf.model != "" {
-		return
-	}
-	*sf.model = m
-	fmt.Fprintf(a.err, "Model: %s\n", m)
 }

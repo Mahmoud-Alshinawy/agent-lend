@@ -232,6 +232,11 @@ func formatRelativeTime(d time.Duration, at time.Time) string {
 }
 
 func (a *app) continueHistorySession(ctx context.Context, paths config.Paths, book *borrower.LeaseBook, entry borrower.BorrowedSession) error {
+	if entry.Mode == protocol.ModeChat {
+		// Its conversation was on the lender and ended with the chat.
+		return fmt.Errorf("this session can't be continued: chat mode was removed. Start a new one with `agent-lend use %s`, or remove the entry with `agent-lend history --delete %s`",
+			sanitizeMenuText(canonicalAgent(entry.Agent)), sanitizeMenuText(entry.ID))
+	}
 	peer, err := borrower.FindLenderByID(paths.PeersPath(), entry.PeerID)
 	if err != nil {
 		return fmt.Errorf("lender %q is no longer paired; run `agent-lend join` or remove this entry with `agent-lend history --delete %s`",
@@ -256,9 +261,6 @@ func (a *app) continueHistorySession(ctx context.Context, paths config.Paths, bo
 		historyID: entry.ID,
 	}
 
-	if entry.Mode == protocol.ModeChat {
-		return a.continueHistoryChat(ctx, env, entry)
-	}
 	return a.continueHistoryProxy(ctx, env, entry)
 }
 
@@ -384,90 +386,6 @@ func (a *app) continueHistoryProxy(ctx context.Context, env sessionEnv, entry bo
 	fmt.Fprintf(a.err, "Previous %s lease on %s has ended; requesting a new lease to continue this session.\n", agent, sanitizeMenuText(env.peer.Name))
 	r.wantsFresh = true
 	return a.useProxy(ctx, env, r)
-}
-
-func (a *app) continueHistoryChat(ctx context.Context, env sessionEnv, entry borrower.BorrowedSession) error {
-	agent := canonicalAgent(entry.Agent)
-	if entry.ResumeKind == borrower.ResumeLeaseOnly {
-		fmt.Fprintf(a.err, "Note: headless --chat for %s does not persist conversation turns across disconnects.\n", agent)
-	}
-	empty := ""
-	model := entry.Model
-	mode := "ask"
-	project := env.project
-	sf := &sessionFlags{
-		peer:    &env.peer.Name,
-		project: &project,
-		mode:    &mode,
-		exec:    &empty,
-		model:   &model,
-	}
-
-	// Case A: Original lease still active -> reconnect directly.
-	if entry.LeaseID != "" {
-		if lease, ok, err := env.book.Find(entry.LeaseID); err == nil && ok && !lease.Expired(time.Now()) {
-			conn, err := borrower.Connect(ctx, env.peer, a.dialOptions(env.bcfg))
-			if err != nil {
-				return err
-			}
-			st, err := conn.LeaseStatus(ctx, lease.LeaseID)
-			if err == nil && (st.State == protocol.LeaseActive || st.State == protocol.LeasePaused) {
-				defer func() { _ = conn.Close() }()
-				env.sessionID = entry.AgentSessionID
-				fmt.Fprintf(a.err, "Continuing %s chat session on active lease %s (%s).\n", agent, sanitizeMenuText(lease.LeaseID), sanitizeMenuText(env.peer.Name))
-				return a.runSession(ctx, conn, env, lease.LeaseID, sf)
-			}
-			_ = conn.Close()
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if err != nil && !strings.Contains(strings.ToLower(err.Error()), "lease not found") {
-				return err
-			}
-			_ = env.book.Remove(lease.LeaseID)
-			_ = borrower.NewHistoryBook(env.paths.DataDir).MarkLeaseEnded(lease.LeaseID, time.Now())
-		}
-	}
-
-	// Case B: Original chat lease ended -> remote workspace expired; start a fresh lease in saved WorkingDir.
-	fmt.Fprintf(a.err, "Previous remote --chat lease on %s has ended (remote workspace expired); requesting a fresh lease in %s.\n",
-		sanitizeMenuText(env.peer.Name), sanitizeMenuText(shortHistoryDir(env.project)))
-	conn, err := borrower.Connect(ctx, env.peer, a.dialOptions(env.bcfg))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = conn.Close() }()
-
-	req := protocol.LeaseRequest{
-		Agent:          agent,
-		Provider:       canonicalProvider(entry.Provider),
-		Mode:           protocol.ModeChat,
-		RequestedModel: entry.Model,
-		WorkdirHint:    env.project,
-	}
-	if err := a.prepareLease(ctx, conn, env.peer.Name, &req, true, true); err != nil {
-		return err
-	}
-	a.waitingForApproval(req, env.peer.Name)
-	approval, err := conn.RequestLease(ctx, req)
-	if err != nil {
-		return err
-	}
-	if err := env.book.Add(borrower.BorrowedLease{
-		LeaseID:   approval.LeaseID,
-		PeerID:    env.peer.ID,
-		PeerName:  env.peer.Name,
-		Agent:     canonicalAgent(approval.Agent),
-		Provider:  req.Provider,
-		Balance:   protocol.Balance{Version: approval.USDVersion, Limit: approval.Budget},
-		GrantedAt: time.Now().UTC(),
-		ExpiresAt: approval.ExpiresAt,
-	}); err != nil {
-		return err
-	}
-	fmt.Fprintf(a.err, "Lease %s approved%s.\n", sanitizeMenuText(approval.LeaseID), untilText(approval.ExpiresAt))
-	a.adoptLeaseModel(sf, approval)
-	return a.runSession(ctx, conn, env, approval.LeaseID, sf)
 }
 
 var claudeSubcommands = []string{

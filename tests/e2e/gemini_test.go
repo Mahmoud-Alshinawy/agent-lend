@@ -68,7 +68,7 @@ func (g *geminiTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func geminiWorld(t *testing.T) (*world, *geminiTransport, config.Peer) {
 	root := shortTempDir(t)
-	w := &world{lenderPaths: sidePaths(filepath.Join(root, "l")), borrowerPaths: sidePaths(filepath.Join(root, "b")), plat: &fakePlatform{base: filepath.Join(root, "eph"), approve: true}, runner: &mockRunner{}, approver: &fakeApprover{}}
+	w := &world{lenderPaths: sidePaths(filepath.Join(root, "l")), borrowerPaths: sidePaths(filepath.Join(root, "b")), plat: &fakePlatform{approve: true}}
 	if err := w.borrowerPaths.EnsureDirs(); err != nil {
 		t.Fatal(err)
 	}
@@ -79,10 +79,9 @@ func geminiWorld(t *testing.T) (*world, *geminiTransport, config.Peer) {
 	cfg.ListenAddr = "127.0.0.1:0"
 	cfg.DisplayName = "lender-box"
 	cfg.AutoApproveTrusted = true
-	cfg.AllowExperimentalAgents = false
 	cfg.AllowedModels = []string{proxypolicy.GeminiLite, proxypolicy.GeminiFlash}
 	up := &geminiTransport{t: t}
-	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{Paths: w.lenderPaths, Config: &cfg, Lender: lender.ServerOptions{Platform: w.plat, Adapters: noAdapters, ProxyTransport: up, LauncherOpts: []lender.LauncherOption{lender.WithProcessRunner(w.runner)}}})
+	d, err := daemon.StartDaemon(context.Background(), daemon.DaemonOptions{Paths: w.lenderPaths, Config: &cfg, Lender: lender.ServerOptions{Platform: w.plat, Adapters: noAdapters, ProxyTransport: up}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +103,7 @@ func geminiBorrow(t *testing.T, peer config.Peer, budget proxypolicy.USD) (*borr
 	}
 	found := false
 	for _, a := range agents {
-		if a.Name == "agy" && a.Available && !a.Experimental && strings.Join(a.Modes, ",") == "proxy" && a.USDVersion == protocol.USDVersion {
+		if a.Name == "agy" && a.Available && strings.Join(a.Modes, ",") == "proxy" && a.USDVersion == protocol.USDVersion {
 			found = true
 		}
 	}

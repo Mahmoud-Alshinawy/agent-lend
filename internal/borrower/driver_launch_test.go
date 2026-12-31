@@ -105,3 +105,20 @@ func TestSanitizeLendableAgents_UsageSummary(t *testing.T) {
 		t.Errorf("codex usage = %+v", out[1].Usage)
 	}
 }
+
+func TestHasFlag_StopsAtPrompt(t *testing.T) {
+	t.Parallel()
+	for _, args := range [][]string{{"--print", "--", "--model=x"}, {"--", "--model", "x"}, {"--models"}} {
+		if hasFlag(args, "--model") {
+			t.Errorf("%q counts as passing --model", args)
+		}
+	}
+	for _, args := range [][]string{{"--model", "x"}, {"-p", "--model=x", "--", "hi"}} {
+		if !hasFlag(args, "--model") {
+			t.Errorf("%q does not count as passing --model", args)
+		}
+	}
+	if d := DecideClaudeStatusLine(t.TempDir(), []string{"--print", "--", "--settings=x"}, func(string) string { return "" }); strings.Contains(d.Why, "your own --settings") {
+		t.Errorf("a prompt was read as --settings: %+v", d)
+	}
+}

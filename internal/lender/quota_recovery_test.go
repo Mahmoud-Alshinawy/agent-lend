@@ -97,7 +97,7 @@ func TestRecoveryUntimedWeekly(t *testing.T) {
 			clock := newTestClock()
 			store := NewLeaseStore(filepath.Join(t.TempDir(), "leases.json"))
 			at := clock.Now().Add(48 * time.Hour)
-			if err := store.Save([]LeaseRecord{{ID: "a", Agent: agent, PeerID: "p", State: protocol.LeaseActive, LastPct: 10, LastResetsAt: at, WeeklyCapPct: 5, UpdatedAt: clock.Now()}}); err != nil {
+			if err := store.Save([]LeaseRecord{{ID: "a", Agent: agent, PeerID: "p", Mode: protocol.ModeProxy, State: protocol.LeaseActive, LastPct: 10, LastResetsAt: at, WeeklyCapPct: 5, UpdatedAt: clock.Now()}}); err != nil {
 				t.Fatal(err)
 			}
 			clock.Advance(8 * time.Hour)
@@ -113,11 +113,8 @@ func TestRecoveryUntimedWeekly(t *testing.T) {
 }
 
 func TestRecoveryProxy(t *testing.T) {
-	reg, err := adapters.NewRegistry(&stubDetect{Adapter: adapters.NewCodex(), res: installed("codex")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := &proxyHarness{chatHarness: newChatHarness(t, harnessOpts{adapters: reg, lease: protocol.LeaseRequest{Agent: "codex", Mode: protocol.ModeProxy, MaxHours: 24}})}
+	reg := adapters.NewRegistry(&stubDetect{Adapter: adapters.NewCodex(), res: installed("codex")})
+	h := &proxyHarness{serverHarness: newServerHarness(t, harnessOpts{adapters: reg, lease: protocol.LeaseRequest{Agent: "codex", Mode: protocol.ModeProxy, MaxHours: 24}})}
 	p := h.d.proxy
 	p.creds.readFile = func(string) ([]byte, error) { return []byte(`{"tokens":{"access_token":"fake-token"}}`), nil }
 	var probes atomic.Int32

@@ -139,11 +139,6 @@ func (p Paths) BorrowedHistoryPath() string {
 	return filepath.Join(p.DataDir, "borrowed_history.json")
 }
 
-// AuditLogPath returns the path to audit.log.
-func (p Paths) AuditLogPath() string {
-	return filepath.Join(p.DataDir, "audit.log")
-}
-
 // CertPath returns the path to the TLS certificate PEM file.
 func (p Paths) CertPath() string {
 	return filepath.Join(p.DataDir, "cert.pem")

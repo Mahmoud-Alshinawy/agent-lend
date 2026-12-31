@@ -77,10 +77,8 @@ func projectSettingsDirs(cwd, home string) []string {
 // Claude Code would use, in its precedence order: managed, then project
 // local, project, then user. agentArgs are the borrower's extra arguments.
 func DecideClaudeStatusLine(cwd string, agentArgs []string, getenv func(string) string) StatusLineDecision {
-	for _, a := range agentArgs {
-		if a == "--settings" || strings.HasPrefix(a, "--settings=") {
-			return StatusLineDecision{Why: "you passed your own --settings, so the ◈ BORROWED status line is off (the window title still shows it)"}
-		}
+	if hasFlag(agentArgs, "--settings") {
+		return StatusLineDecision{Why: "you passed your own --settings, so the ◈ BORROWED status line is off (the window title still shows it)"}
 	}
 	for _, p := range managedSettingsPaths(runtime.GOOS) {
 		if _, found := readStatusLine(p); found {

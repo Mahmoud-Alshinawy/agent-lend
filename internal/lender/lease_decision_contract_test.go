@@ -28,18 +28,14 @@ func contractRegistry(t *testing.T, ads ...adapters.Adapter) *adapters.Registry 
 		ads = []adapters.Adapter{
 			&stubDetect{Adapter: adapters.NewCodex(), res: installed("codex")},
 			&stubDetect{Adapter: adapters.NewOpenCode(), res: oc},
-			&stubDetect{Adapter: adapters.NewAntigravity(), res: installed("agy")},
 		}
 	}
-	reg, err := adapters.NewRegistry(ads...)
-	if err != nil {
-		t.Fatal(err)
-	}
+	reg := adapters.NewRegistry(ads...)
 	return reg
 }
 
 // popupTitle returns the title of the last approval dialog ("" if none).
-func (h *chatHarness) popupTitle() string {
+func (h *serverHarness) popupTitle() string {
 	h.plat.mu.Lock()
 	defer h.plat.mu.Unlock()
 	return h.plat.lastReq.Title
@@ -60,11 +56,11 @@ func TestLeaseDecision_RefusalsBeforeApproval(t *testing.T) {
 		r.USDVersion, r.Budget, r.MaxUSD = 1, proxypolicy.USD(cents)*proxypolicy.Cent, float64(cents)/100
 		return r
 	}
-	openrouter := protocol.LeaseRequest{Agent: "opencode", Provider: "OpenRouter", Mode: "proxy"}
+	openrouter := protocol.LeaseRequest{Agent: "opencode", Provider: "OpenRouter"}
 	with := func(r protocol.LeaseRequest, f func(*protocol.LeaseRequest)) protocol.LeaseRequest { f(&r); return r }
 
 	// All requests share one daemon: a refusal must leave nothing behind.
-	h := newChatHarness(t, harnessOpts{
+	h := newServerHarness(t, harnessOpts{
 		noLease:  true,
 		adapters: contractRegistry(t),
 		cfg: func(c *config.LenderConfig) {
@@ -78,23 +74,19 @@ func TestLeaseDecision_RefusalsBeforeApproval(t *testing.T) {
 		agent   string
 		reason  string
 	}{
-		{name: "proxy: unknown agent", req: protocol.LeaseRequest{Agent: " Bogus ", Mode: "proxy", MaxUSD: 1}, agent: "bogus",
-			reason: "bogus can't be lent in proxy mode; use `agent-lend use bogus --chat`"},
-		{name: "proxy: usd cap", req: protocol.LeaseRequest{Mode: "proxy", MaxUSD: 1, MaxTurns: 1, MaxTokens: 1}, agent: "claude",
-			reason: "--usd caps aren't supported in proxy mode (use --5h, --weekly or --tokens)"},
-		{name: "proxy: turn cap", req: protocol.LeaseRequest{Mode: "proxy", MaxTurns: 1, MaxTokens: 1}, agent: "claude",
-			reason: "--turns caps aren't supported in proxy mode: a turn is many API requests (use --5h, --weekly or --tokens)"},
+		{name: "unknown agent", req: protocol.LeaseRequest{Agent: " Bogus ", MaxUSD: 1}, agent: "bogus",
+			reason: "bogus can't be lent"},
+		{name: "usd cap", req: protocol.LeaseRequest{MaxUSD: 1, MaxTurns: 1, MaxTokens: 1}, agent: "claude",
+			reason: "--usd caps can't be enforced on a subscription lease (use --5h, --weekly or --hours)"},
+		{name: "turn cap", req: protocol.LeaseRequest{MaxTurns: 1, MaxTokens: 1}, agent: "claude",
+			reason: "turn caps can't be enforced: a turn is many API requests (use --5h, --weekly or --hours)"},
 		{name: "opencode-go: not opted in", req: protocol.LeaseRequest{Agent: "opencode-go", MaxUSD: 1}, agent: "opencode-go",
 			reason: "lender hasn't opted in to OpenCode Go"},
 		{name: "claude: token cap", req: protocol.LeaseRequest{MaxTokens: 1, USDVersion: 1}, agent: "claude",
-			reason: "claude does not support --tokens caps (use --5h, --weekly, --usd, --turns, or --hours)"},
-		{name: "gemini: no key", req: protocol.LeaseRequest{Agent: "agy", Provider: "gemini", Mode: "proxy"}, agent: "agy",
+			reason: "claude does not support --tokens caps (use --5h, --weekly or --hours)"},
+		{name: "gemini: no key", req: protocol.LeaseRequest{Agent: "agy", Provider: "gemini"}, agent: "agy",
 			reason: "Gemini Developer API lending unavailable or Flash Lite not permitted"},
 
-		{name: "chat: unknown agent", req: protocol.LeaseRequest{Agent: "bogus", MaxUSD: 1}, agent: "bogus",
-			reason: `unknown agent: "bogus" (known: agy, antigravity, codex, opencode)`},
-		{name: "chat: experimental agent", req: protocol.LeaseRequest{Agent: "agy", MaxUSD: 1}, agent: "agy",
-			reason: `agent is experimental and disabled by lender config: "agy"; set allow_experimental_agents to true in the lender config to lend it`},
 		{name: "opencode: unsupported provider", req: protocol.LeaseRequest{Agent: "opencode", Provider: "groq", WeeklyPct: 1}, agent: "opencode",
 			reason: `OpenCode provider "groq" is unsupported for paid API lending`},
 		{name: "opencode: provider not allowed", req: protocol.LeaseRequest{Agent: "opencode", Provider: "opencode", WeeklyPct: 1}, agent: "opencode",
@@ -106,7 +98,7 @@ func TestLeaseDecision_RefusalsBeforeApproval(t *testing.T) {
 		{name: "opencode: no API key", req: protocol.LeaseRequest{Agent: "opencode", Provider: "openai"}, agent: "opencode",
 			reason: `lender has no API key for OpenCode provider "openai"`},
 		{name: "codex: usd cap", req: protocol.LeaseRequest{Agent: "codex", MaxUSD: 1, USDVersion: 1}, agent: "codex",
-			reason: `agent "codex" does not support --usd budget caps`},
+			reason: "--usd caps can't be enforced on a subscription lease (use --5h, --weekly or --hours)"},
 
 		{name: "opencode: unpriced model", req: with(openrouter, func(r *protocol.LeaseRequest) { r.RequestedModel = "nope" }), agent: "opencode",
 			reason: "requested model is unpriced or disallowed"},
@@ -118,9 +110,9 @@ func TestLeaseDecision_RefusalsBeforeApproval(t *testing.T) {
 
 		{name: "codex: USD fields", req: protocol.LeaseRequest{Agent: "codex", USDVersion: 1}, agent: "codex", reason: "unsupported USD lease mode"},
 		{name: "codex: weekly window only", windows: &proxypolicy.Windows{SevenDay: pct(10)},
-			req: protocol.LeaseRequest{Agent: "codex", Mode: "proxy", FiveHourPct: 5, USDVersion: 1}, agent: "codex", reason: weeklyOnly},
+			req: protocol.LeaseRequest{Agent: "codex", FiveHourPct: 5, USDVersion: 1}, agent: "codex", reason: weeklyOnly},
 		{name: "codex: weekly used up", windows: &proxypolicy.Windows{SevenDay: pct(100)},
-			req: protocol.LeaseRequest{Agent: "codex", Mode: "proxy", FiveHourPct: 5}, agent: "codex", reason: weekUsed},
+			req: protocol.LeaseRequest{Agent: "codex", FiveHourPct: 5}, agent: "codex", reason: weekUsed},
 		{name: "codex: inside the reserve", windows: &proxypolicy.Windows{FiveHour: pct(75), SevenDay: pct(100)},
 			req: protocol.LeaseRequest{Agent: "codex", USDVersion: 1}, agent: "codex", reason: noQuota},
 	} {
@@ -128,7 +120,7 @@ func TestLeaseDecision_RefusalsBeforeApproval(t *testing.T) {
 			h.d.quota.ObserveExternal("codex", *tt.windows)
 			h.clock.Advance(time.Second)
 		}
-		tt.req.RequestID = tt.name
+		tt.req.RequestID, tt.req.Mode = tt.name, protocol.ModeProxy
 		got := h.conn.requestLease(tt.req)
 		if got.Approved || got.LeaseID != "" || got.RequestID != tt.name || got.Agent != tt.agent || got.Reason != tt.reason {
 			t.Errorf("%s:\n got agent %q, reason %q (approved %v)\nwant agent %q, reason %q", tt.name, got.Agent, got.Reason, got.Approved, tt.agent, tt.reason)
@@ -162,8 +154,7 @@ func TestLeaseDecision_ClaudeLoginMissing(t *testing.T) {
 	if err := os.WriteFile(bin, nil, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	h := newChatHarness(t, harnessOpts{noLease: true, credDir: t.TempDir(), cfg: func(c *config.LenderConfig) { c.ClaudeBinary = bin }})
-	h.d.launcher.runner = ExecRunner{} // detection trusts any other runner
+	h := newServerHarness(t, harnessOpts{noLease: true, credDir: t.TempDir(), cfg: func(c *config.LenderConfig) { c.ClaudeBinary = bin }})
 	got := h.conn.requestLease(protocol.LeaseRequest{RequestID: "r", Mode: "proxy"})
 	if want := "claude: lender's Claude subscription login is missing or expired. Sign in on the lender and retry"; got.Approved || got.Reason != want {
 		t.Errorf("approval = %+v, want %q", got, want)
@@ -178,7 +169,7 @@ func TestLeaseDecision_OpenCodeGoRules(t *testing.T) {
 		change func(*protocol.LeaseRequest)
 		reason string
 	}{
-		{func(r *protocol.LeaseRequest) { r.Mode, r.MaxUSD = "chat", 1 }, "OpenCode Go requires proxy mode and provider opencode-go"},
+		{func(r *protocol.LeaseRequest) { r.Provider, r.MaxUSD = "openai", 1 }, "OpenCode Go requires provider opencode-go"},
 		{func(r *protocol.LeaseRequest) { r.MaxUSD, r.MaxTokens = 1, 1 }, "OpenCode Go requires a zero paid budget"},
 		{func(r *protocol.LeaseRequest) { r.MaxTokens, r.WeeklyPct = 1, 101 }, "OpenCode Go supports percentage caps with --5h and --weekly"},
 		{func(r *protocol.LeaseRequest) { r.WeeklyPct, r.RequestedModel = 101, "other" }, "OpenCode Go caps must be percentages from 0 to 100"},
@@ -214,17 +205,17 @@ func (p *hookPlatform) Notify(_ context.Context, n platform.Notification) error 
 	return nil
 }
 
-func hookedHarness(t *testing.T, o harnessOpts) (*chatHarness, *hookPlatform) {
+func hookedHarness(t *testing.T, o harnessOpts) (*serverHarness, *hookPlatform) {
 	t.Helper()
 	o.noLease = true
-	h := newChatHarness(t, o)
+	h := newServerHarness(t, o)
 	p := &hookPlatform{fakePlatform: h.plat, notes: make(chan platform.Notification, 4)}
 	h.d.plat = p
 	return h, p
 }
 
 // editPeer changes the borrower's record in peers.json, as the CLI does.
-func (h *chatHarness) editPeer(change func(*config.Peer)) error {
+func (h *serverHarness) editPeer(change func(*config.Peer)) error {
 	store, err := config.LoadPeers(h.paths.PeersPath())
 	if err != nil {
 		return err
@@ -298,7 +289,7 @@ func (r *revokingDetect) Detect(ctx context.Context) adapters.DetectResult {
 func TestLeaseDecision_RevokedBeforeDialog(t *testing.T) {
 	t.Parallel()
 	ad := &revokingDetect{stubDetect: stubDetect{Adapter: adapters.NewCodex(), res: installed("codex")}}
-	h := newChatHarness(t, harnessOpts{noLease: true, adapters: contractRegistry(t, ad), cfg: func(c *config.LenderConfig) { c.AutoApproveTrusted = true }})
+	h := newServerHarness(t, harnessOpts{noLease: true, adapters: contractRegistry(t, ad), cfg: func(c *config.LenderConfig) { c.AutoApproveTrusted = true }})
 	ad.revoke = func() {
 		if err := h.editPeer(revoke); err != nil {
 			t.Error(err)

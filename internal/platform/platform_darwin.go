@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -148,6 +149,4 @@ func (p *darwinPlatform) Notify(ctx context.Context, n Notification) error {
 	return nil
 }
 
-func (p *darwinPlatform) CreateEphemeralDir(prefix string) (*EphemeralDir, error) {
-	return createTempEphemeralDir("", prefix, false)
-}
+func (p *darwinPlatform) EphemeralDirs() []string { return []string{os.TempDir()} }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/agent-lend/agent-lend/internal/config"
@@ -73,12 +74,17 @@ func TestFilesContract_BorrowerFiles(t *testing.T) {
 	same(pending.Peers[0], peer)
 
 	write("borrowed.json", leases)
-	if err := NewLeaseBook(dir).SetSession("l1", "old"); err != nil {
+	saved, err := NewLeaseBook(dir).List()
+	if err != nil || len(saved) != 1 {
+		t.Fatalf("leases = %+v, %v", saved, err)
+	}
+	if err := NewLeaseBook(dir).Add(saved[0]); err != nil {
 		t.Fatal(err)
 	}
 	var book any
 	read("borrowed.json", &book)
-	same(book, leases)
+	// Releases with chat mode also saved a session_id.
+	same(book, strings.Replace(leases, `"session_id":"old",`, "", 1))
 
 	write("borrowed_history.json", history)
 	hist := NewHistoryBook(dir)

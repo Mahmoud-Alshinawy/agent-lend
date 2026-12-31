@@ -24,7 +24,7 @@ type proxyUsage struct {
 
 // ingestProxy feeds one proxied response into the quota engine. Claude
 // leases use the account-wide Claude windows (and the ratelimits snapshot);
-// other agents use their own isolated windows, exactly as chat mode does.
+// other agents use their own isolated windows.
 func (e *QuotaEngine) ingestProxy(leaseID string, u proxyUsage) ([]QuotaTransition, error) {
 	e.mu.Lock()
 	rec, ok := e.leases[leaseID]

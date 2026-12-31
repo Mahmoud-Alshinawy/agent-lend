@@ -1,7 +1,6 @@
 // Package borrower is the borrower side of agent-lend: it dials a lender over
-// SPKI-pinned TLS 1.3 + Yamux, pairs, requests leases, and runs interactive
-// or one-shot Claude sessions whose tools execute locally through
-// internal/mcp and internal/gate.
+// SPKI-pinned TLS 1.3 + Yamux, pairs, requests leases, and runs the borrower's
+// own agent CLI against a local proxy that carries its API calls to the lender.
 package borrower
 
 import (
@@ -248,11 +247,6 @@ func (c *Conn) openStream(t protocol.StreamType, sessionID string) (*yamux.Strea
 	return protocol.OpenTypedStream(c.mux, protocol.StreamHeader{Type: t, SessionID: sessionID})
 }
 
-// send writes a message that expects no reply.
-func (c *Conn) send(t protocol.MessageType, payload any) error {
-	return c.codec.WriteMessage(t, "", payload)
-}
-
 // expect registers interest in the reply to id before the request is sent.
 func (c *Conn) expect(id string) (chan protocol.Envelope, error) {
 	ch := make(chan protocol.Envelope, 1)
@@ -378,7 +372,7 @@ func (c *Conn) RequestLease(ctx context.Context, req protocol.LeaseRequest) (pro
 		return resp, fmt.Errorf("lease denied: %s", resp.Reason)
 	}
 	if protocol.UsesUSD(req.Agent, req.Mode) && (resp.USDVersion != protocol.USDVersion || resp.Budget != req.Budget || resp.Agent != req.Agent || (resp.Mode == protocol.ModeProxy) != (req.Mode == protocol.ModeProxy)) {
-		_ = c.ReleaseLease(ctx, resp.LeaseID, "USD enforcement unsupported", false)
+		_ = c.ReleaseLease(ctx, resp.LeaseID, "USD enforcement unsupported")
 		return resp, fmt.Errorf("lender did not confirm the approved USD budget")
 	}
 	return resp, nil
@@ -386,17 +380,14 @@ func (c *Conn) RequestLease(ctx context.Context, req protocol.LeaseRequest) (pro
 
 // ReleaseLease ends a lease early. The lender only replies on failure, so a
 // heartbeat round trip is used as a barrier to collect that failure.
-//
-// With summary set, a session open on the lease gets a model-written summary
-// in its handoff, if the lender allows summaries.
-func (c *Conn) ReleaseLease(ctx context.Context, leaseID, reason string, summary bool) error {
+func (c *Conn) ReleaseLease(ctx context.Context, leaseID, reason string) error {
 	id := newID("rel")
 	ch, err := c.expect(id)
 	if err != nil {
 		return err
 	}
 	defer c.forget(id)
-	if err := c.codec.WriteMessage(protocol.MsgLeaseRelease, id, protocol.LeaseRelease{LeaseID: leaseID, Reason: reason, Summary: summary}); err != nil {
+	if err := c.codec.WriteMessage(protocol.MsgLeaseRelease, id, protocol.LeaseRelease{LeaseID: leaseID, Reason: reason}); err != nil {
 		return err
 	}
 	if err := c.Ping(ctx); err != nil {

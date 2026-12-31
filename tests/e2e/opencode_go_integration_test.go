@@ -100,7 +100,7 @@ func TestOpenCodeGoNativeCaps(t *testing.T) {
 			w := &world{
 				lenderPaths:   sidePaths(filepath.Join(root, "l")),
 				borrowerPaths: sidePaths(borrowerRoot),
-				plat:          &fakePlatform{base: filepath.Join(root, "eph"), approve: true},
+				plat:          &fakePlatform{approve: true},
 			}
 			if err := w.borrowerPaths.EnsureDirs(); err != nil {
 				t.Fatal(err)
@@ -122,10 +122,7 @@ esac
 			cfg.OpenCodeGoEnabled = true
 			oc := adapters.NewOpenCode()
 			oc.Binary = fake
-			reg, err := adapters.NewRegistry(oc)
-			if err != nil {
-				t.Fatal(err)
-			}
+			reg := adapters.NewRegistry(oc)
 			up := &openCodeGoUpstream{t: t, start: time.Now().UTC()}
 			d, err := daemon.StartDaemon(t.Context(), daemon.DaemonOptions{Paths: w.lenderPaths, Config: &cfg,
 				Lender: lender.ServerOptions{Platform: w.plat, Adapters: reg, ProxyTransport: up},

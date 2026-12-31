@@ -86,23 +86,6 @@ const (
 	titlePop  = "\x1b[23;0t"
 )
 
-// sessionTitle builds "[BORROWED: <peer>/<agent>] <dir>" with control
-// characters removed, since the peer name originates from the lender.
-func sessionTitle(peer, agent, dir string) string {
-	return sessionTitleWithTag("", peer, agent, dir)
-}
-
-func sessionTitleWithTag(tag, peer, agent, dir string) string {
-	if agent == "" {
-		agent = "claude"
-	}
-	prefix := ""
-	if tag != "" {
-		prefix = tag + " "
-	}
-	return "\x1b]2;" + stripControls(prefix+"[BORROWED: "+peer+"/"+agent+"] "+dir) + "\x07"
-}
-
 func stripControls(s string) string {
 	return strings.Map(func(r rune) rune {
 		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
