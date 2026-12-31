@@ -23,20 +23,20 @@ func TestPlanRequestBound(t *testing.T) {
 		name, agent, plan, model, body string
 		min, max                       float64
 	}{
-		{"small", "claude", "pro", "claude-opus-4-8", message(`{"type":"text","text":"hi"}`), 0.25, 0.3},
-		{"unknown reply length", "claude", "pro", "claude-opus-4-8", `{}`, 32, 32.1},
-		{"larger plan", "claude", "max", "claude-opus-4-8", `{}`, 6.4, 6.5},
-		{"Fable counts double", "claude", "max", "claude-fable-5", `{}`, 12.8, 12.9},
+		{"small", "claude", "pro", "claude-opus-4-8", message(`{"type":"text","text":"hi"}`), 0.0625, 0.075},
+		{"unknown reply length", "claude", "pro", "claude-opus-4-8", `{}`, 8, 8.025},
+		{"larger plan", "claude", "max", "claude-opus-4-8", `{}`, 1.6, 1.625},
+		{"Fable counts double", "claude", "max", "claude-fable-5", `{}`, 3.2, 3.225},
 		{"ChatGPT Pro", "codex", "pro", "gpt-5.5", `{}`, 6.4, 6.5},
 		{"Codex Fast", "codex", "plus", "gpt-5.5", `{"service_tier":"priority"}`, 80, 80.1},
-		{"200 KB of text", "claude", "pro", "claude-opus-4-8", message(`{"type":"text","text":"` + strings.Repeat("a", 200_000) + `"}`), 6.4, 6.6},
-		{"cached for an hour", "claude", "pro", "claude-opus-4-8", message(`{"type":"text","cache_control":{"type":"ephemeral","ttl":"1h"},"text":"` + strings.Repeat("a", 200_000) + `"}`), 10.2, 10.4},
-		{"image", "claude", "pro", "claude-opus-4-8", message(`{"type":"image","source":{"type":"base64","data":"` + image + `"}}`), 0.5, 0.7},
+		{"200 KB of text", "claude", "pro", "claude-opus-4-8", message(`{"type":"text","text":"` + strings.Repeat("a", 200_000) + `"}`), 1.6, 1.65},
+		{"cached for an hour", "claude", "pro", "claude-opus-4-8", message(`{"type":"text","cache_control":{"type":"ephemeral","ttl":"1h"},"text":"` + strings.Repeat("a", 200_000) + `"}`), 2.55, 2.6},
+		{"image", "claude", "pro", "claude-opus-4-8", message(`{"type":"image","source":{"type":"base64","data":"` + image + `"}}`), 0.125, 0.175},
 		{"image in Codex", "codex", "plus", "gpt-5.5", `{"max_output_tokens":1000,"input":[{"type":"input_image","image_url":"data:image/png;base64,` + image + `"}]}`, 0.5, 0.7},
-		{"text dressed as an image", "claude", "pro", "claude-opus-4-8", message(`{"type":"text","text":"` + image + ` x"}`), 62, 64},
-		{"document by URL", "claude", "pro", "claude-opus-4-8", message(`{"type":"document","source":{"type":"url","url":"https://x"}}`), 62, 64},
-		{"web search", "claude", "pro", "claude-opus-4-8", `{"max_tokens":1000,"tools":[{"type":"web_search_20250305"}]}`, 6.4, 6.6},
-		{"unreadable", "claude", "pro", "claude-opus-4-8", `[]`, 132, 132},
+		{"text dressed as an image", "claude", "pro", "claude-opus-4-8", message(`{"type":"text","text":"` + image + ` x"}`), 15.5, 16},
+		{"document by URL", "claude", "pro", "claude-opus-4-8", message(`{"type":"document","source":{"type":"url","url":"https://x"}}`), 15.5, 16},
+		{"web search", "claude", "pro", "claude-opus-4-8", `{"max_tokens":1000,"tools":[{"type":"web_search_20250305"}]}`, 1.6, 1.65},
+		{"unreadable", "claude", "pro", "claude-opus-4-8", `[]`, 33, 33},
 	} {
 		if got := newPlanRequest(tc.agent, tc.plan, tc.model, []byte(tc.body)).need; got < tc.min || got > tc.max {
 			t.Errorf("%s: %.2f%%, want %g to %g", tc.name, got, tc.min, tc.max)

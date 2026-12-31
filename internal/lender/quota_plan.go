@@ -21,9 +21,9 @@ import (
 // below are estimates on the low side. The fixed stop lines are there because
 // an estimate can be wrong.
 const (
-	// planFiveHourMargin is the smallest five-hour reserve. On the smallest plan
-	// an ordinary request (100k tokens of context, a 32k token reply) can need
-	// 18% of the window by itself.
+	// planFiveHourMargin is the smallest five-hour reserve. On the smallest
+	// Claude plan a large request (100k tokens of context, a 128k token reply)
+	// can need 11% of the window by itself.
 	planFiveHourMargin = 20
 	// planWeeklyStop is the weekly stop line. By planWeeklyShare, the 10% left
 	// is worth half a five-hour window.
@@ -43,9 +43,12 @@ const (
 	// planSettle is how long after a request ends a reading might not include it.
 	planSettle = 10 * time.Second
 
-	// planFiveHourTokens is the smallest plan's five-hour window in tokens of
-	// fresh input on the largest standard model.
-	planFiveHourTokens = 2_000_000
+	// The smallest plan's five-hour window, in tokens of fresh input on the
+	// largest standard model. A Claude Pro window measured in December 2026
+	// held at least 17 million; less than half of that is assumed. Codex plans
+	// have not been measured.
+	planClaudeTokens = 8_000_000
+	planCodexTokens  = 2_000_000
 	// A five-hour window is taken as a fifth of the weekly limit, and as two
 	// fifths of a model's own weekly limit.
 	planWeeklyShare = 1.0 / 5
@@ -68,16 +71,19 @@ type planRequest struct {
 
 // newPlanRequest bounds a request's use from its body.
 func newPlanRequest(agent, plan, model string, body []byte) planRequest {
-	size := 1.0
+	size := float64(planClaudeTokens)
+	if agent == "codex" {
+		size = planCodexTokens
+	}
 	switch strings.ToLower(plan) {
 	case "max", "ultra":
-		size = 5
+		size *= 5
 	case "pro", "prolite":
 		if agent == "codex" { // ChatGPT Pro; Claude Pro is the smallest plan
-			size = 5
+			size *= 5
 		}
 	}
-	r := planRequest{model: model, weight: 100 / (planFiveHourTokens * size)}
+	r := planRequest{model: model, weight: 100 / size}
 	context := int64(planContext)
 	switch proxypolicy.ModelFamily(model) {
 	case "fable":
