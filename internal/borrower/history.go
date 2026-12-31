@@ -72,24 +72,19 @@ type historyDoc struct {
 
 // HistoryBook persists borrower session history atomically with advisory locking.
 type HistoryBook struct {
-	mu       sync.Mutex
-	path     string
-	lockPath string
+	mu   sync.Mutex
+	path string
 }
 
 // NewHistoryBook opens the borrower's session history store inside dataDir.
 func NewHistoryBook(dataDir string) *HistoryBook {
-	p := filepath.Join(dataDir, "borrowed_history.json")
-	return &HistoryBook{
-		path:     p,
-		lockPath: p + ".lock",
-	}
+	return &HistoryBook{path: filepath.Join(dataDir, "borrowed_history.json")}
 }
 
 func (b *HistoryBook) withLock(fn func() error) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	unlock, err := acquireHistoryLock(b.lockPath)
+	unlock, err := config.LockFile(b.path, config.LockWait)
 	if err != nil {
 		return err
 	}
