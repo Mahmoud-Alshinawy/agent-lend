@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -80,47 +81,36 @@ func NotifyUnpaired(ctx context.Context, p config.Peer, opts DialOptions) error 
 }
 
 // ForgetLender deletes a lender record and everything that refers to it: the
-// default-peer setting and the leases borrowed from it.
-func ForgetLender(paths config.Paths, id string) error {
-	store, err := loadPeers(paths.PeersPath())
-	if err != nil {
+// default-peer setting and the leases borrowed from it. Pairing again keeps the
+// ID and changes the token, so a record whose token is not p's is left alone.
+func ForgetLender(paths config.Paths, p config.Peer) error {
+	var target config.Peer
+	found := false
+	if err := config.UpdatePeers(paths.PeersPath(), func(store *config.PeerStore) (bool, error) {
+		target, found = store.GetByID(p.ID)
+		found = found && target.Role == config.RoleLender && target.Token == p.Token
+		if found {
+			store.Remove(p.ID)
+		}
+		return found, nil
+	}); err != nil || !found {
 		return err
 	}
-	target, ok := store.GetByID(id)
-	if !ok || target.Role != config.RoleLender {
-		return nil
-	}
-	store.Remove(id)
-	if err := config.SavePeers(paths.PeersPath(), store); err != nil {
-		return err
-	}
-	if bcfg, err := config.LoadBorrowerConfig(paths.BorrowerConfigPath()); err == nil && strings.EqualFold(bcfg.DefaultPeer, target.Name) {
+	if bcfg, err := config.LoadBorrowerConfig(paths.BorrowerConfigPath()); err == nil && config.SamePeerName(bcfg.DefaultPeer, target.Name) {
 		bcfg.DefaultPeer = ""
 		_ = config.SaveBorrowerConfig(paths.BorrowerConfigPath(), bcfg)
 	}
-	book := NewLeaseBook(paths.DataDir)
-	if leases, err := book.List(); err == nil {
-		for _, l := range leases {
-			if l.PeerID == id {
-				_ = book.Remove(l.LeaseID)
-			}
-		}
-	}
+	_ = NewLeaseBook(paths.DataDir).removeWhere(func(l BorrowedLease) bool { return l.PeerID == p.ID })
 	return nil
 }
 
 // QueueUnpair remembers to tell p that it was removed, for when it could not
 // be reached. FlushUnpairs delivers it.
 func QueueUnpair(paths config.Paths, p config.Peer) error {
-	store, err := loadPeers(paths.PendingUnpairPath())
-	if err != nil {
-		return err
-	}
 	p.AddedAt = time.Now().UTC()
-	if err := store.Upsert(p); err != nil {
-		return err
-	}
-	return config.SavePeers(paths.PendingUnpairPath(), store)
+	return config.UpdatePeers(paths.PendingUnpairPath(), func(store *config.PeerStore) (bool, error) {
+		return true, store.Upsert(p)
+	})
 }
 
 // FlushUnpairs retries queued unpair notices, dropping delivered and expired
@@ -130,27 +120,34 @@ func FlushUnpairs(ctx context.Context, paths config.Paths, opts DialOptions) err
 	if err != nil || len(store.Peers) == 0 {
 		return err
 	}
-	done := map[string]bool{}
+	paired, err := ListLenders(paths.PeersPath())
+	if err != nil {
+		return err
+	}
+	// The value is the token the notice was sent with: another process may
+	// queue the same lender again meanwhile.
+	done := map[string]string{}
 	for _, p := range store.Peers {
-		if time.Since(p.AddedAt) > pendingUnpairTTL || NotifyUnpaired(ctx, p, opts) == nil {
-			done[p.ID] = true
+		// Pairing again keeps the ID, and makes the notice wrong.
+		again := slices.ContainsFunc(paired, func(q config.Peer) bool { return q.ID == p.ID })
+		if again || time.Since(p.AddedAt) > pendingUnpairTTL || NotifyUnpaired(ctx, p, opts) == nil {
+			done[p.ID] = p.Token
 		}
 	}
 	if len(done) == 0 {
 		return nil
 	}
-	// Reload: another process may have queued more meanwhile.
-	if store, err = loadPeers(paths.PendingUnpairPath()); err != nil {
-		return err
-	}
-	for id := range done {
-		store.Remove(id)
-	}
-	if len(store.Peers) == 0 {
-		if err := os.Remove(paths.PendingUnpairPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+	return config.UpdatePeers(paths.PendingUnpairPath(), func(store *config.PeerStore) (bool, error) {
+		store.Peers = slices.DeleteFunc(store.Peers, func(p config.Peer) bool {
+			token, ok := done[p.ID]
+			return ok && token == p.Token
+		})
+		if len(store.Peers) > 0 {
+			return true, nil
 		}
-		return nil
-	}
-	return config.SavePeers(paths.PendingUnpairPath(), store)
+		if err := os.Remove(paths.PendingUnpairPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+		return false, nil
+	})
 }

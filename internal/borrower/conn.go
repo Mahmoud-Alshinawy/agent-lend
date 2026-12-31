@@ -45,6 +45,9 @@ type DialOptions struct {
 	Timeout time.Duration
 	// PreferTailscale tries the Tailscale endpoint before LAN.
 	PreferTailscale bool
+	// Identity, when set, shows the lender this machine's own certificate, so
+	// it can recognise the machine when it pairs again.
+	Identity *tls.Certificate
 	// NetDialer overrides the TCP dialer (tests).
 	NetDialer func(ctx context.Context, network, addr string) (net.Conn, error)
 }
@@ -79,7 +82,11 @@ type Conn struct {
 // short timeout, then Tailscale, unless PreferTailscale reverses the order.
 // Each endpoint must present the pinned SPKI.
 func Dial(ctx context.Context, ep Endpoints, opts DialOptions) (*Conn, error) {
-	tlsCfg, err := trust.NewClientTLSConfig(ep.SPKIPin)
+	var tlsOpts []trust.ClientTLSOption
+	if opts.Identity != nil {
+		tlsOpts = append(tlsOpts, trust.WithClientCertificate(*opts.Identity))
+	}
+	tlsCfg, err := trust.NewClientTLSConfig(ep.SPKIPin, tlsOpts...)
 	if err != nil {
 		return nil, err
 	}

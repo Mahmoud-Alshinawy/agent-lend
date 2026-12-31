@@ -48,12 +48,17 @@ type apiPair struct {
 
 func startAPILender(t *testing.T, h *harness, native platform.Platform) *daemon.Daemon {
 	t.Helper()
+	return startNamedLender(t, h, native, "lender box")
+}
+
+func startNamedLender(t *testing.T, h *harness, native platform.Platform, name string) *daemon.Daemon {
+	t.Helper()
 	if err := h.paths.EnsureDirs(); err != nil {
 		t.Fatal(err)
 	}
 	cfg := config.DefaultLenderConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
-	cfg.DisplayName = "lender box"
+	cfg.DisplayName = name
 	// Claude counts as installed; the lender never runs it.
 	self, err := os.Executable()
 	if err != nil {

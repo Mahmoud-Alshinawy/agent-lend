@@ -88,8 +88,8 @@ func TestPeerStore_CRUDAndPersistence(t *testing.T) {
 	if _, ok := loaded.GetByID("peer-1"); !ok {
 		t.Fatal("GetByID(peer-1) not found")
 	}
-	if _, ok := loaded.GetByName("workstation"); !ok {
-		t.Fatal("GetByName(workstation) case-insensitive match failed")
+	if got, err := FindPeers(loaded.Peers, "workstation"); err != nil || len(got) != 1 {
+		t.Fatal("FindPeers(workstation) case-insensitive match failed")
 	}
 	if _, ok := loaded.GetBySPKI("sha256:0123456789abcdef"); !ok {
 		t.Fatal("GetBySPKI() not found")

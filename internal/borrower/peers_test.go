@@ -1,9 +1,13 @@
 package borrower
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,21 +18,59 @@ func lenderPeer(id, name string) config.Peer {
 	return config.Peer{ID: id, Name: name, Role: config.RoleLender, Token: "tok-" + id, SPKIPin: "sha256:00" + id, AddedAt: time.Now()}
 }
 
-func TestSaveLender_ReplacesSameName(t *testing.T) {
+func TestAddLender_NameBelongsToItsFirstKey(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "peers.json")
 	if err := SaveLender(path, lenderPeer("p1", "Box")); err != nil {
 		t.Fatal(err)
 	}
-	if err := SaveLender(path, lenderPeer("p2", "box")); err != nil {
+	for i, name := range []string{"box", " BOX ", "B\u200box", "Box\u3164", "box (2)", "\u202eBox\x07"} {
+		p := lenderPeer(fmt.Sprint("other", i), config.CleanPeerName(name))
+		saved, _, err := AddLender(path, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := fmt.Sprintf("(%d)", i+2); !strings.HasSuffix(saved.Name, want) {
+			t.Errorf("%q was saved as %q, want %s", name, saved.Name, want)
+		}
+	}
+	first, err := FindLender(path, "box", "")
+	if err != nil || first.ID != "p1" || first.Name != "Box" || first.Token != "tok-p1" {
+		t.Fatalf("box = %+v, %v; want the first lender unchanged", first, err)
+	}
+	if p, err := FindLender(path, "BOX (2)", ""); err != nil || p.ID != "other0" {
+		t.Errorf("box (2) = %+v, %v", p, err)
+	}
+
+	// Pairing again replaces the record of that key and keeps its number.
+	again := lenderPeer("other0", "box")
+	again.ID, again.Token = "new-id", "new-token"
+	saved, old, err := AddLender(path, again)
+	if err != nil || saved.Name != "box (2)" || old != "box (2)" {
+		t.Errorf("paired again as %q (was %q), %v", saved.Name, old, err)
+	}
+	// A friend that pairs back under a new name keeps the one it has.
+	again.Name = "Box"
+	if err := AddLenderFromFriend(path, again, ""); err != nil {
 		t.Fatal(err)
 	}
-	store, err := config.LoadPeers(path)
-	if err != nil {
+	again.Name = "free name"
+	if err := AddLenderFromFriend(path, again, ""); err != nil {
 		t.Fatal(err)
 	}
-	if len(store.Peers) != 1 || store.Peers[0].ID != "p2" {
-		t.Fatalf("peers = %+v, want only p2", store.Peers)
+	lenders, err := ListLenders(path)
+	if err != nil || len(lenders) != 7 {
+		t.Fatalf("%d lenders, %v; want 7", len(lenders), err)
+	}
+	if p, err := FindLenderByID(path, "new-id"); err != nil || p.Name != "box (2)" || p.Token != "new-token" {
+		t.Errorf("record after pairing again = %+v, %v", p, err)
+	}
+
+	// The ID comes from the lender, so it must not reach another record either.
+	thief := lenderPeer("thief", "thief")
+	thief.ID = "p1"
+	if err := SaveLender(path, thief); err == nil {
+		t.Error("a lender with another key replaced p1 by sending its ID")
 	}
 	info, err := os.Stat(path)
 	if err != nil {
@@ -134,5 +176,67 @@ func TestLeaseBook_LatestForAgent(t *testing.T) {
 	}
 	if _, ok, _ := book.LatestForAgent("p1", "opencode"); ok {
 		t.Fatal("expired opencode lease should not be returned")
+	}
+}
+
+// Names an older version saved twice must not be resolved by position.
+func TestFindLender_AmbiguousNameListsChoices(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "peers.json")
+	if err := config.SavePeers(path, &config.PeerStore{Peers: []config.Peer{lenderPeer("p1", "alice"), lenderPeer("p2", "Alice")}}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := FindLender(path, "alice", "")
+	if !errors.Is(err, config.ErrAmbiguousPeer) || !strings.Contains(err.Error(), "p1") || !strings.Contains(err.Error(), "p2") {
+		t.Fatalf("err = %v, want both IDs", err)
+	}
+}
+
+func TestLeaseBook_ConcurrentChangesAreKept(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	future := time.Now().Add(time.Hour)
+	const n = 20
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// A book of its own, as in another process.
+			book := NewLeaseBook(dir)
+			id := fmt.Sprint("lease", i)
+			if err := book.Add(BorrowedLease{LeaseID: id, GrantedAt: time.Now(), ExpiresAt: &future}); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	leases, err := NewLeaseBook(dir).List()
+	if err != nil || len(leases) != n {
+		t.Fatalf("%d leases, %v; want %d", len(leases), err, n)
+	}
+}
+
+func TestForgetLender_LeavesANewerPairing(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	paths := config.Paths{ConfigDir: dir, DataDir: dir}
+	old := lenderPeer("p1", "box")
+	renewed := old
+	renewed.Token = "renewed"
+	if err := SaveLender(paths.PeersPath(), renewed); err != nil {
+		t.Fatal(err)
+	}
+	if err := ForgetLender(paths, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := FindLenderByID(paths.PeersPath(), "p1"); err != nil {
+		t.Errorf("the new pairing was dropped: %v", err)
+	}
+	if err := ForgetLender(paths, renewed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := FindLenderByID(paths.PeersPath(), "p1"); err == nil {
+		t.Error("the lender is still saved")
 	}
 }

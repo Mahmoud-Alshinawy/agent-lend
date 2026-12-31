@@ -133,7 +133,7 @@ func (a *app) joinLender(ctx context.Context, ep borrower.Endpoints, code, alias
 	if myName == "" {
 		myName, _ = os.Hostname()
 	}
-	reverse := reverseInvite(ctx, paths, myName)
+	reverse := reverseInvite(ctx, paths, myName, ep.SPKIPin)
 	if reverse != nil {
 		// Use one name for both directions so the other machine shows this
 		// one as a single friend, not a borrower and a lender with
@@ -143,7 +143,13 @@ func (a *app) joinLender(ctx context.Context, ep borrower.Endpoints, code, alias
 		}
 		myName = reverse.Name
 	}
-	peer, reverseErr, err = borrower.JoinMutual(ctx, ep, code, myName, alias, reverse, a.dialOptions(bcfg))
+	opts := a.dialOptions(bcfg)
+	// Showing a certificate lets the lender recognise this machine when it pairs
+	// again. Pairing works without one, so a broken key file is left to doctor.
+	if cert, _, err := trust.LoadOrGenerateCert(paths.CertPath(), paths.KeyPath(), myName); err == nil {
+		opts.Identity = &cert
+	}
+	peer, reverseErr, err = borrower.JoinMutual(ctx, ep, code, myName, alias, reverse, opts)
 	if err != nil {
 		if reason, ok := strings.CutPrefix(err.Error(), "pairing rejected: "); ok {
 			return config.Peer{}, nil, fmt.Errorf("the lender refused this invite (%s); each invite works once, so ask the lender for a new one", reason)
@@ -153,10 +159,19 @@ func (a *app) joinLender(ctx context.Context, ep borrower.Endpoints, code, alias
 	if reverse == nil {
 		reverseErr = errNotLending
 	}
-	if err := borrower.SaveLender(paths.PeersPath(), peer); err != nil {
+	wanted := peer.Name
+	peer, oldName, err := borrower.AddLender(paths.PeersPath(), peer)
+	if err != nil {
 		return config.Peer{}, nil, err
 	}
+	if !config.SamePeerName(wanted, peer.Name) {
+		fmt.Fprintf(a.err, "Another device you paired with is already called %s, so this one is saved as %s.\n", wanted, peer.Name)
+	}
 	changed := false
+	if oldName != "" && bcfg.DefaultPeer != peer.Name && config.SamePeerName(bcfg.DefaultPeer, oldName) {
+		bcfg.DefaultPeer = peer.Name
+		changed = true
+	}
 	if bcfg.DisplayName == "" && myName != "" {
 		bcfg.DisplayName = myName
 		changed = true
@@ -183,10 +198,10 @@ var errNotLending = errors.New("agent-lend is not running as a lender on this de
 // reverseInvite asks this machine's running lender daemon for a fresh
 // invite to hand the lender being joined. It returns nil when this machine
 // does not lend (no daemon, or no address a friend could dial).
-func reverseInvite(ctx context.Context, paths config.Paths, myName string) *protocol.ReverseInvite {
+func reverseInvite(ctx context.Context, paths config.Paths, myName, lenderSPKI string) *protocol.ReverseInvite {
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	resp, err := daemon.Call(cctx, paths, daemon.ControlRequest{Op: daemon.OpPairReverse})
+	resp, err := daemon.Call(cctx, paths, daemon.ControlRequest{Op: daemon.OpPairReverse, PeerSPKI: lenderSPKI})
 	if err != nil || resp.Pair == nil || (resp.Pair.LAN == "" && resp.Pair.Tailscale == "") {
 		return nil
 	}

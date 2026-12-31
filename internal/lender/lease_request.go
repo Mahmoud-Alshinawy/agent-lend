@@ -248,7 +248,11 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 
 	// Re-check peer revocation and connection liveness after any blocking popup
 	// so a concurrent RevokePeer cannot miss a newly created lease.
-	if livePeer, ok := pc.daemon.lookupLivePeer(pc.peer.ID); !ok || livePeer.Revoked || pc.isClosed() {
+	livePeer, peerOK = pc.daemon.lookupLivePeer(pc.peer.ID)
+	if autoApprovedByPolicy && (livePeer.AutoApprove == nil || !livePeer.AutoApprove.Enabled) {
+		peerOK = false // untrusted while the request was being checked
+	}
+	if !peerOK || livePeer.Revoked || pc.isClosed() {
 		_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
 			RequestID: req.RequestID,
 			Approved:  false,

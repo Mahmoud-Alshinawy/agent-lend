@@ -63,6 +63,9 @@ type ControlRequest struct {
 	LeaseID string `json:"lease_id,omitempty"`
 	PeerID  string `json:"peer_id,omitempty"`
 	Reason  string `json:"reason,omitempty"`
+	// PeerSPKI is OpPairReverse's optional argument: the pinned key of the
+	// lender that will get the invite.
+	PeerSPKI string `json:"peer_spki,omitempty"`
 	// ApprovalID and Approved are OpDecideApproval's arguments.
 	ApprovalID string `json:"approval_id,omitempty"`
 	Approved   bool   `json:"approved,omitempty"`

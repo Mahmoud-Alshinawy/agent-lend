@@ -81,6 +81,7 @@ type PairingManager struct {
 	// activeCode so it never cancels an invite the user already sent.
 	reverseCode    string
 	reverseExpires time.Time
+	reverseSPKI    string // the only machine reverseCode was sent to, if known
 
 	limiters map[string]*ipLimiterEntry
 }
@@ -127,6 +128,13 @@ const ReversePairingTTL = time.Minute
 // GenerateReverse creates a single-use reverse code (see reverseCode) that
 // expires after ReversePairingTTL. It leaves the active invite code alone.
 func (m *PairingManager) GenerateReverse() (code string, expiresAt time.Time, err error) {
+	return m.GenerateReverseFor("")
+}
+
+// GenerateReverseFor is GenerateReverse for a code that is only sent to the
+// machine with key spki, over a connection pinned to it. VerifyPeer reports
+// that key when the code is redeemed.
+func (m *PairingManager) GenerateReverseFor(spki string) (code string, expiresAt time.Time, err error) {
 	raw, err := generateCrockfordCode(pairingCodeLength)
 	if err != nil {
 		return "", time.Time{}, err
@@ -135,7 +143,7 @@ func (m *PairingManager) GenerateReverse() (code string, expiresAt time.Time, er
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	m.reverseCode = raw
+	m.reverseCode, m.reverseSPKI = raw, spki
 	m.reverseExpires = m.now().Add(ReversePairingTTL)
 	return raw[:4] + "-" + raw[4:], m.reverseExpires, nil
 }
@@ -151,6 +159,13 @@ func (m *PairingManager) Revoke() {
 // Enforces per-IP rate limiting (golang.org/x/time/rate), expiry, constant-time match,
 // single-use consumption on success, and global burn after maxAttempts failed attempts.
 func (m *PairingManager) Verify(remoteIP, candidate string) error {
+	_, err := m.VerifyPeer(remoteIP, candidate)
+	return err
+}
+
+// VerifyPeer is Verify that also returns the key given to GenerateReverseFor
+// when candidate is that reverse code.
+func (m *PairingManager) VerifyPeer(remoteIP, candidate string) (spki string, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -158,7 +173,7 @@ func (m *PairingManager) Verify(remoteIP, candidate string) error {
 	ip := normalizeIP(remoteIP)
 	limiter := m.getLimiterLocked(ip, now)
 	if !limiter.AllowN(now, 1) {
-		return ErrRateLimited
+		return "", ErrRateLimited
 	}
 
 	reverseLive := m.reverseCode != "" && now.Before(m.reverseExpires)
@@ -168,29 +183,29 @@ func (m *PairingManager) Verify(remoteIP, candidate string) error {
 	primaryLive := m.activeCode != "" && now.Before(m.expiresAt)
 	if !primaryLive && !reverseLive {
 		if m.activeCode == "" {
-			return ErrNoActivePairingCode
+			return "", ErrNoActivePairingCode
 		}
 		m.clearActiveLocked()
-		return ErrPairingCodeExpired
+		return "", ErrPairingCodeExpired
 	}
 
 	norm := normalizePairingCode(candidate)
 	if reverseLive && codesEqual(norm, m.reverseCode) {
 		m.reverseCode, m.reverseExpires = "", time.Time{}
-		return nil
+		return m.reverseSPKI, nil
 	}
 	if primaryLive && codesEqual(norm, m.activeCode) {
 		m.clearActiveLocked()
-		return nil
+		return "", nil
 	}
 
 	m.failedTotal++
 	if m.failedTotal >= m.maxAttempts {
 		m.clearActiveLocked()
 		m.reverseCode, m.reverseExpires = "", time.Time{}
-		return ErrPairingCodeBurned
+		return "", ErrPairingCodeBurned
 	}
-	return ErrPairingCodeInvalid
+	return "", ErrPairingCodeInvalid
 }
 
 func codesEqual(candidate, code string) bool {

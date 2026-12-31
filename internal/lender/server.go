@@ -331,8 +331,9 @@ func (d *Server) GeneratePairingCode() (string, time.Time, error) {
 
 // GenerateReversePairingCode generates a short-lived code for a lender this
 // machine is joining to pair back with, without replacing the active invite.
-func (d *Server) GenerateReversePairingCode() (string, time.Time, error) {
-	return d.pairing.GenerateReverse()
+// lenderSPKI is that lender's pinned key.
+func (d *Server) GenerateReversePairingCode(lenderSPKI string) (string, time.Time, error) {
+	return d.pairing.GenerateReverseFor(lenderSPKI)
 }
 
 // RevokeLease permanently revokes leaseID, cutting its running requests and
@@ -653,6 +654,10 @@ func (d *Server) verifyPeerToken(req protocol.AuthRequest) (config.Peer, bool) {
 	return config.Peer{}, false
 }
 
+// addPairedPeer saves a borrower that redeemed an invite. spki is a key it
+// proved to hold, never one it only claims: a borrower record with the same key
+// is updated in place, keeping its ID, name and auto-approve rule, and its old
+// token stops working. Any other machine gets its own record and a free name.
 func (d *Server) addPairedPeer(name, spki string, endpoints protocol.EndpointInfo) (peer config.Peer, plaintextToken string, err error) {
 	token, hash, err := trust.GenerateToken()
 	if err != nil {
@@ -662,7 +667,7 @@ func (d *Server) addPairedPeer(name, spki string, endpoints protocol.EndpointInf
 	if err != nil {
 		return config.Peer{}, "", err
 	}
-	cleanName := strings.TrimSpace(name)
+	cleanName := config.CleanPeerName(name)
 	if cleanName == "" {
 		cleanName = id
 	}
@@ -679,48 +684,79 @@ func (d *Server) addPairedPeer(name, spki string, endpoints protocol.EndpointInf
 		AddedAt:   time.Now().UTC(),
 	}
 
-	if err := d.upsertPeer(func(*config.PeerStore) (config.Peer, bool) { return p, true }); err != nil {
+	if err := d.upsertPeer(func(fresh *config.PeerStore) (config.Peer, bool) {
+		for _, old := range fresh.Peers {
+			if old.Revoked || !old.SameMachine(p) {
+				continue
+			}
+			p.Name = old.Name
+			if old.Role == config.RoleBorrower {
+				p.ID, p.AddedAt, p.LastSeenAt, p.AutoApprove = old.ID, old.AddedAt, old.LastSeenAt, old.AutoApprove
+				break
+			}
+		}
+		p.Name = fresh.DistinctName(p.Name, p.SameMachine)
+		return p, true
+	}); err != nil {
 		return config.Peer{}, "", err
 	}
 	return p, token, nil
 }
 
-func (d *Server) touchPeerLastSeen(peerID string) {
+// lastSeenStep is how stale last_seen_at may get. It is shown to the minute, and
+// writing it on every connection would rewrite peers.json as often as a friend
+// cares to reconnect.
+const lastSeenStep = time.Minute
+
+// touchPeerLastSeen records that peer just logged in. spki is the key it showed,
+// if any; it is saved for records made before borrowers showed one.
+func (d *Server) touchPeerLastSeen(peer config.Peer, spki string) {
+	if time.Since(peer.LastSeenAt).Abs() < lastSeenStep && (spki == "" || peer.SPKIPin != "") {
+		return
+	}
+	peerID := peer.ID
 	_ = d.upsertPeer(func(fresh *config.PeerStore) (config.Peer, bool) {
 		p, ok := fresh.GetByID(peerID)
 		if !ok || p.Revoked {
 			return config.Peer{}, false
 		}
 		p.LastSeenAt = time.Now().UTC()
+		if p.SPKIPin == "" {
+			p.SPKIPin = spki
+		}
 		return p, true
 	})
 }
 
-// upsertPeer reloads peers.json, upserts the peer chosen by pick into that
-// fresh copy, saves it and adopts it as d.peers. Reloading first keeps
-// entries other processes wrote meanwhile, such as lenders added by
-// `agent-lend join` on a machine that both lends and borrows.
+// upsertPeer saves the peer chosen by pick; see updatePeers.
 func (d *Server) upsertPeer(pick func(fresh *config.PeerStore) (config.Peer, bool)) error {
+	return d.updatePeers(func(fresh *config.PeerStore) (bool, error) {
+		p, ok := pick(fresh)
+		if !ok {
+			return false, nil
+		}
+		return true, fresh.Upsert(p)
+	})
+}
+
+// updatePeers changes peers.json with config.UpdatePeers and adopts the saved
+// result as d.peers. The CLI writes the same file, for example when it joins a
+// lender or changes an auto-approve rule.
+func (d *Server) updatePeers(change func(fresh *config.PeerStore) (bool, error)) error {
 	d.peersMu.Lock()
 	defer d.peersMu.Unlock()
-	fresh, err := config.LoadPeers(d.paths.PeersPath())
-	if errors.Is(err, os.ErrNotExist) {
-		fresh = config.NewPeerStore()
-	} else if err != nil {
-		return fmt.Errorf("reload peers: %w", err)
+	var saved *config.PeerStore
+	err := config.UpdatePeers(d.paths.PeersPath(), func(fresh *config.PeerStore) (bool, error) {
+		changed, err := change(fresh)
+		if changed {
+			saved = fresh
+		}
+		return changed, err
+	})
+	if err == nil && saved != nil {
+		d.peers = saved
 	}
-	p, ok := pick(fresh)
-	if !ok {
-		return nil
-	}
-	if err := fresh.Upsert(p); err != nil {
-		return err
-	}
-	if err := config.SavePeers(d.paths.PeersPath(), fresh); err != nil {
-		return err
-	}
-	d.peers = fresh
-	return nil
+	return err
 }
 
 func randomID(prefix string) (string, error) {

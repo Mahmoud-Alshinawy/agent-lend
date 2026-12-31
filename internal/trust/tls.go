@@ -30,7 +30,9 @@ func WithClientSPKIVerifier(fn func(spki string) error) ServerTLSOption {
 	}
 }
 
-// NewServerTLSConfig builds a TLS 1.3-only server configuration using cert.
+// NewServerTLSConfig builds a TLS 1.3-only server configuration using cert. It
+// asks clients for a certificate but does not require one: older versions send
+// none. See ClientSPKI.
 func NewServerTLSConfig(cert tls.Certificate, opts ...ServerTLSOption) *tls.Config {
 	cfg := &tls.Config{
 		MinVersion:             tls.VersionTLS13,
@@ -38,6 +40,7 @@ func NewServerTLSConfig(cert tls.Certificate, opts ...ServerTLSOption) *tls.Conf
 		SessionTicketsDisabled: true,
 		Certificates:           []tls.Certificate{cert},
 		NextProtos:             []string{ALPNProtocol},
+		ClientAuth:             tls.RequestClientCert,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -89,6 +92,16 @@ func NewClientTLSConfig(expectedSPKI string, opts ...ClientTLSOption) (*tls.Conf
 		}
 	}
 	return cfg, nil
+}
+
+// ClientSPKI returns the fingerprint of the key a client proved to hold in the
+// TLS handshake, or "" if it showed no certificate.
+func ClientSPKI(cs tls.ConnectionState) string {
+	spki, err := spkiFromConnectionState(cs)
+	if err != nil {
+		return ""
+	}
+	return spki
 }
 
 func spkiFromConnectionState(cs tls.ConnectionState) (string, error) {

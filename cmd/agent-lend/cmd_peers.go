@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -44,7 +45,7 @@ func printPeersHelp(a *app) {
 
 Subcommands:
   list                  Show all paired lenders and borrowers (default)
-  remove [name]         Unpair a lender or revoke a borrower (aliases: unpair, kick)
+  remove [name|id]      Unpair a friend both ways, or one entry by ID (aliases: unpair, kick)
   trust [name]          Auto-approve lease requests from a trusted borrower
   untrust [name]        Require popup approval again for a borrower`)
 }
@@ -165,57 +166,48 @@ func cmdPeersRemove(ctx context.Context, a *app, args []string) error {
 		return errors.New("no paired peers to remove")
 	}
 
-	var target config.Peer
+	// A name means the friend, so every record of that machine goes. An ID or a
+	// menu entry means one direction.
+	var targets []config.Peer
 	if len(pos) == 1 {
-		var matches []config.Peer
-		for _, p := range active {
-			if p.ID == pos[0] {
-				matches = []config.Peer{p}
-				break
-			}
-			if strings.EqualFold(p.Name, pos[0]) {
-				matches = append(matches, p)
-			}
+		if targets, err = config.FindPeers(active, pos[0]); err != nil {
+			return err
 		}
-		switch len(matches) {
-		case 0:
+		if len(targets) == 0 {
 			return fmt.Errorf("no paired peer named %q", pos[0])
-		case 1:
-			target = matches[0]
-		default:
-			opts := make([]string, len(matches))
-			for i, p := range matches {
-				opts[i] = fmt.Sprintf("[%s] %s (%s)", p.Role, sanitizeMenuText(p.Name), p.ID)
+		}
+		if first := targets[0]; first.ID != pos[0] {
+			for _, p := range active {
+				if p.SameMachine(first) && !slices.ContainsFunc(targets, func(t config.Peer) bool { return t.ID == p.ID }) {
+					targets = append(targets, p)
+				}
 			}
-			idx, err := a.pick("Multiple peers match "+sanitizeMenuText(pos[0])+":", "Pick a peer to remove", opts, -1)
-			if err != nil {
-				return err
-			}
-			target = matches[idx]
 		}
 	} else {
 		opts := make([]string, len(active))
 		for i, p := range active {
-			opts[i] = fmt.Sprintf("[%s] %s", p.Role, sanitizeMenuText(p.Name))
+			opts[i] = fmt.Sprintf("[%s] %s", p.Role, peerLabel(p, active))
 		}
 		idx, err := a.pick("Paired peers:", "Pick a peer to remove", opts, -1)
 		if err != nil {
 			return err
 		}
-		target = active[idx]
+		targets = active[idx : idx+1]
 	}
 
 	bcfg, err := loadBorrower(paths)
 	if err != nil {
 		return err
 	}
-	notified, err := removePeer(ctx, paths, target, *reason, a.dialOptions(bcfg))
-	if err != nil {
-		return err
-	}
-	if target.Role == config.RoleBorrower {
-		fmt.Fprintf(a.out, "Removed borrower %s (access revoked).\n", sanitizeMenuText(target.Name))
-	} else {
+	for _, target := range targets {
+		notified, err := removePeer(ctx, paths, target, *reason, a.dialOptions(bcfg))
+		if err != nil {
+			return err
+		}
+		if target.Role == config.RoleBorrower {
+			fmt.Fprintf(a.out, "Removed borrower %s (access revoked).\n", sanitizeMenuText(target.Name))
+			continue
+		}
 		fmt.Fprintf(a.out, "Unpaired lender %s.\n", sanitizeMenuText(target.Name))
 		if !notified {
 			fmt.Fprintln(a.out, "It could not be told yet; agent-lend will keep trying while the lender service runs here.")
@@ -238,14 +230,15 @@ func removePeer(ctx context.Context, paths config.Paths, target config.Peer, rea
 		if err := revokeBorrower(ctx, paths, target, reason); err != nil {
 			return false, err
 		}
-		fresh, err := loadPeersOrEmpty(paths.PeersPath())
-		if err != nil {
-			return false, err
-		}
-		fresh.Remove(target.ID)
-		return false, config.SavePeers(paths.PeersPath(), fresh)
+		return false, config.UpdatePeers(paths.PeersPath(), func(store *config.PeerStore) (bool, error) {
+			return store.Remove(target.ID), nil
+		})
 	}
-	if err := borrower.ForgetLender(paths, target.ID); err != nil {
+	// It may have paired again, with a new token, since the caller read it.
+	if cur, err := borrower.FindLenderByID(paths.PeersPath(), target.ID); err == nil {
+		target = cur
+	}
+	if err := borrower.ForgetLender(paths, target); err != nil {
 		return false, err
 	}
 	nctx, cancel := context.WithTimeout(ctx, removeNotifyTimeout)
@@ -308,23 +301,20 @@ func cmdPeersTrust(a *app, args []string) error {
 
 	var target config.Peer
 	if len(pos) == 1 {
-		found := false
-		for _, p := range borrowers {
-			if strings.EqualFold(p.Name, pos[0]) || p.ID == pos[0] {
-				target = p
-				found = true
-				break
-			}
+		found, err := config.FindPeers(borrowers, pos[0])
+		if err != nil {
+			return err
 		}
-		if !found {
+		if len(found) == 0 {
 			return fmt.Errorf("no paired borrower named %q", pos[0])
 		}
+		target = found[0]
 	} else if len(borrowers) == 1 {
 		target = borrowers[0]
 	} else {
 		opts := make([]string, len(borrowers))
 		for i, p := range borrowers {
-			opts[i] = fmt.Sprintf("%s (%s)", p.Name, formatAutoApprove(p.AutoApprove))
+			opts[i] = fmt.Sprintf("%s (%s)", peerLabel(p, borrowers), formatAutoApprove(p.AutoApprove))
 		}
 		idx, err := a.pick("Paired borrowers:", "Pick a borrower to trust", opts, 0)
 		if err != nil {
@@ -380,20 +370,8 @@ func cmdPeersTrust(a *app, args []string) error {
 		return usageError{err.Error()}
 	}
 
-	// Reload peers.json right before saving so interactive wait doesn't overwrite concurrent changes.
-	fresh, err := loadPeersOrEmpty(paths.PeersPath())
+	cur, err := setAutoApprove(paths, target.ID, policy)
 	if err != nil {
-		return err
-	}
-	cur, ok := fresh.GetByID(target.ID)
-	if !ok || cur.Revoked {
-		return fmt.Errorf("borrower %q is no longer active", target.Name)
-	}
-	cur.AutoApprove = policy
-	if err := fresh.Upsert(cur); err != nil {
-		return err
-	}
-	if err := config.SavePeers(paths.PeersPath(), fresh); err != nil {
 		return err
 	}
 	fmt.Fprintf(a.out, "Trusted %s: %s (active immediately).\n", sanitizeMenuText(cur.Name), formatAutoApprove(policy))
@@ -416,9 +394,13 @@ func cmdPeersUntrust(a *app, args []string) error {
 	if err != nil {
 		return err
 	}
-	var trusted []config.Peer
+	var borrowers, trusted []config.Peer
 	for _, p := range store.Peers {
-		if p.Role == config.RoleBorrower && !p.Revoked && p.AutoApprove != nil && p.AutoApprove.Enabled {
+		if p.Role != config.RoleBorrower || p.Revoked {
+			continue
+		}
+		borrowers = append(borrowers, p)
+		if p.AutoApprove != nil && p.AutoApprove.Enabled {
 			trusted = append(trusted, p)
 		}
 	}
@@ -428,15 +410,17 @@ func cmdPeersUntrust(a *app, args []string) error {
 
 	var target config.Peer
 	if len(pos) == 1 {
-		found := false
-		for _, p := range trusted {
-			if strings.EqualFold(p.Name, pos[0]) || p.ID == pos[0] {
-				target = p
-				found = true
-				break
-			}
+		// Look among all borrowers: a name that also fits an untrusted one is
+		// still ambiguous.
+		found, err := config.FindPeers(borrowers, pos[0])
+		if err != nil {
+			return err
 		}
-		if !found {
+		if len(found) == 0 {
+			return fmt.Errorf("no paired borrower named %q", pos[0])
+		}
+		target = found[0]
+		if target.AutoApprove == nil || !target.AutoApprove.Enabled {
 			return fmt.Errorf("borrower %q does not have auto-approve enabled", pos[0])
 		}
 	} else if len(trusted) == 1 {
@@ -444,7 +428,7 @@ func cmdPeersUntrust(a *app, args []string) error {
 	} else {
 		opts := make([]string, len(trusted))
 		for i, p := range trusted {
-			opts[i] = fmt.Sprintf("%s (%s)", p.Name, formatAutoApprove(p.AutoApprove))
+			opts[i] = fmt.Sprintf("%s (%s)", peerLabel(p, borrowers), formatAutoApprove(p.AutoApprove))
 		}
 		idx, err := a.pick("Trusted borrowers:", "Pick a borrower to untrust", opts, -1)
 		if err != nil {
@@ -453,21 +437,38 @@ func cmdPeersUntrust(a *app, args []string) error {
 		target = trusted[idx]
 	}
 
-	fresh, err := loadPeersOrEmpty(paths.PeersPath())
+	cur, err := setAutoApprove(paths, target.ID, nil)
 	if err != nil {
-		return err
-	}
-	cur, ok := fresh.GetByID(target.ID)
-	if !ok || cur.Revoked {
-		return fmt.Errorf("borrower %q is no longer active", target.Name)
-	}
-	cur.AutoApprove = nil
-	if err := fresh.Upsert(cur); err != nil {
-		return err
-	}
-	if err := config.SavePeers(paths.PeersPath(), fresh); err != nil {
 		return err
 	}
 	fmt.Fprintf(a.out, "Disabled auto-approve for %s (popup approval required).\n", sanitizeMenuText(cur.Name))
 	return nil
+}
+
+// peerLabel is a peer's name for a menu, with its ID when another peer in
+// the same role reads the same. Older versions saved such names.
+func peerLabel(p config.Peer, among []config.Peer) string {
+	name := sanitizeMenuText(p.Name)
+	for _, q := range among {
+		if q.ID != p.ID && q.Role == p.Role && config.SamePeerName(q.Name, p.Name) {
+			return fmt.Sprintf("%s [%s]", name, p.ID)
+		}
+	}
+	return name
+}
+
+// setAutoApprove saves a borrower's auto-approve rule (nil means ask every
+// time). The daemon rereads peers.json for each request, so it applies at once.
+func setAutoApprove(paths config.Paths, id string, policy *config.AutoApprovePolicy) (config.Peer, error) {
+	var cur config.Peer
+	err := config.UpdatePeers(paths.PeersPath(), func(store *config.PeerStore) (bool, error) {
+		var ok bool
+		cur, ok = store.GetByID(id)
+		if !ok || cur.Revoked || cur.Role != config.RoleBorrower {
+			return false, fmt.Errorf("no active paired borrower with ID %q", id)
+		}
+		cur.AutoApprove = policy
+		return true, store.Upsert(cur)
+	})
+	return cur, err
 }

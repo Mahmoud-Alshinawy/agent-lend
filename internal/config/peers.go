@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"strings"
 	"time"
 )
@@ -207,8 +208,43 @@ func LoadPeers(path string) (*PeerStore, error) {
 	return store, nil
 }
 
-// SavePeers validates and atomically writes peers.json with 0600 permissions.
+// UpdatePeers is the only way to change a peers file that others may use: it
+// locks the file against every other process, loads it (a missing file is an
+// empty store), runs change and saves the result if change reports true.
+//
+// Do not call UpdatePeers for the same path, or anything slow, inside change.
+func UpdatePeers(path string, change func(*PeerStore) (changed bool, err error)) error {
+	unlock, err := LockFile(path, LockWait)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	store, err := LoadPeers(path)
+	if errors.Is(err, os.ErrNotExist) {
+		store = NewPeerStore()
+	} else if err != nil {
+		return err
+	}
+	changed, err := change(store)
+	if err != nil || !changed {
+		return err
+	}
+	return writePeers(path, store)
+}
+
+// SavePeers replaces the whole file, dropping what others wrote since store
+// was loaded. Use UpdatePeers to change an existing file.
 func SavePeers(path string, store *PeerStore) error {
+	unlock, err := LockFile(path, LockWait)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return writePeers(path, store)
+}
+
+// writePeers validates and atomically writes peers.json with 0600 permissions.
+func writePeers(path string, store *PeerStore) error {
 	if store == nil {
 		return errors.New("peer store must not be nil")
 	}
@@ -232,16 +268,6 @@ func SavePeers(path string, store *PeerStore) error {
 func (s *PeerStore) GetByID(id string) (Peer, bool) {
 	for _, p := range s.Peers {
 		if p.ID == id {
-			return p, true
-		}
-	}
-	return Peer{}, false
-}
-
-// GetByName finds a peer by case-insensitive Name.
-func (s *PeerStore) GetByName(name string) (Peer, bool) {
-	for _, p := range s.Peers {
-		if strings.EqualFold(p.Name, name) {
 			return p, true
 		}
 	}

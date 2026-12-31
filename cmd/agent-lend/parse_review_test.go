@@ -67,7 +67,7 @@ func TestConfigSet_ValidatesReservePctBounds(t *testing.T) {
 	}
 }
 
-func TestPeersRemove_DisambiguatesDuplicateNamesAcrossRoles(t *testing.T) {
+func TestPeersRemove_AmbiguousNameListsChoices(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
 	store := config.NewPeerStore()
@@ -77,21 +77,22 @@ func TestPeersRemove_DisambiguatesDuplicateNamesAcrossRoles(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Pick option 2 (the lender) when both roles share the name "laptop".
-	if code := h.run(t, "2\n", "peers", "remove", "laptop"); code != exitOK {
-		t.Fatalf("peers remove exit = %d, stderr:\n%s", code, h.stderr.String())
+	if code := h.run(t, "2\n", "peers", "remove", "laptop"); code == exitOK {
+		t.Fatal("peers remove acted on an ambiguous name")
 	}
-	if !strings.Contains(h.stderr.String(), "Multiple peers match laptop") {
-		t.Fatalf("expected disambiguation prompt, stderr:\n%s", h.stderr.String())
+	for _, want := range []string{"more than one", "peer-borrower-1", "peer-lender-1"} {
+		if !strings.Contains(h.stderr.String(), want) {
+			t.Fatalf("stderr has no %q:\n%s", want, h.stderr.String())
+		}
+	}
+	if code := h.run(t, "", "peers", "remove", "peer-lender-1"); code != exitOK {
+		t.Fatalf("remove by ID exit = %d, stderr:\n%s", code, h.stderr.String())
 	}
 	after, err := config.LoadPeers(h.paths.PeersPath())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := after.GetByID("peer-lender-1"); ok {
-		t.Fatal("expected peer-lender-1 to be removed")
-	}
-	if p, ok := after.GetByID("peer-borrower-1"); !ok || p.Revoked {
-		t.Fatalf("expected peer-borrower-1 to remain active, got %+v ok=%v", p, ok)
+	if len(after.Peers) != 1 || after.Peers[0].ID != "peer-borrower-1" || after.Peers[0].Revoked {
+		t.Fatalf("peers left = %+v, want only peer-borrower-1", after.Peers)
 	}
 }

@@ -2,6 +2,7 @@ package lender
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"time"
 
@@ -66,9 +67,17 @@ func (d *Server) requestPeerSync() {
 	}
 }
 
+// identity is the certificate this machine shows lenders when it borrows.
+func (d *Server) identity() *tls.Certificate {
+	if len(d.tlsConfig.Certificates) == 0 {
+		return nil
+	}
+	return &d.tlsConfig.Certificates[0]
+}
+
 // SyncPeers runs one pass of StartPeerSync.
 func (d *Server) SyncPeers(ctx context.Context) {
-	opts := borrower.DialOptions{Timeout: peerSyncDialTimeout}
+	opts := borrower.DialOptions{Timeout: peerSyncDialTimeout, Identity: d.identity()}
 	if err := borrower.FlushUnpairs(ctx, d.paths, opts); err != nil {
 		d.logf("sending unpair notices failed: %v", err)
 	}
@@ -93,7 +102,7 @@ func (d *Server) SyncPeers(ctx context.Context) {
 
 func (d *Server) forgetLender(p config.Peer) {
 	d.peersMu.Lock()
-	err := borrower.ForgetLender(d.paths, p.ID)
+	err := borrower.ForgetLender(d.paths, p)
 	if fresh, lerr := config.LoadPeers(d.paths.PeersPath()); lerr == nil {
 		d.peers = fresh
 	}
@@ -108,18 +117,9 @@ func (d *Server) forgetLender(p config.Peer) {
 
 // removeBorrower deletes an already revoked borrower record.
 func (d *Server) removeBorrower(id string) error {
-	d.peersMu.Lock()
-	defer d.peersMu.Unlock()
-	fresh, err := config.LoadPeers(d.paths.PeersPath())
-	if err != nil {
-		return err
-	}
-	fresh.Remove(id)
-	if err := config.SavePeers(d.paths.PeersPath(), fresh); err != nil {
-		return err
-	}
-	d.peers = fresh
-	return nil
+	return d.updatePeers(func(fresh *config.PeerStore) (bool, error) {
+		return fresh.Remove(id), nil
+	})
 }
 
 // handleUnpair drops the borrower that sent it. Only that borrower's own
@@ -152,7 +152,7 @@ func (pc *peerConn) handlePairReverse(env protocol.Envelope) {
 	case !pc.daemon.pairBackMu.TryLock():
 		resp.Error = "already pairing; try again in a moment"
 	default:
-		err := pc.daemon.pairBack(inv)
+		err := pc.daemon.pairBack(inv, pc.peer.ID)
 		pc.daemon.pairBackMu.Unlock()
 		resp.Paired = err == nil
 		if err != nil {

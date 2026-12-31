@@ -159,7 +159,7 @@ func (d *Daemon) handleControl(ctx context.Context, req ControlRequest) ControlR
 		}
 		return ControlResponse{}
 	case OpPair, OpPairReverse:
-		info, err := d.pairInfo(ctx, req.Op == OpPairReverse)
+		info, err := d.pairInfo(ctx, req.Op == OpPairReverse, req.PeerSPKI)
 		if err != nil {
 			return ControlResponse{Error: err.Error()}
 		}
@@ -196,10 +196,10 @@ func (d *Daemon) handleControl(ctx context.Context, req ControlRequest) ControlR
 	return ControlResponse{Error: fmt.Sprintf("unknown operation %q", req.Op)}
 }
 
-func (d *Daemon) pairInfo(ctx context.Context, reverse bool) (PairInfo, error) {
+func (d *Daemon) pairInfo(ctx context.Context, reverse bool, lenderSPKI string) (PairInfo, error) {
 	generate := d.GeneratePairingCode
 	if reverse {
-		generate = d.GenerateReversePairingCode
+		generate = func() (string, time.Time, error) { return d.GenerateReversePairingCode(lenderSPKI) }
 	}
 	code, expires, err := generate()
 	if err != nil {

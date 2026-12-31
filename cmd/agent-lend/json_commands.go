@@ -337,9 +337,9 @@ func apiPeersProbe(ctx context.Context, a *app, args []string) error {
 		}()
 	}
 	wg.Wait()
-	for _, r := range results {
+	for i, r := range results {
 		if r.Removed {
-			if err := borrower.ForgetLender(paths, r.PeerID); err != nil {
+			if err := borrower.ForgetLender(paths, lenders[i]); err != nil {
 				return err
 			}
 		}
@@ -506,7 +506,7 @@ func apiPeerPairBack(ctx context.Context, a *app, args []string) error {
 	if myName == "" {
 		myName, _ = os.Hostname()
 	}
-	inv := reverseInvite(ctx, paths, myName)
+	inv := reverseInvite(ctx, paths, myName, peer.SPKIPin)
 	if inv == nil {
 		return writeJSON(a.out, pairResult(peer, errNotLending))
 	}
@@ -549,19 +549,8 @@ func apiPeerTrust(a *app, args []string) error {
 			return usageError{err.Error()}
 		}
 	}
-	store, err := loadPeersOrEmpty(paths.PeersPath())
+	cur, err := setAutoApprove(paths, *id, policy)
 	if err != nil {
-		return err
-	}
-	cur, ok := store.GetByID(*id)
-	if !ok || cur.Revoked || cur.Role != config.RoleBorrower {
-		return fmt.Errorf("no active paired borrower with ID %q", *id)
-	}
-	cur.AutoApprove = policy
-	if err := store.Upsert(cur); err != nil {
-		return err
-	}
-	if err := config.SavePeers(paths.PeersPath(), store); err != nil {
 		return err
 	}
 	return writeJSON(a.out, map[string]any{"peer": sanitizePeer(cur)})

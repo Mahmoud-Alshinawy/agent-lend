@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -57,9 +58,9 @@ func JoinMutual(ctx context.Context, ep Endpoints, code, myName, alias string, r
 	if err != nil {
 		return config.Peer{}, nil, err
 	}
-	name := strings.TrimSpace(stripControls(alias))
+	name := config.CleanPeerName(stripControls(alias))
 	if name == "" {
-		name = strings.TrimSpace(stripControls(resp.PeerName))
+		name = config.CleanPeerName(stripControls(resp.PeerName))
 	}
 	if name == "" {
 		name = "lender"
@@ -99,23 +100,69 @@ func Connect(ctx context.Context, p config.Peer, opts DialOptions) (*Conn, error
 	return c, nil
 }
 
-// SaveLender stores a lender record, replacing any older record of the same
-// machine and any lender with the same name, so names stay unambiguous.
+// SaveLender stores a lender the user chose to join; see AddLender.
 func SaveLender(path string, p config.Peer) error {
-	store, err := loadPeers(path)
-	if err != nil {
-		return err
-	}
-	for _, old := range append([]config.Peer(nil), store.Peers...) {
-		same := strings.EqualFold(old.Name, p.Name) || (p.SPKIPin != "" && old.SPKIPin == p.SPKIPin)
-		if old.Role == config.RoleLender && same && old.ID != p.ID {
-			store.Remove(old.ID)
+	_, _, err := AddLender(path, p)
+	return err
+}
+
+// AddLender stores a lender the user chose to join and returns the record as
+// saved. The pinned key is the lender's identity: a record with the same key is
+// replaced, and a lender with another key never is. If its name belongs to
+// another machine it gets a numbered one. oldName is the replaced record's name.
+func AddLender(path string, p config.Peer) (saved config.Peer, oldName string, err error) {
+	return putLender(path, p, func(store *config.PeerStore, own func(config.Peer) bool, current string) string {
+		name := store.DistinctName(p.Name, own)
+		if name != p.Name && config.IsNumberedName(current, p.Name) {
+			return current
 		}
+		return name
+	}, "")
+}
+
+// AddLenderFromFriend is AddLender for a pairing the friend started. A friend
+// this machine already knows keeps its name, so it cannot rename itself here.
+// friendID is the borrower record of the friend that sent the invite.
+func AddLenderFromFriend(path string, p config.Peer, friendID string) error {
+	_, _, err := putLender(path, p, func(store *config.PeerStore, own func(config.Peer) bool, current string) string {
+		if current == "" {
+			current = p.Name
+		}
+		return store.DistinctName(current, own)
+	}, friendID)
+	return err
+}
+
+func putLender(path string, p config.Peer, pickName func(store *config.PeerStore, own func(config.Peer) bool, current string) string, friendID string) (saved config.Peer, oldName string, err error) {
+	// own marks records of the machine p describes. Older versions pair without
+	// showing a key, so the friend's record counts too while it has none.
+	own := func(q config.Peer) bool {
+		return q.ID == p.ID || q.SameMachine(p) || (friendID != "" && q.ID == friendID && q.SPKIPin == "")
 	}
-	if err := store.Upsert(p); err != nil {
-		return err
-	}
-	return config.SavePeers(path, store)
+	err = config.UpdatePeers(path, func(store *config.PeerStore) (bool, error) {
+		// The lender picks the ID, so it must not be able to name someone else's record.
+		if old, ok := store.GetByID(p.ID); ok && (old.Role != config.RoleLender || !strings.EqualFold(old.SPKIPin, p.SPKIPin)) {
+			return false, fmt.Errorf("the lender sent an ID that belongs to %q; ask it for a new invite", old.Name)
+		}
+		current := ""
+		for _, old := range append([]config.Peer(nil), store.Peers...) {
+			if old.Revoked || !own(old) {
+				continue
+			}
+			if current == "" || old.Role == config.RoleLender {
+				current = old.Name
+			}
+			if old.Role == config.RoleLender {
+				oldName = old.Name
+				if old.ID != p.ID {
+					store.Remove(old.ID)
+				}
+			}
+		}
+		p.Name = pickName(store, own, current)
+		return true, store.Upsert(p)
+	})
+	return p, oldName, err
 }
 
 // ListLenders returns all paired, non-revoked lenders.
@@ -165,19 +212,14 @@ func FindLender(path, name, fallback string) (config.Peer, error) {
 		}
 		return config.Peer{}, errors.New("several lenders are paired; pick one with --peer")
 	}
-	var match *config.Peer
-	for _, p := range lenders {
-		if strings.EqualFold(p.Name, name) || p.ID == name {
-			if match != nil {
-				return config.Peer{}, fmt.Errorf("ambiguous lender name or ID %q", name)
-			}
-			match = &p
-		}
+	found, err := config.FindPeers(lenders, name)
+	if err != nil {
+		return config.Peer{}, err
 	}
-	if match != nil {
-		return *match, nil
+	if len(found) == 0 {
+		return config.Peer{}, fmt.Errorf("no paired lender named %q", name)
 	}
-	return config.Peer{}, fmt.Errorf("no paired lender named %q", name)
+	return found[0], nil
 }
 
 func loadPeers(path string) (*config.PeerStore, error) {
@@ -255,48 +297,62 @@ func (b *LeaseBook) List() ([]BorrowedLease, error) {
 
 // Add records a newly granted lease and drops expired ones.
 func (b *LeaseBook) Add(l BorrowedLease) error {
+	return b.update(func(leases []BorrowedLease) ([]BorrowedLease, bool) {
+		now := time.Now()
+		kept := leases[:0]
+		for _, old := range leases {
+			if !old.Expired(now) && old.LeaseID != l.LeaseID {
+				kept = append(kept, old)
+			}
+		}
+		return append(kept, l), true
+	})
+}
+
+// update is the only way to change borrowed.json: it holds the file's lock
+// from reading to saving, so changes by other processes are not lost. change
+// must not call back into the book's writing methods.
+func (b *LeaseBook) update(change func([]BorrowedLease) (leases []BorrowedLease, changed bool)) error {
+	unlock, err := config.LockFile(b.path, config.LockWait)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	leases, err := b.List()
 	if err != nil {
 		return err
 	}
-	now := time.Now()
-	kept := leases[:0]
-	for _, old := range leases {
-		if !old.Expired(now) && old.LeaseID != l.LeaseID {
-			kept = append(kept, old)
-		}
+	leases, changed := change(leases)
+	if !changed {
+		return nil
 	}
-	return config.WriteJSONAtomic(b.path, leaseBookFile{Leases: append(kept, l)})
+	return config.WriteJSONAtomic(b.path, leaseBookFile{Leases: leases})
 }
 
 // SetBalance caches the last lender snapshot for offline menus only.
 func (b *LeaseBook) SetBalance(id string, balance protocol.Balance) error {
-	leases, err := b.List()
-	if err != nil {
-		return err
-	}
-	for i, l := range leases {
-		if l.LeaseID == id && l.Balance.Sequence <= balance.Sequence {
-			leases[i].Balance = balance
-			return config.WriteJSONAtomic(b.path, leaseBookFile{Leases: leases})
+	return b.update(func(leases []BorrowedLease) ([]BorrowedLease, bool) {
+		for i, l := range leases {
+			if l.LeaseID == id && l.Balance.Sequence <= balance.Sequence {
+				leases[i].Balance = balance
+				return leases, true
+			}
 		}
-	}
-	return nil
+		return leases, false
+	})
 }
 
 // Remove forgets a lease.
 func (b *LeaseBook) Remove(leaseID string) error {
-	leases, err := b.List()
-	if err != nil {
-		return err
-	}
-	kept := leases[:0]
-	for _, l := range leases {
-		if l.LeaseID != leaseID {
-			kept = append(kept, l)
-		}
-	}
-	return config.WriteJSONAtomic(b.path, leaseBookFile{Leases: kept})
+	return b.removeWhere(func(l BorrowedLease) bool { return l.LeaseID == leaseID })
+}
+
+func (b *LeaseBook) removeWhere(gone func(BorrowedLease) bool) error {
+	return b.update(func(leases []BorrowedLease) ([]BorrowedLease, bool) {
+		n := len(leases)
+		leases = slices.DeleteFunc(leases, gone)
+		return leases, len(leases) != n
+	})
 }
 
 // Latest returns the newest unexpired lease, optionally for one lender.

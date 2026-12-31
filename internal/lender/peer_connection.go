@@ -112,6 +112,11 @@ func (d *Server) handleConn(conn net.Conn) {
 		}
 	}
 
+	clientSPKI := ""
+	if tlsConn, ok := conn.(*tls.Conn); ok {
+		clientSPKI = trust.ClientSPKI(tlsConn.ConnectionState())
+	}
+
 	mux, err := protocol.NewServerSession(conn, nil)
 	if err != nil {
 		return
@@ -133,10 +138,10 @@ func (d *Server) handleConn(conn net.Conn) {
 
 	switch env.Type {
 	case protocol.MsgPairRequest:
-		d.handlePairRequest(conn.RemoteAddr().String(), codec, env)
+		d.handlePairRequest(conn.RemoteAddr().String(), clientSPKI, codec, env)
 		return
 	case protocol.MsgAuthRequest:
-		peer, ok := d.handleAuthRequest(codec, env)
+		peer, ok := d.handleAuthRequest(clientSPKI, codec, env)
 		if !ok {
 			return
 		}
@@ -176,7 +181,7 @@ func (d *Server) handleConn(conn net.Conn) {
 	}
 }
 
-func (d *Server) handlePairRequest(remoteAddr string, codec *protocol.ControlCodec, env protocol.Envelope) {
+func (d *Server) handlePairRequest(remoteAddr, clientSPKI string, codec *protocol.ControlCodec, env protocol.Envelope) {
 	req, err := protocol.DecodePayload[protocol.PairRequest](env)
 	if err != nil {
 		_ = codec.WriteMessage(protocol.MsgPairResponse, env.ID, protocol.PairResponse{
@@ -185,7 +190,8 @@ func (d *Server) handlePairRequest(remoteAddr string, codec *protocol.ControlCod
 		})
 		return
 	}
-	if err := d.pairing.Verify(remoteAddr, req.Code); err != nil {
+	invitedSPKI, err := d.pairing.VerifyPeer(remoteAddr, req.Code)
+	if err != nil {
 		_ = codec.WriteMessage(protocol.MsgPairResponse, env.ID, protocol.PairResponse{
 			Accepted: false,
 			Reason:   err.Error(),
@@ -193,7 +199,11 @@ func (d *Server) handlePairRequest(remoteAddr string, codec *protocol.ControlCod
 		return
 	}
 
-	peer, plaintext, err := d.addPairedPeer(req.PeerName, req.PeerSPKI, req.Endpoints)
+	// req.PeerSPKI is only a claim, so it is not used.
+	if clientSPKI == "" {
+		clientSPKI = invitedSPKI
+	}
+	peer, plaintext, err := d.addPairedPeer(req.PeerName, clientSPKI, req.Endpoints)
 	if err != nil {
 		_ = codec.WriteMessage(protocol.MsgPairResponse, env.ID, protocol.PairResponse{
 			Accepted: false,
@@ -205,7 +215,7 @@ func (d *Server) handlePairRequest(remoteAddr string, codec *protocol.ControlCod
 	defer d.peersChanged()
 	reversePaired, reverseError := false, ""
 	if req.Reverse != nil {
-		if err := d.pairBack(*req.Reverse); err != nil {
+		if err := d.pairBack(*req.Reverse, peer.ID); err != nil {
 			reverseError = err.Error()
 		} else {
 			reversePaired = true
@@ -228,18 +238,19 @@ const reversePairBudget = 15 * time.Second
 // pairBack redeems a joiner's invite to its own daemon, so this machine can
 // borrow from the friend that just paired with it. A nil error means this
 // machine now has that friend as a working lender. The error is shown on the
-// friend's machine; failing only costs the reverse direction.
-func (d *Server) pairBack(inv protocol.ReverseInvite) error {
+// friend's machine; failing only costs the reverse direction. friendID is the
+// friend's borrower record.
+func (d *Server) pairBack(inv protocol.ReverseInvite, friendID string) error {
 	pin, err := trust.NormalizeSPKIFingerprint(inv.SPKIPin)
 	if err != nil || strings.TrimSpace(inv.Code) == "" || (inv.LAN == "" && inv.Tailscale == "") {
 		return errors.New("the invite back was incomplete")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), reversePairBudget)
 	defer cancel()
-	// A fresh pairing always replaces an existing record: the friend may
+	// A fresh pairing always replaces that machine's record: the friend may
 	// have removed this machine since, which would leave a dead token.
 	ep := borrower.Endpoints{LAN: inv.LAN, Tailscale: inv.Tailscale, SPKIPin: pin}
-	lenderPeer, err := borrower.Join(ctx, ep, inv.Code, d.cfg.DisplayName, inv.Name, borrower.DialOptions{})
+	lenderPeer, err := borrower.Join(ctx, ep, inv.Code, d.cfg.DisplayName, inv.Name, borrower.DialOptions{Identity: d.identity()})
 	if err != nil {
 		d.logf("pairing back with %q failed: %v", inv.Name, err)
 		if errors.Is(err, borrower.ErrLenderUnreachable) || errors.Is(err, context.DeadlineExceeded) {
@@ -248,7 +259,7 @@ func (d *Server) pairBack(inv protocol.ReverseInvite) error {
 		return fmt.Errorf("%s could not pair back: %v", d.cfg.DisplayName, err)
 	}
 	d.peersMu.Lock()
-	err = borrower.SaveLender(d.paths.PeersPath(), lenderPeer)
+	err = borrower.AddLenderFromFriend(d.paths.PeersPath(), lenderPeer, friendID)
 	if fresh, lerr := config.LoadPeers(d.paths.PeersPath()); lerr == nil {
 		d.peers = fresh
 	}
@@ -261,7 +272,7 @@ func (d *Server) pairBack(inv protocol.ReverseInvite) error {
 	return nil
 }
 
-func (d *Server) handleAuthRequest(codec *protocol.ControlCodec, env protocol.Envelope) (config.Peer, bool) {
+func (d *Server) handleAuthRequest(clientSPKI string, codec *protocol.ControlCodec, env protocol.Envelope) (config.Peer, bool) {
 	req, err := protocol.DecodePayload[protocol.AuthRequest](env)
 	if err != nil {
 		_ = codec.WriteMessage(protocol.MsgAuthResponse, env.ID, protocol.AuthResponse{
@@ -281,7 +292,7 @@ func (d *Server) handleAuthRequest(codec *protocol.ControlCodec, env protocol.En
 		return config.Peer{}, false
 	}
 
-	d.touchPeerLastSeen(peer.ID)
+	d.touchPeerLastSeen(peer, clientSPKI)
 	if err := codec.WriteMessage(protocol.MsgAuthResponse, env.ID, protocol.AuthResponse{
 		Authenticated: true,
 		LenderName:    d.cfg.DisplayName,
