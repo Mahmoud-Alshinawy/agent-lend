@@ -98,8 +98,8 @@ Removing a peer also tells the other side. If a lender is unreachable, the remov
 stateDiagram-v2
   [*] --> pending
   pending --> active: approved
-  active --> paused: five-hour limit
-  paused --> active: window resets
+  active --> paused: five-hour limit or paid credits on
+  paused --> active: window resets or credits off
   active --> ended
   paused --> ended
   ended --> [*]
@@ -109,11 +109,20 @@ stateDiagram-v2
 
 - **Request**: `lease_request.go` limits the duration and checks the agent's login, quota and policy. It refuses chat requests, and any limit it can't enforce, before asking the lender.
 - **Approval**: some percentage-limited requests can be approved automatically. `quota_trust.go` checks the trust limits against the borrower's other automatic leases and grants under one lock. Otherwise the lender is asked, in an app watching for approvals or in a native dialog. Spend-limited and OpenCode Go requests always ask. Text from the borrower is cleaned before it is shown, and `peer_limits.go` limits how many requests can wait.
-- **Pause**: the lease pauses when the lender's five-hour use reaches the reserve, or when the lease reaches its own five-hour cap.
+- **Pause**: the lease pauses when the lender's five-hour use reaches the reserve, or when the lease reaches its own five-hour cap. It also pauses while the plan can spend paid credits (below).
 - **End**: weekly, token, spend and time limits end the lease. So does a weekly reset, unless rollover was allowed.
 - **Cleanup**: running requests are cut and the borrower is told.
 
-The reserve protects only the five-hour window, not the weekly one.
+The reserve protects only the five-hour window. In the weekly window, new requests are refused from 95%. From 90% of either window, `enterGeneration` runs an account's requests one at a time across all its leases, because parallel ones report their usage only after they were served.
+
+**Paid credits.** A Claude or Codex plan can go on past its limits on paid credits. `quota_credits.go` keeps the last known answer to whether it can, per agent:
+
+- It comes from response headers (`proxypolicy/credits.go`) and from the usage probe, which shares its cooldown. The daemon reads it before a grant and when the answer is five minutes old during a lease.
+- **On**: new leases are refused before the dialog and existing ones pause with the cause `usage_credits`. Only an "off" answer or `lender.allow_usage_credits` resumes them, never a window reset.
+- **In use**: the account's running requests are cut as well. Claude reports this. For Codex it is inferred from a served request with a full window and credits available.
+- **Unknown**: a lease may still be granted. An earlier "off" counts for 15 minutes, or 5 from 90% of a window. After that a request runs only if fresh readings show both windows below 90% (one is enough for Codex, whose plans can have only one). A single failed reading therefore changes nothing, and nothing runs near a limit without an answer.
+
+The provider headers are undocumented. The comments in `credits.go` say what is inferred.
 
 Leases survive a daemon restart, except chat leases saved by an older version, which end when the daemon loads them. If a borrower releases a lease while the lender is offline, the borrower forgets it at once and the lender's copy ends when it expires.
 
@@ -156,6 +165,7 @@ If the data path is too long for a Unix socket, `control.sock` goes in the temp 
 | Pairing | `cmd/agent-lend/cmd_pair.go`, `internal/trust/pairing.go`, `internal/lender/peer_connection.go` |
 | Lease rules and approval | `internal/lender/lease_request.go` |
 | Percentage, token and spend accounting | `internal/lender/quota*.go` |
+| Paid credits and the weekly margin | `internal/lender/quota_credits.go`, `internal/proxypolicy/credits.go` |
 | Allowed provider routes | `internal/proxypolicy/spec.go` |
 | Other models and paid extras in a request | `internal/proxypolicy/request_limits.go` |
 | Model prices | `internal/proxypolicy/pricing.json`, `pricing.go`, `gemini_billing.go`, `opencode_console.go` |
