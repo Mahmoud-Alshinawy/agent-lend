@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -312,11 +313,24 @@ type ControlCodec struct {
 	rw  io.ReadWriter
 	rmu sync.Mutex
 	wmu sync.Mutex
+
+	writeTimeout time.Duration
+	onFail       func()
+	writeErr     error // a failed write may have left half a frame behind
 }
 
 // NewControlCodec wraps rw with a length-prefixed JSON control codec.
 func NewControlCodec(rw io.ReadWriter) *ControlCodec {
 	return &ControlCodec{rw: rw}
+}
+
+// LimitWrites gives every write at most timeout, so a peer that never reads
+// cannot hold up its writers. After a write fails nothing more is sent, and
+// onFail runs, which should close the connection.
+func (c *ControlCodec) LimitWrites(timeout time.Duration, onFail func()) {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	c.writeTimeout, c.onFail = timeout, onFail
 }
 
 // WriteEnvelope frames and writes env to the underlying writer.
@@ -336,13 +350,28 @@ func (c *ControlCodec) WriteEnvelope(env Envelope) error {
 	binary.BigEndian.PutUint32(frame[:4], uint32(len(data)))
 	copy(frame[4:], data)
 
-	c.wmu.Lock()
-	defer c.wmu.Unlock()
-
-	if _, err := c.rw.Write(frame); err != nil {
+	if err := c.write(frame); err != nil {
 		return fmt.Errorf("write control frame: %w", err)
 	}
 	return nil
+}
+
+func (c *ControlCodec) write(frame []byte) error {
+	c.wmu.Lock()
+	if c.writeErr != nil {
+		defer c.wmu.Unlock()
+		return c.writeErr
+	}
+	if s, ok := c.rw.(interface{ SetWriteDeadline(time.Time) error }); ok && c.writeTimeout > 0 {
+		_ = s.SetWriteDeadline(time.Now().Add(c.writeTimeout))
+	}
+	_, c.writeErr = c.rw.Write(frame)
+	err, fail := c.writeErr, c.onFail
+	c.wmu.Unlock()
+	if err != nil && fail != nil {
+		fail()
+	}
+	return err
 }
 
 // WriteMessage wraps payload in an Envelope and writes it.
@@ -371,13 +400,17 @@ func (c *ControlCodec) ReadEnvelope() (Envelope, error) {
 		return Envelope{}, fmt.Errorf("%w: %d bytes (max %d)", ErrFrameTooLarge, frameLen, MaxControlFrameBytes)
 	}
 
-	buf := make([]byte, frameLen)
-	if _, err := io.ReadFull(c.rw, buf); err != nil {
+	// Grow with what arrives: the length is only a claim.
+	var buf bytes.Buffer
+	if n, err := io.CopyN(&buf, c.rw, int64(frameLen)); err != nil {
+		if n > 0 && errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
 		return Envelope{}, fmt.Errorf("read control frame payload: %w", err)
 	}
 
 	var env Envelope
-	if err := json.Unmarshal(buf, &env); err != nil {
+	if err := json.Unmarshal(buf.Bytes(), &env); err != nil {
 		return Envelope{}, fmt.Errorf("unmarshal control envelope: %w", err)
 	}
 	return env, nil

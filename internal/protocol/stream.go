@@ -156,12 +156,22 @@ func AcceptTypedStream(sess *yamux.Session) (*yamux.Stream, StreamHeader, error)
 	if err != nil {
 		return nil, StreamHeader{}, err
 	}
+	hdr, err := ReadTypedStream(stream)
+	if err != nil {
+		return nil, StreamHeader{}, err
+	}
+	return stream, hdr, nil
+}
+
+// ReadTypedStream reads the StreamHeader of an accepted stream with a bounded
+// read deadline. It closes the stream if there is no valid header.
+func ReadTypedStream(stream *yamux.Stream) (StreamHeader, error) {
 	_ = stream.SetReadDeadline(time.Now().Add(streamHeaderReadTimeout))
 	hdr, err := ReadStreamHeader(stream)
 	if err != nil {
 		_ = stream.Close()
-		return nil, StreamHeader{}, err
+		return StreamHeader{}, err
 	}
 	_ = stream.SetReadDeadline(time.Time{})
-	return stream, hdr, nil
+	return hdr, nil
 }
