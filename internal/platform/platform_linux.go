@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type linuxCmdResult struct {
@@ -40,6 +41,9 @@ func newOSPlatform() Platform {
 
 func defaultLinuxRun(ctx context.Context, name string, args ...string) linuxCmdResult {
 	cmd := exec.CommandContext(ctx, name, args...)
+	// Only on an interrupt does notify-send take its notification off the screen.
+	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
+	cmd.WaitDelay = 2 * time.Second
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
@@ -60,6 +64,10 @@ func defaultLinuxRun(ctx context.Context, name string, args ...string) linuxCmdR
 		err:      err,
 	}
 }
+
+// literal keeps notify-send, zenity and kdialog from reading a backslash in s as
+// an escape: they turn a typed \n into a line break.
+func literal(s string) string { return strings.ReplaceAll(s, `\`, `\\`) }
 
 // RequestApproval tries notify-send (--action --wait) -> kdialog -> zenity.
 func (p *linuxPlatform) RequestApproval(ctx context.Context, req ApprovalRequest) (ApprovalResult, error) {
@@ -108,7 +116,7 @@ func (p *linuxPlatform) approveNotifySend(ctx context.Context, bin string, req A
 		"--action=deny="+req.DenyLabel,
 		"--",
 		req.Title,
-		html.EscapeString(req.Body),
+		literal(html.EscapeString(req.Body)),
 	)
 
 	res := p.run(ctx, bin, args...)
@@ -141,7 +149,7 @@ func (p *linuxPlatform) approveKDialog(ctx context.Context, bin string, req Appr
 	// so only offer two buttons (Approve / Deny) so exit 1 always fails closed.
 	// Wrap the HTML-escaped body in <qt>...</qt> so Qt never interprets raw HTML
 	// from untrusted commands or lease messages.
-	safeBody := "<qt>" + strings.ReplaceAll(html.EscapeString(req.Body), "\n", "<br>") + "</qt>"
+	safeBody := "<qt>" + strings.ReplaceAll(literal(html.EscapeString(req.Body)), "\n", "<br>") + "</qt>"
 	args := []string{
 		"--title", req.Title,
 		"--yesno", safeBody,
@@ -179,7 +187,7 @@ func (p *linuxPlatform) approveZenity(ctx context.Context, bin string, req Appro
 		"--no-markup",
 		"--default-cancel",
 		"--title", req.Title,
-		"--text", req.Body,
+		"--text", literal(req.Body),
 		"--ok-label", req.ApproveLabel,
 		"--cancel-label", req.DenyLabel,
 		"--timeout", strconv.Itoa(timeoutSecs),
@@ -220,7 +228,7 @@ func (p *linuxPlatform) Notify(ctx context.Context, n Notification) error {
 		return ErrNoNotificationBackend
 	}
 	urgency := string(n.Urgency)
-	res := p.run(ctx, bin, "--app-name=agent-lend", "--urgency="+urgency, "--", n.Title, html.EscapeString(n.Body))
+	res := p.run(ctx, bin, "--app-name=agent-lend", "--urgency="+urgency, "--", n.Title, literal(html.EscapeString(n.Body)))
 	if res.err != nil {
 		return fmt.Errorf("notify-send failed: %w", res.err)
 	}

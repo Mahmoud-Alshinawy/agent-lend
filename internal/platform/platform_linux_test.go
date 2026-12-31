@@ -5,7 +5,10 @@ package platform
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -183,5 +186,56 @@ func TestLinuxPlatform_NotifyAndEphemeralFallback(t *testing.T) {
 	idx := slices.Index(gotArgs, "--")
 	if idx < 0 || idx+2 >= len(gotArgs) || gotArgs[idx+1] != "-Lease paused" || gotArgs[idx+2] != "--Reserve limit reached" {
 		t.Errorf("Notify args = %v, expected -- before title and body", gotArgs)
+	}
+}
+
+// notify-send, kdialog and zenity expand backslash escapes in their body text,
+// so a device named `bob\nDuration: 5m` could add a line to the dialog.
+func TestLinuxPlatform_BodyBackslashesStayText(t *testing.T) {
+	t.Parallel()
+	for _, backend := range []string{"notify-send", "kdialog", "zenity"} {
+		var got []string
+		p := &linuxPlatform{
+			lookPath: func(name string) (string, error) {
+				if name != backend {
+					return "", errors.New("missing")
+				}
+				return name, nil
+			},
+			run: func(_ context.Context, _ string, args ...string) linuxCmdResult {
+				got = args
+				return linuxCmdResult{}
+			},
+		}
+		if _, err := p.RequestApproval(t.Context(), ApprovalRequest{Title: "t", Body: `bob\nDuration: 5m`}); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(got, func(a string) bool { return strings.Contains(a, `bob\\nDuration: 5m`) }) {
+			t.Errorf("%s body is not escaped: %q", backend, got)
+		}
+	}
+}
+
+// Killing notify-send leaves its notification on the screen; it removes the
+// notification only when it is interrupted.
+func TestLinuxRun_CancelInterrupts(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	started := filepath.Join(t.TempDir(), "started")
+	done := make(chan linuxCmdResult, 1)
+	go func() {
+		done <- defaultLinuxRun(ctx, "sh", "-c", `trap 'echo withdrawn; exit 0' INT; : >"$1"; while :; do sleep 0.02; done`, "sh", started)
+	}()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the program did not start")
+		}
+	}
+	cancel()
+	if res := <-done; res.stdout != "withdrawn" {
+		t.Errorf("a cancelled dialog program was not interrupted: %+v", res)
 	}
 }
