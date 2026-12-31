@@ -21,7 +21,7 @@ data: {"type":"response.completed","response":{"usage":{"input_tokens":7,"output
 	if five == nil || five.UsedPct != 0 || five.ResetsAt.Unix() != 1893440000 || week == nil || week.UsedPct != 35 || week.ResetsAt.Unix() != 1893456000 || s.OutputTokens != 9 {
 		t.Fatalf("bad windows: %+v %+v", five, week)
 	}
-	for _, v := range []string{"NaN", "Inf", "-1", "101"} {
+	for _, v := range []string{"NaN", "Inf", "-1"} {
 		h := http.Header{}
 		h.Set("X-Codex-Primary-Used-Percent", v)
 		h.Set("X-Codex-Primary-Window-Minutes", "300")

@@ -25,16 +25,26 @@ type Windows struct {
 // Empty reports whether no window was read.
 func (w Windows) Empty() bool { return w.FiveHour == nil && w.SevenDay == nil }
 
+// UsedPercent checks a reported utilization in percent. A plan can report more
+// than 100 once its limit is passed; that is a full window, not a bad reading.
+func UsedPercent(p float64) (float64, bool) {
+	if math.IsNaN(p) || math.IsInf(p, 0) || p < 0 {
+		return 0, false
+	}
+	return min(p, 100), true
+}
+
 // ParseClaudeHeaders reads Anthropic's unified rate-limit headers.
 // Utilization is a 0-1 fraction; resets are Unix seconds.
 func ParseClaudeHeaders(h http.Header) Windows {
 	var out Windows
 	read := func(prefix string) *Window {
 		u, err := strconv.ParseFloat(strings.TrimSpace(h.Get(prefix+"-Utilization")), 64)
-		if err != nil || math.IsNaN(u) || u < 0 || u > 1 {
+		used, ok := UsedPercent(u * 100)
+		if err != nil || !ok {
 			return nil
 		}
-		w := &Window{UsedPct: u * 100}
+		w := &Window{UsedPct: used}
 		if s, err := strconv.ParseInt(strings.TrimSpace(h.Get(prefix+"-Reset")), 10, 64); err == nil && s > 0 {
 			w.ResetsAt = time.Unix(s, 0).UTC()
 		}
@@ -56,7 +66,8 @@ func ParseCodexHeaders(h http.Header, now time.Time) Windows {
 			continue
 		}
 		used, err := strconv.ParseFloat(strings.TrimSpace(h.Get(p+"Used-Percent")), 64)
-		if err != nil || math.IsNaN(used) || used < 0 || used > 100 {
+		used, ok := UsedPercent(used)
+		if err != nil || !ok {
 			continue
 		}
 		w := &Window{UsedPct: used}
@@ -92,6 +103,7 @@ type UsageScanner struct {
 	sawData  bool
 
 	CodexWindows                        Windows
+	CodexCredits                        Credits
 	InputTokens                         int64
 	OutputTokens                        int64
 	CachedInputTokens                   int64
@@ -267,10 +279,14 @@ type codexWindow struct {
 // Codex can report the account windows in an SSE event instead of headers.
 // Do not mix a separate model-specific allowance into the account baseline.
 func (s *UsageScanner) readWindow(w *codexWindow) {
-	if w == nil || w.Used == nil || *w.Used < 0 || *w.Used > 100 {
+	if w == nil || w.Used == nil {
 		return
 	}
-	v := &Window{UsedPct: *w.Used}
+	used, ok := UsedPercent(*w.Used)
+	if !ok {
+		return
+	}
+	v := &Window{UsedPct: used}
 	if w.Reset > 0 {
 		v.ResetsAt = time.Unix(w.Reset, 0).UTC()
 	}
@@ -312,6 +328,7 @@ func (s *UsageScanner) event(data []byte) {
 			Primary   *codexWindow `json:"primary"`
 			Secondary *codexWindow `json:"secondary"`
 		} `json:"rate_limits"`
+		Credits json.RawMessage `json:"credits"`
 	}
 	if json.Unmarshal(data, &ev) != nil {
 		s.invalid = true
@@ -342,6 +359,13 @@ func (s *UsageScanner) event(data []byte) {
 		if name == "" || strings.EqualFold(name, "codex") {
 			s.readWindow(ev.RateLimits.Primary)
 			s.readWindow(ev.RateLimits.Secondary)
+			var c *struct {
+				Has       bool `json:"has_credits"`
+				Unlimited bool `json:"unlimited"`
+			}
+			if json.Unmarshal(ev.Credits, &c) == nil && c != nil {
+				s.CodexCredits = codexCredits(c.Has, c.Unlimited)
+			}
 		}
 		return
 	}

@@ -279,6 +279,8 @@ var droppedRequestHeaders = map[string]bool{
 	"Trailer": true, "Transfer-Encoding": true, "Upgrade": true, "Forwarded": true,
 	"X-Real-Ip": true, "Via": true, "Chatgpt-Account-Id": true, "Openai-Organization": true,
 	"Openai-Project": true, "X-Opencode-Project": true, "X-Goog-Api-Key": true,
+	// Claude Code sends this to keep going past the plan limit.
+	"Anthropic-Usage-Limit": true,
 }
 
 // droppedResponseHeaders never reach the borrower.
