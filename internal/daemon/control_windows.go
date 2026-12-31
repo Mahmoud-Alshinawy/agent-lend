@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
+	"time"
 
 	"github.com/Microsoft/go-winio"
 
@@ -30,7 +31,29 @@ func listenControl(paths config.Paths) (net.Listener, string, func(), error) {
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("listen %s: %w", pipe, err)
 	}
-	return ln, pipe, func() {}, nil
+	return pipeListener{ln}, pipe, func() {}, nil
+}
+
+// pipeListener works around a hang in go-winio 0.6.2: when Close interrupts a
+// pending connect that fails with an unexpected error, the listener misses that
+// it was closed, and Close waits forever. Closing again wakes it.
+type pipeListener struct{ net.Listener }
+
+func (l pipeListener) Close() error {
+	done := make(chan error, 1)
+	for {
+		go func() {
+			select {
+			case done <- l.Listener.Close():
+			default:
+			}
+		}()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 }
 
 func dialControl(ctx context.Context, addr string) (net.Conn, error) {
