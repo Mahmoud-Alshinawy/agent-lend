@@ -132,6 +132,7 @@ type harnessOpts struct {
 	noLease  bool
 	platform *fakePlatform
 	upstream http.RoundTripper
+	tune     func(*Server) // before it starts
 }
 
 // serverHarness is a running daemon with one authenticated borrower
@@ -194,6 +195,9 @@ func newServerHarness(t *testing.T, o harnessOpts) *serverHarness {
 		t.Fatalf("NewServer: %v", err)
 	}
 	h.d = d
+	if o.tune != nil {
+		o.tune(d)
+	}
 	if err := d.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}

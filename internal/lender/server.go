@@ -24,8 +24,9 @@ import (
 )
 
 const (
-	defaultHandshakeTimeout = 15 * time.Second
-	defaultMaxUnauthConns   = 32
+	// defaultHandshakeTimeout is for logging in, TLS included; TLS alone gets
+	// half of it.
+	defaultHandshakeTimeout = 10 * time.Second
 	defaultTimerInterval    = 5 * time.Second
 )
 
@@ -72,7 +73,11 @@ type Server struct {
 	adapters         *adapters.Registry
 	handshakeTimeout time.Duration
 	timerInterval    time.Duration
-	unauthSem        chan struct{}
+	logins           *loginSlots
+	peerConns        *peerSlots
+	leaseRequests    *peerSlots
+	approvals        *approvalQueue
+	replyTimeout     time.Duration
 
 	peersMu sync.RWMutex
 	peers   *config.PeerStore
@@ -213,7 +218,11 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		adapters:         reg,
 		handshakeTimeout: hsTimeout,
 		timerInterval:    timerInt,
-		unauthSem:        make(chan struct{}, maxUnauth),
+		logins:           newLoginSlots(maxUnauth),
+		peerConns:        newPeerSlots(maxPeerConns),
+		leaseRequests:    newPeerSlots(maxPeerLeaseRequests),
+		approvals:        newApprovalQueue(),
+		replyTimeout:     controlWriteTimeout,
 		peers:            peers,
 		stopCh:           make(chan struct{}),
 		stopDone:         make(chan struct{}),
@@ -285,7 +294,7 @@ func (d *Server) Start(ctx context.Context) error {
 		_ = rawLn.Close()
 		return errors.New("daemon stopped during startup")
 	}
-	d.listener = tls.NewListener(rawLn, d.tlsConfig)
+	d.listener = rawLn
 	d.starting = false
 	d.started = true
 	d.wg.Add(2)
@@ -448,14 +457,17 @@ func (d *Server) Stop() error {
 	for _, c := range clients {
 		c.Close()
 	}
+	d.logins.closeAll()
 	d.wg.Wait()
 	close(d.stopDone)
 	return d.stopErr
 }
 
+// logf writes one log line. Text from other machines ends up in many of them,
+// so nothing in it may start a new line or hide part of this one.
 func (d *Server) logf(format string, args ...any) {
 	if d.logger != nil {
-		d.logger.Printf(format, args...)
+		d.logger.Print(oneLine(fmt.Sprintf(format, args...)))
 	}
 }
 
@@ -603,7 +615,11 @@ func (d *Server) notifyPeer(peerID string, msgType protocol.MessageType, payload
 func (d *Server) registerPeerConn(peerID string, pc *peerConn) {
 	d.mu.Lock()
 	d.peerClients[peerID] = append(d.peerClients[peerID], pc)
+	stopped := d.stopped
 	d.mu.Unlock()
+	if stopped {
+		pc.Close() // Stop has already closed the ones it knew
+	}
 }
 
 func (d *Server) unregisterPeerConn(peerID string, pc *peerConn) {

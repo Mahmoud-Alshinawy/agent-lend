@@ -473,15 +473,8 @@ func (d *Server) policyConfig() config.LenderConfig {
 }
 
 func (pc *peerConn) handleAgentsList(env protocol.Envelope) {
-	ctx, cancel := context.WithTimeout(context.Background(), agentDetectTimeout+5*time.Second)
+	ctx, cancel := context.WithTimeout(pc.ctx, agentDetectTimeout+5*time.Second)
 	defer cancel()
-	go func() {
-		select {
-		case <-pc.closeCh:
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
 	list, err := pc.daemon.LendableAgents(ctx, false)
 	if err != nil {
 		_ = pc.codec.WriteMessage(protocol.MsgError, env.ID, protocol.ErrorMessage{

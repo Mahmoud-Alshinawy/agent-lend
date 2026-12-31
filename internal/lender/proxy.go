@@ -42,7 +42,8 @@ const (
 	// a few KiB.
 	proxyMaxRequestHeader = 256 << 10
 	proxyRequestBuffer    = 64 << 10
-	// proxyBusyWriteTimeout is short because the peer's accept loop waits.
+	// proxyBusyWriteTimeout is short because the connection's next streams may
+	// have to wait for this one.
 	proxyBusyWriteTimeout = 5 * time.Second
 )
 
@@ -226,8 +227,8 @@ func (r refusal) write(w io.Writer, wire proxypolicy.Wire) {
 }
 
 // startStream serves a peer's StreamAPI stream in the background. A peer at
-// its limit is refused right here, without a goroutine, so opening streams
-// can't pile them up: only that peer's own accept loop waits for the write.
+// its limit is refused right here. The caller waits for that write, and holds
+// one of its connection's few unidentified streams meanwhile.
 func (p *apiProxy) startStream(pc *peerConn, stream net.Conn, leaseID string) {
 	id := pc.peer.ID
 	p.mu.Lock()
@@ -297,6 +298,7 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID string
 	start := time.Now()
 	wire := proxypolicy.WireAnthropic
 	logLine := func(method, path string, status int, n int64, model string) {
+		path = safePath(path)
 		p.d.logf("proxy: peer=%s lease=%s %s %s -> %d %dB %s model=%q", peer.Name, leaseID, method, path, status, n, time.Since(start).Round(time.Millisecond), model)
 	}
 	req, err := readRequest(stream)

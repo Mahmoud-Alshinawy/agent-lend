@@ -44,14 +44,22 @@ func modelAllowed(allowed []string, model string) bool {
 	return false
 }
 
-// cleanLabel keeps a lender-side label printable and short.
-func cleanLabel(s string) string {
-	s = strings.TrimSpace(strings.Map(func(r rune) rune {
+// oneLine drops everything from s that is not visible text.
+func oneLine(s string) string {
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
 		if unicode.IsPrint(r) {
 			return r
 		}
+		if unicode.IsSpace(r) {
+			return ' '
+		}
 		return -1
 	}, s))
+}
+
+// cleanLabel keeps a lender-side label printable and short.
+func cleanLabel(s string) string {
+	s = oneLine(s)
 	if utf8.RuneCountInString(s) > protocol.MaxLendableStringRunes {
 		s = string([]rune(s)[:protocol.MaxLendableStringRunes])
 	}

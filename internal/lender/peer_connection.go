@@ -18,16 +18,16 @@ import (
 	"github.com/hashicorp/yamux"
 )
 
-const maxConcurrentApprovals = 4
-
 type peerConn struct {
-	daemon      *Server
-	rawConn     net.Conn
-	mux         *yamux.Session
-	codec       *protocol.ControlCodec
-	peer        config.Peer
-	closeCh     chan struct{}
-	approvalSem chan struct{}
+	daemon        *Server
+	rawConn       net.Conn
+	mux           *yamux.Session
+	codec         *protocol.ControlCodec
+	peer          config.Peer
+	closeCh       chan struct{}
+	ctx           context.Context // ends with the connection
+	leaseRequests chan struct{}
+	tasks         chan struct{} // agents.list and pair.reverse
 
 	mu        sync.Mutex
 	closed    bool
@@ -74,50 +74,43 @@ func (d *Server) acceptLoop() {
 			}
 		}
 
-		// Enforce maximum concurrent unauthenticated connections.
-		select {
-		case d.unauthSem <- struct{}{}:
-		default:
-			_ = conn.Close()
-			continue
+		lc := newLoginConn(conn)
+		if dropped := d.logins.add(lc); dropped != nil {
+			_ = dropped.Close()
 		}
 
 		d.wg.Add(1)
-		go func(c net.Conn) {
+		go func() {
 			defer d.wg.Done()
-			d.handleConn(c)
-		}(conn)
+			d.handleConn(lc)
+		}()
 	}
 }
 
-func (d *Server) handleConn(conn net.Conn) {
-	unauthReleased := false
-	releaseUnauth := func() {
-		if !unauthReleased {
-			unauthReleased = true
-			<-d.unauthSem
-		}
-	}
-	defer releaseUnauth()
+func (d *Server) handleConn(login *loginConn) {
+	defer d.logins.remove(login)
+	conn := tls.Server(login, d.tlsConfig)
 	defer func() { _ = conn.Close() }()
 
-	// Enforce TLS 1.3 handshake deadline.
-	_ = conn.SetDeadline(time.Now().Add(d.handshakeTimeout))
-	if tlsConn, ok := conn.(*tls.Conn); ok {
-		if err := tlsConn.Handshake(); err != nil {
-			return
-		}
-		if tlsConn.ConnectionState().Version != tls.VersionTLS13 {
-			return
-		}
+	start := time.Now()
+	_ = conn.SetDeadline(start.Add(d.handshakeTimeout / 2))
+	if err := conn.Handshake(); err != nil {
+		return
 	}
-
-	clientSPKI := ""
-	if tlsConn, ok := conn.(*tls.Conn); ok {
-		clientSPKI = trust.ClientSPKI(tlsConn.ConnectionState())
+	if conn.ConnectionState().Version != tls.VersionTLS13 {
+		return
 	}
+	login.stage.Store(loginEncrypted)
+	_ = conn.SetDeadline(start.Add(d.handshakeTimeout))
 
-	mux, err := protocol.NewServerSession(conn, nil)
+	clientSPKI := trust.ClientSPKI(conn.ConnectionState())
+
+	cfg := protocol.DefaultYamuxConfig()
+	// Yamux's timer for half-closed streams keeps their unread data for 30s, even
+	// after the connection is gone. maxPeerOpenStreams covers streams that a
+	// friend never closes.
+	cfg.StreamCloseTimeout = 0
+	mux, err := protocol.NewServerSession(conn, cfg)
 	if err != nil {
 		return
 	}
@@ -138,26 +131,37 @@ func (d *Server) handleConn(conn net.Conn) {
 
 	switch env.Type {
 	case protocol.MsgPairRequest:
-		d.handlePairRequest(conn.RemoteAddr().String(), clientSPKI, codec, env)
+		d.handlePairRequest(conn.RemoteAddr().String(), clientSPKI, codec, env, func() {
+			// The code was right. Pairing back takes longer than a login may.
+			d.logins.remove(login)
+			_ = conn.SetDeadline(time.Now().Add(reversePairBudget + d.handshakeTimeout))
+		})
 		return
 	case protocol.MsgAuthRequest:
 		peer, ok := d.handleAuthRequest(clientSPKI, codec, env)
 		if !ok {
 			return
 		}
-		// Clear handshake deadline and release unauthenticated slot.
+		defer d.peerConns.release(peer.ID)
+		// From here on the limits per friend apply instead.
 		_ = conn.SetDeadline(time.Time{})
-		releaseUnauth()
+		d.logins.remove(login)
+		login.done.Store(true)
 
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		pc := &peerConn{
-			daemon:      d,
-			rawConn:     conn,
-			mux:         mux,
-			codec:       codec,
-			peer:        peer,
-			closeCh:     make(chan struct{}),
-			approvalSem: make(chan struct{}, maxConcurrentApprovals),
+			ctx:           ctx,
+			daemon:        d,
+			rawConn:       conn,
+			mux:           mux,
+			codec:         codec,
+			peer:          peer,
+			closeCh:       make(chan struct{}),
+			leaseRequests: make(chan struct{}, maxConnLeaseRequests),
+			tasks:         make(chan struct{}, maxConnTasks),
 		}
+		codec.LimitWrites(d.replyTimeout, pc.Close)
 		d.registerPeerConn(peer.ID, pc)
 		defer d.unregisterPeerConn(peer.ID, pc)
 		defer pc.Close()
@@ -181,7 +185,7 @@ func (d *Server) handleConn(conn net.Conn) {
 	}
 }
 
-func (d *Server) handlePairRequest(remoteAddr, clientSPKI string, codec *protocol.ControlCodec, env protocol.Envelope) {
+func (d *Server) handlePairRequest(remoteAddr, clientSPKI string, codec *protocol.ControlCodec, env protocol.Envelope, codeAccepted func()) {
 	req, err := protocol.DecodePayload[protocol.PairRequest](env)
 	if err != nil {
 		_ = codec.WriteMessage(protocol.MsgPairResponse, env.ID, protocol.PairResponse{
@@ -198,6 +202,8 @@ func (d *Server) handlePairRequest(remoteAddr, clientSPKI string, codec *protoco
 		})
 		return
 	}
+
+	codeAccepted()
 
 	// req.PeerSPKI is only a claim, so it is not used.
 	if clientSPKI == "" {
@@ -272,6 +278,8 @@ func (d *Server) pairBack(inv protocol.ReverseInvite, friendID string) error {
 	return nil
 }
 
+// handleAuthRequest logs a friend in. On success the caller holds one of the
+// friend's peerConns.
 func (d *Server) handleAuthRequest(clientSPKI string, codec *protocol.ControlCodec, env protocol.Envelope) (config.Peer, bool) {
 	req, err := protocol.DecodePayload[protocol.AuthRequest](env)
 	if err != nil {
@@ -292,11 +300,18 @@ func (d *Server) handleAuthRequest(clientSPKI string, codec *protocol.ControlCod
 		return config.Peer{}, false
 	}
 
+	if !d.peerConns.take(peer.ID) {
+		_ = codec.WriteMessage(protocol.MsgAuthResponse, env.ID, protocol.AuthResponse{
+			Reason: fmt.Sprintf("too many connections from this device (at most %d); close some agents and try again", maxPeerConns),
+		})
+		return config.Peer{}, false
+	}
 	d.touchPeerLastSeen(peer, clientSPKI)
 	if err := codec.WriteMessage(protocol.MsgAuthResponse, env.ID, protocol.AuthResponse{
 		Authenticated: true,
 		LenderName:    d.cfg.DisplayName,
 	}); err != nil {
+		d.peerConns.release(peer.ID)
 		return config.Peer{}, false
 	}
 	return peer, true
@@ -329,6 +344,10 @@ func (pc *peerConn) controlLoop() {
 			}
 			return
 		}
+		if len(env.ID) > maxControlID {
+			pc.Close()
+			return
+		}
 		if env.Type != protocol.MsgHeartbeat && !pc.daemon.isPeerActive(pc.peer.ID) {
 			_ = pc.codec.WriteMessage(protocol.MsgError, env.ID, protocol.ErrorMessage{
 				Code:    "peer_revoked",
@@ -338,19 +357,17 @@ func (pc *peerConn) controlLoop() {
 			pc.Close()
 			return
 		}
+		if len(env.Payload) > maxControlPayload && !isChatMessage(env.Type) {
+			_ = pc.codec.WriteMessage(protocol.MsgError, env.ID, protocol.ErrorMessage{
+				Code: "bad_request", Message: "message too large", RefID: env.ID,
+			})
+			continue
+		}
 		switch env.Type {
 		case protocol.MsgHeartbeat:
 			pc.handleHeartbeat(env)
 		case protocol.MsgLeaseRequest:
-			select {
-			case pc.approvalSem <- struct{}{}:
-				pc.daemon.wg.Add(1)
-				go func(e protocol.Envelope) {
-					defer pc.daemon.wg.Done()
-					defer func() { <-pc.approvalSem }()
-					pc.handleLeaseRequest(e)
-				}(env)
-			default:
+			if !pc.startLeaseRequest(env) {
 				req, _ := protocol.DecodePayload[protocol.LeaseRequest](env)
 				_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
 					RequestID: req.RequestID,
@@ -370,19 +387,12 @@ func (pc *peerConn) controlLoop() {
 			pc.handleUnpair(env)
 		case protocol.MsgPairReverse:
 			// Dials the friend back; don't block heartbeats behind it.
-			pc.daemon.wg.Add(1)
-			go func(e protocol.Envelope) {
-				defer pc.daemon.wg.Done()
-				pc.handlePairReverse(e)
-			}(env)
+			pc.startTask(env, pc.handlePairReverse)
 		case protocol.MsgAgentsList:
 			// Detection can take seconds on the first request; don't block
 			// heartbeats behind it.
-			pc.daemon.wg.Add(1)
-			go func(e protocol.Envelope) {
-				defer pc.daemon.wg.Done()
-				pc.handleAgentsList(e)
-			}(env)
+			env.Payload = nil
+			pc.startTask(env, pc.handleAgentsList)
 		default:
 			_ = pc.codec.WriteMessage(protocol.MsgError, env.ID, protocol.ErrorMessage{
 				Code:    "unsupported_message",
@@ -391,6 +401,57 @@ func (pc *peerConn) controlLoop() {
 			})
 		}
 	}
+}
+
+// startLeaseRequest handles a lease request in the background, unless too many
+// are already being checked or waiting for the lender.
+func (pc *peerConn) startLeaseRequest(env protocol.Envelope) bool {
+	d := pc.daemon
+	select {
+	case pc.leaseRequests <- struct{}{}:
+	default:
+		return false
+	}
+	if !d.leaseRequests.take(pc.peer.ID) {
+		<-pc.leaseRequests
+		return false
+	}
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		defer func() {
+			d.leaseRequests.release(pc.peer.ID)
+			<-pc.leaseRequests
+		}()
+		pc.handleLeaseRequest(env)
+	}()
+	return true
+}
+
+// startTask runs handle in the background, or refuses env while too many run.
+func (pc *peerConn) startTask(env protocol.Envelope, handle func(protocol.Envelope)) {
+	select {
+	case pc.tasks <- struct{}{}:
+	default:
+		_ = pc.codec.WriteMessage(protocol.MsgError, env.ID, protocol.ErrorMessage{
+			Code: "busy", Message: "too many requests at once; try again in a moment", RefID: env.ID,
+		})
+		return
+	}
+	pc.daemon.wg.Add(1)
+	go func() {
+		defer pc.daemon.wg.Done()
+		defer func() { <-pc.tasks }()
+		handle(env)
+	}()
+}
+
+func isChatMessage(t protocol.MessageType) bool {
+	switch t {
+	case protocol.MsgSessionOpen, protocol.MsgSessionClose, protocol.MsgTurnRequest, protocol.MsgTurnInterrupt:
+		return true
+	}
+	return false
 }
 
 func (pc *peerConn) handleHeartbeat(env protocol.Envelope) {
@@ -466,32 +527,55 @@ func chatRemovedError(refID string) protocol.ErrorMessage {
 }
 
 // acceptDataStreams serves the API request streams. A bad stream is dropped;
-// only a closed connection ends the loop.
+// only a closed connection ends the loop. It never waits for the friend: streams
+// that are not accepted keep their buffers.
 func (pc *peerConn) acceptDataStreams() {
+	defer pc.Close()
+	unidentified := make(chan struct{}, maxUnidentifiedStreams)
 	for {
-		stream, hdr, err := protocol.AcceptTypedStream(pc.mux)
+		stream, err := pc.mux.AcceptStream()
 		if err != nil {
-			if pc.mux.IsClosed() || errors.Is(err, yamux.ErrSessionShutdown) {
-				return
-			}
-			if errors.Is(err, protocol.ErrUnknownStreamType) {
-				pc.daemon.logf("peer %s (%s): dropped a stream of an unknown type; the borrower's agent-lend is probably outdated", pc.peer.Name, pc.peer.ID)
-			}
-			continue
+			return
 		}
-		switch hdr.Type {
-		case protocol.StreamAPI:
-			if pc.daemon.proxy == nil {
-				_ = stream.Close()
-				continue
-			}
-			pc.daemon.proxy.startStream(pc, stream, hdr.SessionID)
-		case protocol.StreamChat:
-			_ = stream.SetWriteDeadline(time.Now().Add(time.Second))
-			_ = protocol.NewControlCodec(stream).WriteMessage(protocol.MsgError, "", chatRemovedError(""))
-			_ = stream.Close()
+		if pc.daemon.openStreams(pc.peer.ID) > maxPeerOpenStreams {
+			pc.daemon.logf("peer %s (%s): closed a connection that had too many streams open", pc.peer.Name, pc.peer.ID)
+			return
+		}
+		select {
+		case unidentified <- struct{}{}:
 		default:
 			_ = stream.Close()
+			continue
 		}
+		pc.daemon.wg.Add(1)
+		go func() {
+			defer pc.daemon.wg.Done()
+			defer func() { <-unidentified }()
+			pc.serveDataStream(stream)
+		}()
+	}
+}
+
+func (pc *peerConn) serveDataStream(stream *yamux.Stream) {
+	hdr, err := protocol.ReadTypedStream(stream)
+	if err != nil {
+		if errors.Is(err, protocol.ErrUnknownStreamType) {
+			pc.daemon.logf("peer %s (%s): dropped a stream of an unknown type; the borrower's agent-lend is probably outdated", pc.peer.Name, pc.peer.ID)
+		}
+		return
+	}
+	switch hdr.Type {
+	case protocol.StreamAPI:
+		if pc.daemon.proxy == nil {
+			_ = stream.Close()
+			return
+		}
+		pc.daemon.proxy.startStream(pc, stream, hdr.SessionID)
+	case protocol.StreamChat:
+		_ = stream.SetWriteDeadline(time.Now().Add(time.Second))
+		_ = protocol.NewControlCodec(stream).WriteMessage(protocol.MsgError, "", chatRemovedError(""))
+		_ = stream.Close()
+	default:
+		_ = stream.Close()
 	}
 }
