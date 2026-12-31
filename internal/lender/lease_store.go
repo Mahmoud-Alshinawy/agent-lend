@@ -21,6 +21,8 @@ const (
 	PauseNone          PauseCause = ""
 	PauseLenderReserve PauseCause = "lender_reserve"
 	PauseFiveHourBurst PauseCause = "five_hour_burst"
+	// PauseUsageCredits ends when credits are off, not when a window resets.
+	PauseUsageCredits PauseCause = "usage_credits"
 )
 
 // LeaseRecord stores numeric-only quota and lifecycle metadata for a lease.

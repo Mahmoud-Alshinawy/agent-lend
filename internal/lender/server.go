@@ -241,6 +241,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	}
 	d.quota = quota
 	d.proxy = newAPIProxy(d, opts.ProxyTransport)
+	d.syncCreditsPolicy()
 	catalogCtx, catalogCancel := context.WithCancel(context.Background())
 	d.catalogCancel = catalogCancel
 	d.syncPeers = make(chan struct{}, 1)
@@ -481,6 +482,26 @@ func (d *Server) timerLoop() {
 			return
 		case <-ticker.C:
 			d.quota.CheckTimers()
+			d.checkCredits()
+		}
+	}
+}
+
+// checkCredits applies a changed allow_usage_credits setting and, while a
+// Claude or Codex lease exists, reads again whether paid credits are on.
+// Provider responses usually answer that, so this mostly covers idle and
+// paused leases.
+func (d *Server) checkCredits() {
+	d.syncCreditsPolicy()
+	checked := map[string]bool{}
+	for _, rec := range d.quota.ListLeases() {
+		agent := leaseAgent(&rec)
+		if rec.IsTerminal() || rec.Balance.Version != 0 || checked[agent] {
+			continue
+		}
+		checked[agent] = true
+		if hasUsageCredits(agent) && d.quota.creditsStale(agent, freshReadingAge) {
+			d.goTeardown(func() { d.proxy.refreshCredits(d.agentCatalog.base, agent, freshReadingAge) })
 		}
 	}
 }
@@ -498,9 +519,16 @@ func (d *Server) handleQuotaTransition(tr QuotaTransition) {
 				FiveHourUtilization: tr.FiveHourUtilization,
 				ReservePct:          tr.ReservePct,
 			})
+			if tr.PauseCause == PauseUsageCredits {
+				// Older borrowers would keep showing the 5h reset as the time
+				// this pause ends. The status has none.
+				if rec, ok := d.quota.GetLease(tr.LeaseID); ok {
+					d.notifyPeer(tr.PeerID, protocol.MsgLeaseUsage, d.proxyLeaseStatus(rec))
+				}
+			}
 		})
 	case protocol.LeaseActive:
-		// Resumed after the 5h window reset.
+		// Resumed after the 5h window reset, or once paid credits were off.
 		d.goTeardown(func() {
 			d.notifyPeer(tr.PeerID, protocol.MsgLeasePause, protocol.LeasePause{
 				LeaseID:             tr.LeaseID,
@@ -551,9 +579,12 @@ func (d *Server) goTeardown(fn func()) {
 }
 
 // pauseText says why a lease is paused, for the borrower.
-func pauseText(cause PauseCause) string {
-	if cause == PauseFiveHourBurst {
+func pauseText(agent string, cause PauseCause) string {
+	switch cause {
+	case PauseFiveHourBurst:
 		return "this lease's 5-hour limit is used up"
+	case PauseUsageCredits:
+		return creditsOnReason(agent)
 	}
 	return "the lender's 5-hour safety reserve was reached"
 }
@@ -587,8 +618,10 @@ func (d *Server) leaseStatus(rec LeaseRecord) protocol.LeaseStatus {
 		}
 	}
 	if rec.State == protocol.LeasePaused {
-		st.ResetsAt = timePtr(rec.FiveHourResetsAt)
-		st.Reason = pauseText(rec.PauseCause)
+		if rec.PauseCause != PauseUsageCredits {
+			st.ResetsAt = timePtr(rec.FiveHourResetsAt)
+		}
+		st.Reason = pauseText(leaseAgent(&rec), rec.PauseCause)
 	} else if !rec.FiveHourResetsAt.IsZero() {
 		st.ResetsAt = timePtr(rec.FiveHourResetsAt)
 	}

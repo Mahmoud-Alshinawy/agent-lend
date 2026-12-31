@@ -368,6 +368,13 @@ func TestAPI_PeersProbeAndUsageSharingToggle(t *testing.T) {
 	var cfgs struct {
 		Lender config.LenderConfig `json:"lender_config"`
 	}
+	if code := p.lender.run(t, "", "config", "get", "lender.allow_usage_credits"); code != exitOK || strings.TrimSpace(p.lender.stdout.String()) != "false" {
+		t.Errorf("default allow_usage_credits = %q", p.lender.stdout.String())
+	}
+	p.lender.apiJSON(t, &cfgs, "api", "config", "set", "--json", `{"lender":{"allow_usage_credits":true}}`)
+	if !cfgs.Lender.AllowUsageCredits {
+		t.Errorf("allow_usage_credits was not saved: %+v", cfgs.Lender)
+	}
 	p.lender.apiJSON(t, &cfgs, "api", "config", "set", "--key", "lender.share_usage_summary", "--value", "false")
 	if cfgs.Lender.SharesUsageSummary() {
 		t.Fatalf("lender config = %+v", cfgs.Lender)

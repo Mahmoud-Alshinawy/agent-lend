@@ -343,8 +343,12 @@ func (d *Server) LendableAgents(ctx context.Context, refresh bool) ([]AgentAvail
 		}
 	}
 	list := agentAvailability(dets, d.paths, cfg)
-	if cfg.SharesUsageSummary() {
-		d.refreshCatalogUsage(ctx, list)
+	d.refreshCatalogUsage(ctx, list, cfg.SharesUsageSummary())
+	d.syncCreditsPolicy()
+	for i := range list {
+		if a := &list[i]; a.Available && d.quota.CreditsBlock(a.Name) {
+			blockForCredits(a)
+		}
 	}
 	// Window availability changes independently of cached binary detection.
 	for i := range list {
@@ -354,6 +358,21 @@ func (d *Server) LendableAgents(ctx context.Context, refresh bool) ([]AgentAvail
 	}
 	applyUsageSharing(list, cfg, d.quota)
 	return list, nil
+}
+
+// blockForCredits takes an agent off the list while its plan could charge a
+// loan to the lender's paid credits.
+func blockForCredits(a *AgentAvailability) {
+	a.Available, a.Modes, a.ProxyVersion = false, nil, 0
+	a.Reason = creditsOnReason(a.Name)
+	allow := "agent-lend config set lender.allow_usage_credits true (borrowers can then cost you money)"
+	if a.Name == "codex" {
+		a.Detail = "Codex spends credits once a plan limit is reached"
+		a.Fixes = []string{allow}
+		return
+	}
+	a.Detail = "Claude charges usage credits once a plan limit is reached"
+	a.Fixes = []string{"turn usage credits off in claude.ai Settings > Usage", "or: " + allow}
 }
 
 // usageSummaryAgents are the subscription agents whose window usage a lender
@@ -447,29 +466,45 @@ func defaultCredentialsDir() string {
 }
 
 // policyConfig returns the daemon's config with the lending policy (OpenCode
-// providers and Go, usage sharing) re-read from lender.json, so `agent-lend
+// providers and Go, usage sharing, paid credits) re-read from lender.json, so `agent-lend
 // config set` applies without a restart. If the file becomes unreadable,
-// disable OpenCode requests until repaired.
+// disable OpenCode requests and paid credits until repaired.
 func (d *Server) policyConfig() config.LenderConfig {
+	cfg, err := d.readPolicy()
+	if err != nil {
+		d.logf("lender config unreadable, disabling OpenCode until repaired: %v", err)
+	}
+	return cfg
+}
+
+// syncCreditsPolicy applies the current allow_usage_credits setting. It runs on
+// every timer tick, so it leaves reporting an unreadable file to policyConfig.
+func (d *Server) syncCreditsPolicy() {
+	cfg, _ := d.readPolicy()
+	d.quota.SetAllowCredits(cfg.AllowUsageCredits)
+}
+
+func (d *Server) readPolicy() (config.LenderConfig, error) {
 	cfg := d.cfg
 	if d.configPath == "" {
-		return cfg
+		return cfg, nil
 	}
 	fresh, err := config.LoadLenderConfig(d.configPath)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		return cfg
+		return cfg, nil
 	case err != nil:
-		d.logf("lender config unreadable, disabling OpenCode until repaired: %v", err)
 		cfg.AllowedOpenCodeProviders = nil
 		cfg.OpenCodeGoEnabled = false
-		return cfg
+		cfg.AllowUsageCredits = false
+		return cfg, err
 	}
 	cfg.AllowedOpenCodeProviders = fresh.AllowedOpenCodeProviders
 	cfg.OpenCodeProviderEndpoints = fresh.OpenCodeProviderEndpoints
 	cfg.OpenCodeGoEnabled = fresh.OpenCodeGoEnabled
 	cfg.ShareUsageSummary = fresh.ShareUsageSummary
-	return cfg
+	cfg.AllowUsageCredits = fresh.AllowUsageCredits
+	return cfg, nil
 }
 
 func (pc *peerConn) handleAgentsList(env protocol.Envelope) {

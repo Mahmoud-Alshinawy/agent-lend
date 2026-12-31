@@ -629,3 +629,14 @@ func TestWeeklyOnlyCodexBar(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestPauseWithoutResetShowsNoResumeTime(t *testing.T) {
+	now := time.Now()
+	reset := now.Add(time.Hour)
+	b := NewStatusBoard("friend", "claude")
+	b.ApplyLeaseStatus(protocol.LeaseStatus{State: protocol.LeaseActive, FiveHourKnown: true, FiveHourResetsAt: &reset})
+	b.ApplyPause(protocol.LeasePause{Paused: true, Reason: "the lender's paid Claude usage credits are on"})
+	if line := FormatStatusLine(b.Get(), now); !strings.Contains(line, "usage credits are on") || strings.Contains(line, "resumes") {
+		t.Errorf("status line = %q", line)
+	}
+}

@@ -249,15 +249,10 @@ func (e *QuotaEngine) applyWindowLocked(agent string, ws *agentWindowState, w pr
 		}
 		l.FiveHourResetsAt = window.ResetsAt
 		l.UsedFiveHourPct = min(100, l.UsedFiveHourPct+share)
-		cause, reason := PauseNone, ""
-		switch {
-		case window.UsedPct >= float64(100-e.reservePct)-1e-9:
-			cause = PauseLenderReserve
-			reason = fmt.Sprintf("lender 5h safety reserve reached for %s (%.1f%% used, %d%% reserve)", agent, window.UsedPct, e.reservePct)
-		case l.FiveHourCapPct > 0 && l.UsedFiveHourPct >= l.FiveHourCapPct-1e-9:
-			cause = PauseFiveHourBurst
-			reason = fmt.Sprintf("borrower 5h burst cap reached (%.1f%%/%.1f%%)", l.UsedFiveHourPct, l.FiveHourCapPct)
+		if l.PauseCause == PauseUsageCredits {
+			continue // a window does not decide this pause
 		}
+		cause, reason := e.fiveHourPauseLocked(l, window)
 		if cause != PauseNone && (l.State != protocol.LeasePaused || l.PauseCause != cause) {
 			l.State, l.PauseCause = protocol.LeasePaused, cause
 		} else if cause == PauseNone && l.State == protocol.LeasePaused && (l.PauseCause == PauseLenderReserve || l.PauseCause == PauseFiveHourBurst) {
@@ -270,6 +265,17 @@ func (e *QuotaEngine) applyWindowLocked(agent string, ws *agentWindowState, w pr
 		transitions = append(transitions, e.makeTransitionLocked(l, reason))
 	}
 	return transitions
+}
+
+// fiveHourPauseLocked says whether the 5h window pauses l, and why.
+func (e *QuotaEngine) fiveHourPauseLocked(l *LeaseRecord, window *accountWindow) (PauseCause, string) {
+	switch {
+	case window.UsedPct >= float64(100-e.reservePct)-1e-9:
+		return PauseLenderReserve, fmt.Sprintf("lender 5h safety reserve reached for %s (%.1f%% used, %d%% reserve)", leaseAgent(l), window.UsedPct, e.reservePct)
+	case l.FiveHourCapPct > 0 && l.UsedFiveHourPct >= l.FiveHourCapPct-1e-9:
+		return PauseFiveHourBurst, fmt.Sprintf("borrower 5h burst cap reached (%.1f%%/%.1f%%)", l.UsedFiveHourPct, l.FiveHourCapPct)
+	}
+	return PauseNone, ""
 }
 
 // finishSampleLocked commits all sample fields before dispatching callbacks.

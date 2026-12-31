@@ -55,6 +55,20 @@ func (d *Server) refreshAccountUsage(ctx context.Context, agent string) UsageRea
 	return d.quota.FreshReading(agent)
 }
 
+// refreshCredits asks the provider again whether paid credits are on, if the
+// last answer is older than maxAge. It shares the usage probe and its cooldown.
+func (p *apiProxy) refreshCredits(ctx context.Context, agent string, maxAge time.Duration) {
+	if hasUsageCredits(agent) && p.d.quota.creditsStale(agent, maxAge) {
+		p.probeAccountUsage(ctx, agent)
+	}
+}
+
+// accountUsage is one answer from a usage probe.
+type accountUsage struct {
+	windows proxypolicy.Windows
+	credits proxypolicy.Credits
+}
+
 // usageProbe is one agent's probe state, guarded by apiProxy.mu.
 type usageProbe struct {
 	inflight chan struct{} // closed when the running probe ends
@@ -74,7 +88,7 @@ func (p *apiProxy) probeAccountUsage(ctx context.Context, agent string) {
 	if p == nil || p.d == nil || p.d.quota == nil || !p.liveProbes {
 		return
 	}
-	var probe func(context.Context) (proxypolicy.Windows, error)
+	var probe func(context.Context) (accountUsage, error)
 	switch agent {
 	case "claude":
 		probe = p.probeClaudeUsage
@@ -118,12 +132,16 @@ func (p *apiProxy) probeAccountUsage(ctx context.Context, agent string) {
 
 	pctx, cancel := context.WithTimeout(ctx, usageProbeTimeout)
 	defer cancel()
-	windows, perr := probe(pctx)
+	startedAt := p.d.quota.now()
+	usage, perr := probe(pctx)
+	if perr == nil {
+		p.d.quota.ObserveExternal(agent, usage.windows)
+		p.d.quota.ObserveCredits(agent, usage.credits, startedAt)
+	}
 	switch {
-	case perr == nil && windows.Empty():
+	case perr == nil && usage.windows.Empty():
 		perr = errors.New("the provider sent no usage reading")
 	case perr == nil:
-		p.d.quota.ObserveExternal(agent, windows)
 	case ctx.Err() != nil:
 		perr = errProbeSkipped // the caller left
 	case pctx.Err() != nil:
@@ -161,38 +179,38 @@ func (p *apiProxy) finishUsageProbe(agent string, st *usageProbe, err error) {
 	}
 }
 
-func (p *apiProxy) probeClaudeUsage(ctx context.Context) (proxypolicy.Windows, error) {
+func (p *apiProxy) probeClaudeUsage(ctx context.Context) (accountUsage, error) {
 	if p.creds == nil || p.client == nil || p.claudeUsageURL == "" {
-		return proxypolicy.Windows{}, errProbeSkipped
+		return accountUsage{}, errProbeSkipped
 	}
 	cr, err := p.creds.get(ctx, proxypolicy.ClaudeUpstream())
 	if err != nil {
-		return proxypolicy.Windows{}, errProbeLogin
+		return accountUsage{}, errProbeLogin
 	}
 	auth := cr.headers["Authorization"]
 	if auth == "" {
-		return proxypolicy.Windows{}, errProbeLogin
+		return accountUsage{}, errProbeLogin
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.claudeUsageURL, nil)
 	if err != nil {
-		return proxypolicy.Windows{}, errProbeRequest
+		return accountUsage{}, errProbeRequest
 	}
 	req.Header.Set("Authorization", auth)
 	req.Header.Set("anthropic-beta", "oauth-2025-04-20")
 	req.Header.Set("User-Agent", claudeUsageUserAgent)
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return proxypolicy.Windows{}, errProbeRequest
+		return accountUsage{}, errProbeRequest
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return proxypolicy.Windows{}, fmt.Errorf("the provider answered with status %d", resp.StatusCode)
+		return accountUsage{}, fmt.Errorf("the provider answered with status %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxUsageProbeBody))
 	if err != nil {
-		return proxypolicy.Windows{}, errProbeRequest
+		return accountUsage{}, errProbeRequest
 	}
-	return parseClaudeOAuthUsage(body, p.d.quota.now().UTC()), nil
+	return accountUsage{parseClaudeOAuthUsage(body, p.d.quota.now().UTC()), parseClaudeOAuthCredits(body)}, nil
 }
 
 func parseClaudeOAuthUsage(body []byte, now time.Time) proxypolicy.Windows {
@@ -208,10 +226,14 @@ func parseClaudeOAuthUsage(body []byte, now time.Time) proxypolicy.Windows {
 		return proxypolicy.Windows{}
 	}
 	convert := func(src *oauthWindow) *proxypolicy.Window {
-		if src == nil || src.Utilization == nil || !validPct(*src.Utilization) {
+		if src == nil || src.Utilization == nil {
 			return nil
 		}
-		w := &proxypolicy.Window{UsedPct: *src.Utilization}
+		used, ok := proxypolicy.UsedPercent(*src.Utilization)
+		if !ok {
+			return nil
+		}
+		w := &proxypolicy.Window{UsedPct: used}
 		if src.ResetsAt != "" {
 			if t, err := time.Parse(time.RFC3339Nano, src.ResetsAt); err == nil && t.After(now) {
 				w.ResetsAt = t.UTC()
@@ -225,9 +247,46 @@ func parseClaudeOAuthUsage(body []byte, now time.Time) proxypolicy.Windows {
 	}
 }
 
-func (p *apiProxy) probeCodexUsage(ctx context.Context) (proxypolicy.Windows, error) {
+// parseClaudeOAuthCredits reads extra_usage.is_enabled, which Anthropic's Agent
+// SDK describes as false while extra usage can't cover requests. A null
+// extra_usage means the plan has none. spend.enabled only decides when
+// extra_usage does not; that it means the same is inferred.
+func parseClaudeOAuthCredits(body []byte) proxypolicy.Credits {
+	var doc struct {
+		ExtraUsage json.RawMessage `json:"extra_usage"`
+		Spend      json.RawMessage `json:"spend"`
+	}
+	if json.Unmarshal(body, &doc) != nil {
+		return proxypolicy.CreditsUnknown
+	}
+	var extra *struct {
+		Enabled *bool `json:"is_enabled"`
+	}
+	var spend *struct {
+		Enabled *bool `json:"enabled"`
+	}
+	extraOK := len(doc.ExtraUsage) > 0 && json.Unmarshal(doc.ExtraUsage, &extra) == nil
+	_ = json.Unmarshal(doc.Spend, &spend)
+	state := func(on bool) proxypolicy.Credits {
+		if on {
+			return proxypolicy.CreditsOn
+		}
+		return proxypolicy.CreditsOff
+	}
+	switch {
+	case extraOK && extra != nil && extra.Enabled != nil:
+		return state(*extra.Enabled)
+	case spend != nil && spend.Enabled != nil:
+		return state(*spend.Enabled)
+	case extraOK && extra == nil:
+		return proxypolicy.CreditsOff
+	}
+	return proxypolicy.CreditsUnknown
+}
+
+func (p *apiProxy) probeCodexUsage(ctx context.Context) (accountUsage, error) {
 	if p.creds == nil || p.creds.run == nil {
-		return proxypolicy.Windows{}, errProbeSkipped
+		return accountUsage{}, errProbeSkipped
 	}
 	raw, err := p.creds.run(ctx, refreshCmd{
 		name: p.creds.codexBin,
@@ -238,37 +297,39 @@ func (p *apiProxy) probeCodexUsage(ctx context.Context) (proxypolicy.Windows, er
 		doneMarker: `"id":2`,
 	})
 	if err != nil || ctx.Err() != nil {
-		return proxypolicy.Windows{}, errors.New("the Codex CLI did not report usage")
+		return accountUsage{}, errors.New("the Codex CLI did not report usage")
 	}
-	return codexAccountWindows(raw, p.d.quota.now().UTC()), nil
+	return accountUsage{codexAccountWindows(raw, p.d.quota.now().UTC()), codexAccountCredits(raw)}, nil
 }
 
-func (p *apiProxy) probeOpenCodeGoUsage(ctx context.Context) (proxypolicy.Windows, error) {
+func (p *apiProxy) probeOpenCodeGoUsage(ctx context.Context) (accountUsage, error) {
 	if p.goBillingBlocked.Load() || !p.d.policyConfig().OpenCodeGoEnabled {
-		return proxypolicy.Windows{}, errProbeSkipped
+		return accountUsage{}, errProbeSkipped
 	}
 	select {
 	case p.goSlot <- struct{}{}:
 		defer func() { <-p.goSlot }()
 	default:
-		return proxypolicy.Windows{}, errProbeSkipped
+		return accountUsage{}, errProbeSkipped
 	}
 	up, err := proxypolicy.OpenCodeUpstream(proxypolicy.OpenCodeGoProvider, nil)
 	if err != nil {
-		return proxypolicy.Windows{}, errProbeRequest
+		return accountUsage{}, errProbeRequest
 	}
 	creds, err := p.creds.get(ctx, up)
 	if err != nil {
-		return proxypolicy.Windows{}, errProbeLogin
+		return accountUsage{}, errProbeLogin
 	}
 	u, err := p.readOpenCodeGoUsage(ctx, creds)
 	if err != nil {
-		return proxypolicy.Windows{}, errProbeRequest
+		return accountUsage{}, errProbeRequest
 	}
-	return u.windows(), nil
+	return accountUsage{windows: u.windows()}, nil
 }
 
-func (d *Server) refreshCatalogUsage(ctx context.Context, list []AgentAvailability) {
+// refreshCatalogUsage reads what the agent list needs: whether paid credits are
+// on, and the usage windows if the lender shares them.
+func (d *Server) refreshCatalogUsage(ctx context.Context, list []AgentAvailability, share bool) {
 	if d == nil || d.proxy == nil || !d.proxy.liveProbes || d.quota == nil {
 		return
 	}
@@ -287,7 +348,8 @@ func (d *Server) refreshCatalogUsage(ctx context.Context, list []AgentAvailabili
 			continue
 		}
 		r := d.quota.FreshReading(a.Name)
-		if r.FiveHour != nil && r.SevenDay != nil {
+		if (!share || r.FiveHour != nil && r.SevenDay != nil) &&
+			(!hasUsageCredits(a.Name) || !d.quota.creditsStale(a.Name, freshReadingAge)) {
 			continue
 		}
 		agent := a.Name

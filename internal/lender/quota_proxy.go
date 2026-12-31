@@ -1,6 +1,7 @@
 package lender
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/protocol"
@@ -87,8 +88,10 @@ func (e *QuotaEngine) proxyQuotaProblem(r LeaseRecord) string {
 		return "incomplete generation usage; some account movement cannot be attributed to this lease. Generation blocked. Request a new lease with --new for lender approval."
 	}
 	current := e.AgentReading(leaseAgent(&r), freshReadingAge)
-	if current.SevenDay != nil && current.SevenDay.UsedPct >= 100 {
+	if used := e.weeklyUsed(leaseAgent(&r)); used >= 100 {
 		return "the lender's weekly quota has been used up; wait for the weekly reset"
+	} else if used >= weeklyStopPct-1e-9 {
+		return fmt.Sprintf("the lender's weekly quota is almost used up, and lending stops at %d%%; wait for the weekly reset", weeklyStopPct)
 	}
 	var window string
 	switch {

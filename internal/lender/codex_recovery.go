@@ -103,10 +103,14 @@ func codexAccountWindows(raw []byte, now time.Time) proxypolicy.Windows {
 			default:
 				continue
 			}
-			if *dst != nil || v.UsedPercent == nil || !validPct(*v.UsedPercent) {
+			if *dst != nil || v.UsedPercent == nil {
 				return proxypolicy.Windows{}
 			}
-			w := &proxypolicy.Window{UsedPct: *v.UsedPercent}
+			used, ok := proxypolicy.UsedPercent(*v.UsedPercent)
+			if !ok {
+				return proxypolicy.Windows{}
+			}
+			w := &proxypolicy.Window{UsedPct: used}
 			if v.ResetsAt != nil {
 				w.ResetsAt = time.Unix(*v.ResetsAt, 0).UTC()
 				if !w.ResetsAt.After(now) || w.ResetsAt.After(now.Add(time.Duration(v.WindowDurationMins)*time.Minute)) {
@@ -118,4 +122,38 @@ func codexAccountWindows(raw []byte, now time.Time) proxypolicy.Windows {
 		return out
 	}
 	return proxypolicy.Windows{}
+}
+
+// codexAccountCredits reads the credits of the same reply. Codex writes null
+// for an account without credits (inferred); an older CLI omits the field.
+func codexAccountCredits(raw []byte) proxypolicy.Credits {
+	type credits struct {
+		Credits json.RawMessage `json:"credits"`
+	}
+	for _, line := range bytes.Split(raw, []byte("\n")) {
+		var reply struct {
+			ID     int
+			Error  json.RawMessage
+			Result struct {
+				RateLimits          credits
+				RateLimitsByLimitID map[string]credits
+			}
+		}
+		if json.Unmarshal(line, &reply) != nil || reply.ID != 2 || reply.Error != nil {
+			continue
+		}
+		out := proxypolicy.CreditsUnknown
+		for _, c := range []credits{reply.Result.RateLimits, reply.Result.RateLimitsByLimitID["codex"]} {
+			var v *struct{ HasCredits, Unlimited bool }
+			if len(c.Credits) == 0 || json.Unmarshal(c.Credits, &v) != nil {
+				continue
+			}
+			if v != nil && (v.HasCredits || v.Unlimited) {
+				return proxypolicy.CreditsOn
+			}
+			out = proxypolicy.CreditsOff
+		}
+		return out
+	}
+	return proxypolicy.CreditsUnknown
 }

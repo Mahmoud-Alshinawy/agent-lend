@@ -9,6 +9,7 @@ import (
 const (
 	RefusalReserve   = "reserve"   // lender's 5h window is at its reserve
 	RefusalCap       = "cap"       // this lease's 5h cap is used up
+	RefusalCredits   = "credits"   // the request could be charged to the lender's paid credits
 	RefusalBusy      = "busy"      // too many requests in flight
 	RefusalEnded     = "ended"     // lease revoked, released or expired
 	RefusalForbidden = "forbidden" // method/path not allowlisted

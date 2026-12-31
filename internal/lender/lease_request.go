@@ -110,8 +110,9 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		}
 		// Refuse, without a popup, a lease that would start inside the
 		// reserve. On a cold start the first response carries the windows.
-		reading = pc.daemon.quota.Reading(freshReadingAge)
-		if reason, resetsAt := pc.daemon.quota.noQuotaReason(reading); reason != "" {
+		var reason string
+		var resetsAt *time.Time
+		if reading, reason, resetsAt = pc.daemon.accountProblem(agent); reason != "" {
 			refuse(reason, resetsAt)
 			return
 		}
@@ -137,8 +138,9 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 	}
 
 	if agent == "codex" {
-		reading = pc.daemon.quota.AgentReading(agent, freshReadingAge)
-		if reason, reset := pc.daemon.quota.noQuotaReason(reading); reason != "" {
+		var reason string
+		var reset *time.Time
+		if reading, reason, reset = pc.daemon.accountProblem(agent); reason != "" {
 			refuse(reason, reset)
 			return
 		}
@@ -218,6 +220,9 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 			autoApprovedByPolicy = true
 		case errors.Is(err, errOverTrustLimit):
 			overTrustLimit = true
+		case errors.Is(err, errUsageCreditsOn):
+			refuse(creditsOnReason(agent), nil)
+			return
 		default:
 			deny(fmt.Sprintf("create lease failed: %v", err))
 			return
@@ -243,7 +248,10 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 			deny(reasonPeerRevoked)
 			return
 		}
-		if rec, err = create(params); err != nil {
+		if rec, err = create(params); errors.Is(err, errUsageCreditsOn) {
+			refuse(creditsOnReason(agent), nil)
+			return
+		} else if err != nil {
 			deny(fmt.Sprintf("create lease failed: %v", err))
 			return
 		}
@@ -297,6 +305,26 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 	}
 }
 
+// accountProblem says why the account can't start a loan now: no quota to lend,
+// or paid credits that a loan could spend. Credits that can't be read don't
+// refuse the lease; its requests check again (QuotaEngine.creditsProblem).
+func (d *Server) accountProblem(agent string) (UsageReading, string, *time.Time) {
+	reading := d.quota.FreshReading(agent)
+	if reason, reset := d.quota.noQuotaReason(reading); reason != "" {
+		return reading, reason, reset
+	}
+	d.syncCreditsPolicy()
+	ctx, cancel := context.WithTimeout(context.Background(), usageProbeTimeout)
+	d.proxy.refreshCredits(ctx, agent, usageProbeCooldown)
+	cancel()
+	if d.quota.CreditsBlock(agent) {
+		return reading, creditsOnReason(agent), nil
+	}
+	reading = d.quota.FreshReading(agent)
+	reason, reset := d.quota.noQuotaReason(reading)
+	return reading, reason, reset
+}
+
 // askLender puts the request in front of the lender. It returns "" if the lender
 // approved it, or why there is no lease.
 func (pc *peerConn) askLender(agent, model string, req protocol.LeaseRequest, snap QuotaSnapshot, reading UsageReading, dur time.Duration, overTrustLimit bool) string {
@@ -320,6 +348,9 @@ func (pc *peerConn) askLender(agent, model string, req protocol.LeaseRequest, sn
 	maxUSD := req.MaxUSD
 	if req.Budget > 0 {
 		maxUSD = req.Budget.Float64()
+	}
+	if d.quota.allowedCredits(agent) {
+		popup.Body += "\nPaid credits are on and you allow lending them: this lease can cost you money."
 	}
 	popup.Details = &platform.ApprovalDetails{
 		PeerID:          pc.peer.ID,

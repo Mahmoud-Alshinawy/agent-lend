@@ -134,7 +134,7 @@ func TestRecoveryProxy(t *testing.T) {
 		case 3:
 			pct = "null"
 		case 4:
-			pct = "101"
+			pct = "-1"
 		case 5:
 			reset = h.clock.Now().Add(-time.Hour).Unix()
 		case 6:

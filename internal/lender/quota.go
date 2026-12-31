@@ -74,6 +74,8 @@ type QuotaEngine struct {
 
 	leases       map[string]*LeaseRecord
 	agentWindows map[string]*agentWindowState
+	credits      map[string]*creditState // by agent, see quota_credits.go
+	allowCredits bool
 	// Claude uses the embedded state for legacy snapshot compatibility.
 	agentWindowState
 	snapshotPath string
@@ -127,6 +129,7 @@ func NewQuotaEngine(store *LeaseStore, reservePct int, opts ...QuotaOption) (*Qu
 		now:          time.Now,
 		leases:       make(map[string]*LeaseRecord),
 		agentWindows: make(map[string]*agentWindowState),
+		credits:      make(map[string]*creditState),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -223,6 +226,11 @@ func (e *QuotaEngine) CreateLease(p LeaseCreateParams) (LeaseRecord, error) {
 	agent := p.Agent
 	if agent == "" {
 		agent = "claude"
+	}
+	// The lender may have taken a while to approve.
+	if e.creditsBlockLocked(agent) {
+		e.mu.Unlock()
+		return LeaseRecord{}, errUsageCreditsOn
 	}
 	if p.AutoApproveRule != nil {
 		var ok bool
@@ -450,7 +458,9 @@ func (e *QuotaEngine) isReserveBreachedLocked() bool {
 func (e *QuotaEngine) makeTransitionLocked(rec *LeaseRecord, reason string) QuotaTransition {
 	var resetsAt *time.Time
 	if rec.State == protocol.LeasePaused {
-		resetsAt = timePtr(rec.FiveHourResetsAt)
+		if rec.PauseCause != PauseUsageCredits {
+			resetsAt = timePtr(rec.FiveHourResetsAt)
+		}
 	} else if !rec.LastResetsAt.IsZero() {
 		t := rec.LastResetsAt
 		resetsAt = &t

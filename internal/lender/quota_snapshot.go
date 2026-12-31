@@ -1,6 +1,7 @@
 package lender
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/config"
@@ -181,7 +182,7 @@ func (q *QuotaEngine) reconcileLease(rec *LeaseRecord, stored rateSnapshotDoc, n
 		return
 	}
 	rec.FiveHourResetsAt = five.ResetsAt
-	if five.UsedPct >= float64(100-q.reservePct)-1e-9 {
+	if five.UsedPct >= float64(100-q.reservePct)-1e-9 && rec.PauseCause != PauseUsageCredits {
 		rec.State, rec.PauseCause = protocol.LeasePaused, PauseLenderReserve
 	}
 }
@@ -219,14 +220,18 @@ func (e *QuotaEngine) AgentReading(agent string, maxAge time.Duration) UsageRead
 }
 
 // noQuotaReason explains why the lender cannot lend right now, or returns
-// "" when the reading leaves room. It refuses inside the 5h reserve and when
-// the weekly window is used up.
+// "" when the reading leaves room. It refuses inside the 5h reserve and inside
+// the weekly margin.
 func (e *QuotaEngine) noQuotaReason(r UsageReading) (string, *time.Time) {
 	if w := r.FiveHour; w != nil && w.UsedPct >= float64(100-e.ReservePct())-1e-9 {
 		return "Lender has no quota to lend until " + clockTime(w.ResetsAt) + ".", timePtr(w.ResetsAt)
 	}
-	if w := r.SevenDay; w != nil && w.UsedPct >= 100-1e-9 {
-		return "Lender has no quota to lend until " + clockTime(w.ResetsAt) + " (weekly limit reached).", timePtr(w.ResetsAt)
+	if w := r.SevenDay; w != nil && w.UsedPct >= weeklyStopPct-1e-9 {
+		limit := "weekly limit reached"
+		if w.UsedPct < 100-1e-9 {
+			limit = fmt.Sprintf("lending stops at %d%% of the weekly limit", weeklyStopPct)
+		}
+		return "Lender has no quota to lend until " + clockTime(w.ResetsAt) + " (" + limit + ").", timePtr(w.ResetsAt)
 	}
 	return "", nil
 }

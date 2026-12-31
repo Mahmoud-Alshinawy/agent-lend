@@ -144,8 +144,12 @@ func (b *StatusBoard) ApplyPause(p protocol.LeasePause) {
 			st.ResetsAt = time.Time{}
 			st.UsedPct = 0
 		}
-		if p.ResetsAt != nil && p.Paused {
-			st.ResetsAt = *p.ResetsAt
+		if p.Paused {
+			// Without a time, an earlier reset is not when this pause ends.
+			st.ResetsAt = time.Time{}
+			if p.ResetsAt != nil {
+				st.ResetsAt = *p.ResetsAt
+			}
 		}
 		if p.FiveHourUtilization > 0 {
 			st.FiveHourPct, st.HaveFiveHour = p.FiveHourUtilization, true

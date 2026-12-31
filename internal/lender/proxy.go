@@ -75,6 +75,8 @@ type apiProxy struct {
 	liveProbes     bool
 	claudeUsageURL string
 	usageProbes    map[string]*usageProbe
+	// generating counts an account's running plan generations.
+	generating map[string]*accountGenerations
 }
 
 type proxyLease struct {
@@ -163,6 +165,106 @@ func (p *apiProxy) closeLease(id string) {
 	p.mu.Unlock()
 	for _, c := range running {
 		_ = c.stream.Close()
+	}
+}
+
+// cutAccount stops every request of the account's plan leases except call. The
+// leases stay: queued requests see their new state.
+func (p *apiProxy) cutAccount(agent string, call *proxyCall) {
+	var running []*proxyCall
+	for _, rec := range p.d.quota.ListLeases() {
+		if rec.IsTerminal() || rec.Balance.Version != 0 || leaseAgent(&rec) != agent {
+			continue
+		}
+		p.mu.Lock()
+		if pl := p.leases[rec.ID]; pl != nil {
+			for c := range pl.active {
+				if c == call {
+					continue
+				}
+				c.cancel()
+				if c.running {
+					running = append(running, c)
+				}
+			}
+		}
+		p.mu.Unlock()
+	}
+	for _, c := range running {
+		_ = c.stream.Close()
+	}
+}
+
+// observeCredits records what a response says about paid credits. It reports
+// true if they are being charged without the lender's consent, after stopping
+// the account's other requests.
+func (p *apiProxy) observeCredits(agent string, c proxypolicy.Credits, startedAt time.Time, call *proxyCall) bool {
+	if c == proxypolicy.CreditsUnknown {
+		return false
+	}
+	p.d.syncCreditsPolicy()
+	p.d.quota.ObserveCredits(agent, c, startedAt)
+	if c != proxypolicy.CreditsInUse || !p.d.quota.CreditsBlock(agent) {
+		return false
+	}
+	p.d.logf("proxy: a borrowed request was charged to the paid %s credits; stopped the account's leases", agent)
+	p.cutAccount(agent, call)
+	return true
+}
+
+func responseCredits(up proxypolicy.Upstream, resp *http.Response, receivedAt time.Time) proxypolicy.Credits {
+	switch up.Agent {
+	case "claude":
+		return proxypolicy.ParseClaudeCredits(resp.Header)
+	case "codex":
+		served := resp.StatusCode >= 200 && resp.StatusCode < 300
+		return proxypolicy.CodexCreditsCharged(proxypolicy.ParseCodexCredits(resp.Header), proxypolicy.ParseCodexHeaders(resp.Header, receivedAt), served)
+	}
+	return proxypolicy.CreditsUnknown
+}
+
+type accountGenerations struct {
+	n    int
+	done chan struct{} // closed when one ends
+}
+
+// enterGeneration admits a generation on the account, one at a time close to
+// a plan limit: parallel requests of all leases could pass it together before
+// the first reports its usage. It returns nil if none ended within slotWait or
+// ctx did.
+func (p *apiProxy) enterGeneration(ctx context.Context, agent string) func() {
+	timer := time.NewTimer(p.slotWait)
+	defer timer.Stop()
+	for {
+		p.mu.Lock()
+		if p.generating == nil {
+			p.generating = map[string]*accountGenerations{}
+		}
+		g := p.generating[agent]
+		if g == nil {
+			g = &accountGenerations{done: make(chan struct{})}
+			p.generating[agent] = g
+		}
+		if g.n == 0 || !p.d.quota.nearLimit(agent) {
+			g.n++
+			p.mu.Unlock()
+			return func() {
+				p.mu.Lock()
+				g.n--
+				close(g.done)
+				g.done = make(chan struct{})
+				p.mu.Unlock()
+			}
+		}
+		done := g.done
+		p.mu.Unlock()
+		select {
+		case <-done:
+		case <-timer.C:
+			return nil
+		case <-ctx.Done():
+			return nil
+		}
 	}
 }
 
@@ -461,10 +563,19 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID string
 		p.mu.Unlock()
 	}()
 
+	generation := rt.Path == "/responses" || rt.Path == "/responses/compact" || rt.Path == "/v1/messages"
+	if rec.Balance.Version == 0 && hasUsageCredits(leaseAgent(&rec)) && (generation || rec.PauseCause == PauseUsageCredits) {
+		p.d.syncCreditsPolicy()
+		maxAge := freshReadingAge
+		if rec.PauseCause == PauseUsageCredits || p.d.quota.nearLimit(leaseAgent(&rec)) {
+			maxAge = usageProbeCooldown
+		}
+		p.refreshCredits(ctx, leaseAgent(&rec), maxAge)
+	}
 	if r, blocked := p.admit(leaseID); blocked {
 		// The triggering request remains refused, even on a successful
 		// read. A retry must pass all admission and accounting checks.
-		if r.status == http.StatusTooManyRequests && r.resetsAt.IsZero() && rec.Agent == "codex" &&
+		if r.status == http.StatusTooManyRequests && r.resetsAt.IsZero() && r.kind != proxypolicy.RefusalCredits && rec.Agent == "codex" &&
 			(rt.Path == "/responses" || (rt.Path == "/models" && len(body) == 0)) {
 			r.message = p.recoverCodexQuota(ctx, leaseID)
 		}
@@ -486,10 +597,24 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID string
 		return
 	}
 	defer func() { <-pl.sem }()
+	planGeneration := generation && rec.Balance.Version == 0 && hasUsageCredits(leaseAgent(&rec))
+	if planGeneration {
+		leave := p.enterGeneration(ctx, leaseAgent(&rec))
+		if leave == nil && ctx.Err() == nil {
+			refuse(refusal{status: http.StatusTooManyRequests, kind: proxypolicy.RefusalBusy, message: "agent-lend: the lender's plan is close to its limit, so requests run one at a time; try again"})
+			return
+		}
+		if leave != nil {
+			defer leave()
+		}
+	}
 	// The lease may have paused or ended while we queued.
 	if r, blocked := p.admit(leaseID); blocked {
 		refuse(r)
 		return
+	}
+	if ctx.Err() != nil {
+		return // cut, and already allowed again
 	}
 	p.mu.Lock()
 	call.running = true
@@ -503,12 +628,16 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID string
 		p.serveUSD(ctx, stream, rec, up, rt, model, body)
 		return
 	}
-	generation := rt.Path == "/responses" || rt.Path == "/responses/compact" || rt.Path == "/v1/messages"
 	limited := generation && rec.MaxTokens > 0
 	if generation {
 		latest, _ := p.d.quota.GetLease(leaseID)
 		if msg := p.d.quota.proxyQuotaProblem(latest); msg != "" {
 			refuse(refusal{status: http.StatusForbidden, kind: proxypolicy.RefusalForbidden, message: "agent-lend: " + msg})
+			return
+		}
+		// Without live probes (tests) there is nobody to ask.
+		if msg := p.d.quota.creditsProblem(leaseAgent(&rec)); msg != "" && p.liveProbes {
+			refuse(refusal{status: http.StatusTooManyRequests, kind: proxypolicy.RefusalCredits, message: "agent-lend: " + msg})
 			return
 		}
 		if limited {
@@ -552,7 +681,21 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID string
 	// A relative reset is measured from header receipt, not the end of a
 	// potentially long response stream.
 	receivedAt := p.d.quota.now()
+	if p.observeCredits(up.Agent, responseCredits(up, resp, receivedAt), startedAt, call) {
+		cancel()
+		if limited {
+			p.d.quota.unconfirmedTokenRequest(leaseID)
+		}
+		p.account(leaseID, up, resp, nil, startedAt, receivedAt, false)
+		p.pushUsage(leaseID)
+		refuse(refusal{status: http.StatusTooManyRequests, kind: proxypolicy.RefusalCredits, message: creditsRefusal(up.Agent)})
+		return
+	}
 	n, scan := p.relay(ctx, stream, resp, secrets)
+	if scan != nil && up.Agent == "codex" {
+		served := resp.StatusCode >= 200 && resp.StatusCode < 300
+		p.observeCredits(up.Agent, proxypolicy.CodexCreditsCharged(scan.CodexCredits, scan.CodexWindows, served), startedAt, call)
+	}
 	logLine(method, path, resp.StatusCode, n, model)
 	if limited && resp.StatusCode >= 300 {
 		// Only explicit rejections release the hold. A timeout or
@@ -614,6 +757,9 @@ func (p *apiProxy) admit(leaseID string) (refusal, bool) {
 		return refusal{status: http.StatusForbidden, kind: proxypolicy.RefusalEnded, message: "agent-lend: the lease has expired"}, true
 	}
 	if rec.State == protocol.LeasePaused {
+		if rec.PauseCause == PauseUsageCredits {
+			return refusal{status: http.StatusTooManyRequests, kind: proxypolicy.RefusalCredits, message: creditsRefusal(leaseAgent(&rec))}, true
+		}
 		kind := proxypolicy.RefusalReserve
 		if rec.PauseCause == PauseFiveHourBurst {
 			kind = proxypolicy.RefusalCap
@@ -621,6 +767,10 @@ func (p *apiProxy) admit(leaseID string) (refusal, bool) {
 		return refusal{status: http.StatusTooManyRequests, kind: kind, message: proxypolicy.RefusalMessage(kind, rec.FiveHourResetsAt, time.Now()), resetsAt: rec.FiveHourResetsAt}, true
 	}
 	return refusal{}, false
+}
+
+func creditsRefusal(agent string) string {
+	return "agent-lend: paused because " + creditsOnReason(agent) + "; resumes when that changes"
 }
 
 func (r refusal) Error() string { return r.message }
@@ -843,7 +993,9 @@ func (d *Server) proxyLeaseStatus(rec LeaseRecord) protocol.LeaseStatus {
 	if w := r.FiveHour; w != nil && rec.MissingFiveHour < 2 {
 		st.FiveHourKnown = true
 		st.FiveHourUtilization = w.UsedPct
-		st.FiveHourResetsAt = timePtr(w.ResetsAt)
+		if rec.PauseCause != PauseUsageCredits { // borrowers show it as the resume time
+			st.FiveHourResetsAt = timePtr(w.ResetsAt)
+		}
 	}
 	if w := r.SevenDay; w != nil && rec.MissingWeekly < 2 {
 		st.WeeklyKnown = true
