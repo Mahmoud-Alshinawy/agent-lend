@@ -84,6 +84,8 @@ A pause blocks new requests but lets running ones finish. Ending a lease cuts ru
 3. The lender saves the borrower with a hash of a new bearer token. The borrower saves the lender with the token itself.
 4. If the joining computer can lend too, it includes a reverse invite and the lender pairs back. If that fails, the pairing stays one-way and can be completed later.
 
+A saved computer is identified by its key, not its name. Pairing again with the same key updates its records and replaces its token. A different key never replaces a record: if its name is taken, it is saved as "alice (2)", and a friend cannot change its own saved name later. A borrower shows its certificate when it pairs. Older versions show none, so each pairing with them makes a new borrower record. `config.FindPeers` resolves typed names and reports an ambiguous one instead of guessing.
+
 A code works once, lasts 5 minutes and is discarded after 5 failed attempts. The code for this is in `internal/trust/pairing.go`, `internal/lender/peer_connection.go` and `internal/borrower/conn.go`.
 
 Removing a peer also tells the other side. If a lender is unreachable, the removal is queued and retried by the daemon.
@@ -134,6 +136,8 @@ Leases survive a daemon restart, except chat leases saved by an older version, w
 | Data | `ratelimits.json` | last known account usage |
 | Data | `cert.pem`, `key.pem` | this computer's identity |
 | Data | `control.json`, `control.sock` | how the CLI finds its daemon |
+
+The CLI and the daemon both change `peers.json`, `pending_unpair.json` and `borrowed.json`. Change them only through `config.UpdatePeers` and the `LeaseBook` methods, which hold a lock file next to them (such as `peers.json.lock`) from reading to saving.
 
 If the data path is too long for a Unix socket, `control.sock` goes in the temp folder.
 
