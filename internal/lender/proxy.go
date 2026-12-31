@@ -77,6 +77,9 @@ type proxyLease struct {
 type proxyCall struct {
 	stream net.Conn
 	cancel context.CancelFunc
+	// running is set once the call holds a slot; until then an ending lease
+	// answers it with a refusal rather than a cut stream.
+	running bool
 }
 
 func newAPIProxy(d *Server, rt http.RoundTripper) *apiProxy {
@@ -127,20 +130,23 @@ func (p *apiProxy) lease(id string, limit int) *proxyLease {
 	return pl
 }
 
-// closeLease cuts every in-flight stream of a lease (revoke, expiry, release).
+// closeLease cuts every in-flight stream of a lease (revoke, expiry, release)
+// and wakes its queued requests, which refuse themselves.
 func (p *apiProxy) closeLease(id string) {
 	p.mu.Lock()
 	pl := p.leases[id]
 	delete(p.leases, id)
-	var calls []*proxyCall
+	var running []*proxyCall
 	if pl != nil {
 		for c := range pl.active {
-			calls = append(calls, c)
+			c.cancel()
+			if c.running {
+				running = append(running, c)
+			}
 		}
 	}
 	p.mu.Unlock()
-	for _, c := range calls {
-		c.cancel()
+	for _, c := range running {
 		_ = c.stream.Close()
 	}
 }
@@ -375,6 +381,10 @@ func (p *apiProxy) handleStream(pc *peerConn, stream net.Conn, leaseID string) {
 		refuse(refusal{status: http.StatusTooManyRequests, kind: proxypolicy.RefusalBusy, message: fmt.Sprintf("agent-lend: in-flight request limit reached (%d); try again", limit)})
 		return
 	case <-ctx.Done():
+		timer.Stop()
+		if r, blocked := p.admit(leaseID); blocked {
+			refuse(r)
+		}
 		return
 	}
 	defer func() { <-pl.sem }()
@@ -383,6 +393,9 @@ func (p *apiProxy) handleStream(pc *peerConn, stream net.Conn, leaseID string) {
 		refuse(r)
 		return
 	}
+	p.mu.Lock()
+	call.running = true
+	p.mu.Unlock()
 
 	if rec.Agent == openCodeGo {
 		p.serveOpenCodeGo(ctx, stream, rec, up, rt, req, body, model, refuse, logLine)

@@ -497,6 +497,41 @@ func TestProxyRevokeCutsStreamsPauseDoesNot(t *testing.T) {
 	}
 }
 
+func TestProxyRevokeAnswersQueuedRequest(t *testing.T) {
+	h := newProxyHarness(t, nil)
+	started, release := slowUpstream(h)
+	defer release()
+	h.d.proxy.slotWait = 10 * time.Second
+	send := func() net.Conn {
+		s := h.open(h.leaseID)
+		body := borrowerBody("claude-haiku-4-5")
+		fmt.Fprintf(s, "POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+		_ = s.SetReadDeadline(time.Now().Add(3 * time.Second))
+		return s
+	}
+	for i := 0; i < proxypolicy.MaxInFlight; i++ {
+		defer send().Close()
+		<-started
+	}
+	queued := send()
+	defer queued.Close()
+	eventually(t, "a queued request", func() bool {
+		h.d.proxy.mu.Lock()
+		defer h.d.proxy.mu.Unlock()
+		return len(h.d.proxy.leases[h.leaseID].active) == proxypolicy.MaxInFlight+1
+	})
+	if _, err := h.d.RevokeLease(h.leaseID, "test"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(queued), nil)
+	if err != nil {
+		t.Fatalf("queued request was cut: %v", err)
+	}
+	if resp.StatusCode != http.StatusForbidden || resp.Header.Get(protocol.HeaderRefusal) != proxypolicy.RefusalEnded {
+		t.Errorf("queued request: %d %v", resp.StatusCode, resp.Header)
+	}
+}
+
 func TestCredStoreRefreshWindowAndRateLimit(t *testing.T) {
 	now := time.Now()
 	exp := now.Add(6 * time.Minute)
