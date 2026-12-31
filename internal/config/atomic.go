@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -76,8 +77,10 @@ func renameAtomic(src, dst string) error {
 	if err == nil || runtime.GOOS != "windows" {
 		return err
 	}
-	for i := 0; i < 8; i++ {
-		time.Sleep(time.Duration(i+1) * 10 * time.Millisecond)
+	// A busy reader can win many times in a row, so keep trying for a while: a
+	// failed save would lose the user's change.
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		time.Sleep(time.Duration(5+rand.IntN(20)) * time.Millisecond)
 		if err = os.Rename(src, dst); err == nil {
 			return nil
 		}
