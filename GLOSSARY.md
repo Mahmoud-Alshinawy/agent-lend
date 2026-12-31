@@ -27,11 +27,12 @@ These are the words the code, CLI and docs use. [ARCHITECTURE.md](ARCHITECTURE.m
 - **Quota window**: a period over which a provider measures subscription use, here five hours or one week.
 - **Reserve**: the share of the lender's five-hour window that borrowers cannot use (25% by default).
 - **Weekly margin**: the last 5% of the lender's weekly window, which is never lent.
-- **Paid credits**: money a Claude or Codex plan can spend after its limits ("usage credits" on Claude). Such a plan is not lent while they are on, unless the lender allows it.
+- **Paid credits**: money a Claude or Codex plan can spend after its limits ("usage credits" on Claude). Borrowers can use only the included usage, unless the lender allows more.
 - **Percentage cap**: the share of a quota window that one lease may use.
 - **Spend limit**: the most money, in US dollars, that one lease may use on a paid API account.
 - **Rollover**: letting a lease continue after the lender's weekly window resets.
-- **Pause**: a temporary stop at a five-hour limit or because of paid credits; the lease resumes when that window resets or the credits are off.
+- **Pause**: a temporary stop at a five-hour limit, or because paid credits were charged; the lease resumes when that window resets or a new reading shows room.
+- **Stop line**: the usage at which lending stops, in percent of a limit. It is lower while paid credits are on.
 - **Revoke**: the lender ends a lease early.
 - **Release**: the borrower gives a lease back early.
 - **Expire**: a lease ends because its time or one of its final limits ran out.

@@ -138,7 +138,7 @@ A **cap** limits how much a lease can use. A **reserve** sets aside part of the 
 
 With a 25% reserve, borrowing pauses at 75% account usage. Starting at 40% leaves room for the full 5% lease. Starting at 72% leaves just three percentage points.
 
-Lending also stops at 95% of the weekly quota. From 90% of either quota, borrowed requests run one at a time.
+Lending also stops at 95% of the weekly quota. From 90% of either quota, borrowed requests run one at a time. If your account has paid credits on, lending stops earlier: see [Could a session cost money?](#faq)
 
 These figures are estimates. Other account activity and delayed readings can affect them. Agent-lend checks limits between requests, so a reply already in progress can take you over a cap.
 
@@ -318,18 +318,24 @@ A fresh reading can clear a five-hour pause if the lease is still valid and week
 
 Yes, if you lend an API key: its requests bill you, up to the lease’s spending limit.
 
-Claude and Codex plans can continue on paid credits after a plan limit. Agent-lend doesn’t lend such a plan while those credits are on. New requests are refused, running leases pause, and they resume after you turn the credits off. If a reply shows that credits are being charged, agent-lend also cuts the account’s other borrowed requests.
+Claude and Codex plans can continue on paid credits after a plan limit. You can lend such a plan with credits on: borrowers get only its included usage, and lending stops before the limit.
 
-- **Claude:** turn usage credits off in claude.ai **Settings > Usage**.
-- **Codex:** we know of no switch. Any remaining credits block lending.
+| | Credits off | Credits on or unknown |
+| --- | --- | --- |
+| Five-hour quota | Your reserve (75% used by default) | The same, but at 80% at the latest |
+| Weekly quota | 95% | 90% |
 
-To lend anyway, and accept that borrowers can cost you money:
+With credits on, very large requests stop earlier, and requests wait for a recent usage reading. If a reply shows that credits are being charged anyway, agent-lend cuts the account’s borrowed requests and pauses until the limits reset.
+
+This can’t be a guarantee. Providers don’t publish plan sizes, so agent-lend estimates what a request can use. Credits could be charged if you use a lot of the plan yourself while a borrowed request runs, or if the provider reports usage late. To rule it out, turn usage credits off in claude.ai **Settings > Usage**. For Codex, we know of no switch.
+
+To let borrowers continue on your credits, and accept that they can cost you money:
 
 ```sh
 agent-lend config set lender.allow_usage_credits true
 ```
 
-This applies to both plans. Agent-lend relies on what the provider reports. It checks at least every five minutes during a lease, so credits turned on in between can go unnoticed until the next reply or check.
+This applies to both plans.
 
 For Go, see [OpenCode Go setup](#opencode-go-setup).
 
@@ -351,10 +357,11 @@ Yes. In `agent-lend watch`, select the lease and press **r**. This stops new req
 | “Chat mode was removed” | One device runs an older version or a script passes an old flag. Update agent-lend on both devices and use `agent-lend use` without `--chat`. |
 | “Awaiting fresh usage” | The last reading expired or the provider hasn’t sent one yet. The first fresh reading sets the baseline. |
 | “Billed to paid usage credits” | The lender’s Claude plan doesn’t include that model. Choose another one. Claude fast mode and extra-cost 1M context are turned off on borrowed plans, and requests run at standard speed and context. |
-| “The lender’s paid Claude usage credits are on” or “Codex account has paid credits” | The lender’s plan could charge a loan to them. See [Could a session cost money?](#faq) A paused lease resumes within about five minutes of turning them off, or on the next request. |
-| “Could not check whether this request would be charged” | The provider didn’t say whether paid credits are on, and the plan’s usage is unknown or close to a limit. Try again in a minute. If it continues, run `agent-lend doctor` on the lender and check the login. |
-| “Weekly quota is almost used up” | Lending stops at 95% of the lender’s weekly quota. Wait for the weekly reset. |
-| “The lender’s plan is close to its limit” | Borrowed requests run one at a time from 90%. Try again when the current one ends. |
+| “Plan has started using paid credits” | A limit was passed and credits were charged, so lending stopped. It resumes by itself once the limits reset. |
+| “Usage could not be read; try again in a minute” | Paid credits may be on, and agent-lend needs a recent usage reading first. If it continues, run `agent-lend doctor` on the lender and check the login. |
+| “This request is too large for what is left” | It might not fit in the lender’s included usage. Start a new conversation or wait for the reset. |
+| “Weekly quota is almost used up” | Lending stops at 95% of the lender’s weekly quota, or 90% while paid credits are on. Wait for the weekly reset. |
+| “The lender’s plan is close to its limit” | Borrowed requests run one at a time near a limit. Try again when the current one ends. |
 | “The lender doesn’t allow model …, which this request also names” | A tool such as Claude Code’s advisor uses a model outside `allowed_models`. Turn the tool off, or choose an allowed model for it. |
 | “The lender just declined a request from you” | After a decline, new requests from that borrower are refused for 30 seconds. |
 | “Too many requests waiting” | A borrower can have two requests waiting for an answer, and a lender six in all. Answer or cancel the open ones first. |

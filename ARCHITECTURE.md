@@ -98,8 +98,8 @@ Removing a peer also tells the other side. If a lender is unreachable, the remov
 stateDiagram-v2
   [*] --> pending
   pending --> active: approved
-  active --> paused: five-hour limit or paid credits on
-  paused --> active: window resets or credits off
+  active --> paused: five-hour limit or paid credits charged
+  paused --> active: window resets or new reading shows room
   active --> ended
   paused --> ended
   ended --> [*]
@@ -109,18 +109,32 @@ stateDiagram-v2
 
 - **Request**: `lease_request.go` limits the duration and checks the agent's login, quota and policy. It refuses chat requests, and any limit it can't enforce, before asking the lender.
 - **Approval**: some percentage-limited requests can be approved automatically. `quota_trust.go` checks the trust limits against the borrower's other automatic leases and grants under one lock. Otherwise the lender is asked, in an app watching for approvals or in a native dialog. Spend-limited and OpenCode Go requests always ask. Text from the borrower is cleaned before it is shown, and `peer_limits.go` limits how many requests can wait.
-- **Pause**: the lease pauses when the lender's five-hour use reaches the reserve, or when the lease reaches its own five-hour cap. It also pauses while the plan can spend paid credits (below).
+- **Pause**: the lease pauses when the lender's five-hour use reaches the reserve, or when the lease reaches its own five-hour cap. It also pauses when a reply shows paid credits being charged (below).
 - **End**: weekly, token, spend and time limits end the lease. So does a weekly reset, unless rollover was allowed.
 - **Cleanup**: running requests are cut and the borrower is told.
 
 The reserve protects only the five-hour window. In the weekly window, new requests are refused from 95%. From 90% of either window, `enterGeneration` runs an account's requests one at a time across all its leases, because parallel ones report their usage only after they were served.
 
-**Paid credits.** A Claude or Codex plan can go on past its limits on paid credits. `quota_credits.go` keeps the last known answer to whether it can, per agent:
+**Paid credits.** After a limit, a Claude or Codex plan moves the next request to paid credits if the account has them on. There is no documented way to ask for included usage only. So while credits are on, or not known to be off, borrowers are stopped before a limit (`quota_plan.go`). Credits being on never refuses, pauses or hides anything by itself.
 
-- It comes from response headers (`proxypolicy/credits.go`) and from the usage probe, which shares its cooldown. The daemon reads it before a grant and when the answer is five minutes old during a lease.
-- **On**: new leases are refused before the dialog and existing ones pause with the cause `usage_credits`. Only an "off" answer or `lender.allow_usage_credits` resumes them, never a window reset.
-- **In use**: the account's running requests are cut as well. Claude reports this. For Codex it is inferred from a served request with a full window and credits available.
-- **Unknown**: a lease may still be granted. An earlier "off" counts for 15 minutes, or 5 from 90% of a window. After that a request runs only if fresh readings show both windows below 90% (one is enough for Codex, whose plans can have only one). A single failed reading therefore changes nothing, and nothing runs near a limit without an answer.
+| | Credits off, or lending them allowed | Credits on or unknown |
+| --- | --- | --- |
+| Five-hour stop line | 100% minus the reserve | the same, but at most 80% |
+| Weekly stop line, also of a model's own limit | 95% | 90% |
+| One request at a time | from 90% | from 10 points below a stop line |
+| Reading needed | no | yes, of every limit that covers the model |
+
+Below the stop lines, a request starts only if its worst case still fits:
+
+> last reading + usage not in that reading yet + this request + 5 points for the lender's own work ≤ 100%
+
+- **This request** is bounded from its body: two bytes per token, images and web tools by a fixed size, documents by URL as a full context, the whole input written to the cache, and the full `max_tokens` reply (128k if unset). Providers don't publish plan sizes. We assume that the smallest plan's five-hour window holds 2 million input tokens of the largest standard model, that output counts five times as much, that Max, Ultra and ChatGPT Pro are five times larger, and that a five-hour window is a fifth of the weekly limit. On the smallest plan, 100k tokens of context cached for an hour and a 32k reply are 18%. A full 1M context with a 128k reply is more than such a plan has and is refused; on Max it is 26%.
+- **Usage not in the reading yet** is every running request at its worst case, and finished ones at what their reply reported, until a reading requested 10 seconds after their end.
+- **Readings** may be five minutes old, or 90 seconds from 20 points below a line. If a check fails 25 points or more below it, a reading of up to 15 minutes still counts. After a restart, saved readings don't count until confirmed.
+- **Model limits**: Fable's weekly limit moves to credits by itself. If it can't be read, only Fable is refused.
+- **Charged anyway**: if a reply says credits are in use, the account's borrowed requests are cut and its leases pause with the cause `usage_credits`. They resume once a later reading shows every limit reset or 5 points below its line. A model that was charged although its limits had room stays blocked until the weekly reset.
+
+`quota_credits.go` keeps the last known credit state. It comes from response headers (`proxypolicy/credits.go`) and the usage probe, and is read again after five minutes during a lease. An "off" counts for 15 minutes, or 5 from 90% of a window. For Codex, a charge is inferred from a served request with a full window and credits available.
 
 The provider headers are undocumented. The comments in `credits.go` say what is inferred.
 
@@ -165,7 +179,7 @@ If the data path is too long for a Unix socket, `control.sock` goes in the temp 
 | Pairing | `cmd/agent-lend/cmd_pair.go`, `internal/trust/pairing.go`, `internal/lender/peer_connection.go` |
 | Lease rules and approval | `internal/lender/lease_request.go` |
 | Percentage, token and spend accounting | `internal/lender/quota*.go` |
-| Paid credits and the weekly margin | `internal/lender/quota_credits.go`, `internal/proxypolicy/credits.go` |
+| Paid credits and the stop lines | `internal/lender/quota_credits.go`, `internal/lender/quota_plan.go`, `internal/proxypolicy/credits.go` |
 | Allowed provider routes | `internal/proxypolicy/spec.go` |
 | Other models and paid extras in a request | `internal/proxypolicy/request_limits.go` |
 | Model prices | `internal/proxypolicy/pricing.json`, `pricing.go`, `gemini_billing.go`, `opencode_console.go` |
