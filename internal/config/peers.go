@@ -42,8 +42,8 @@ func (e PeerEndpoints) Ordered(preferTailscale bool) []string {
 }
 
 // AutoApprovePolicy controls automatic lease approval for a trusted borrower.
-// Any positive limit acts as an upper bound that the request must stay within;
-// requests exceeding the policy fall back to the normal interactive popup.
+// A positive limit bounds what all of the borrower's automatically approved
+// leases have together; requests beyond it fall back to the interactive popup.
 type AutoApprovePolicy struct {
 	Enabled        bool     `json:"enabled"`
 	MaxHours       float64  `json:"max_hours,omitempty"`
@@ -183,7 +183,8 @@ func NewPeerStore() *PeerStore {
 	}
 }
 
-// LoadPeers loads peers.json from path.
+// LoadPeers loads peers.json from path. Names are cleaned again, because older
+// versions saved them as the other machine sent them.
 func LoadPeers(path string) (*PeerStore, error) {
 	store := NewPeerStore()
 	if err := ReadJSON(path, store); err != nil {
@@ -204,6 +205,9 @@ func LoadPeers(path string) (*PeerStore, error) {
 			return nil, fmt.Errorf("duplicate peer id %q at index %d", p.ID, i)
 		}
 		seen[p.ID] = struct{}{}
+		if store.Peers[i].Name = CleanPeerName(p.Name); store.Peers[i].Name == "" {
+			store.Peers[i].Name = p.ID
+		}
 	}
 	return store, nil
 }

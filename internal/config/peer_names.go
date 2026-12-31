@@ -21,9 +21,12 @@ func invisible(r rune) bool {
 	return false
 }
 
+// maxPeerNameRunes keeps a name on one line of a dialog or listing.
+const maxPeerNameRunes = 64
+
 // CleanPeerName drops control and invisible characters from a name another
-// machine sent and collapses its spaces. Joiners stay, because emoji and some
-// scripts need them; peerNameKey ignores those too.
+// machine sent, collapses its spaces and shortens it. Joiners stay, because
+// emoji and some scripts need them; peerNameKey ignores those too.
 func CleanPeerName(name string) string {
 	name = strings.Map(func(r rune) rune {
 		if unicode.IsSpace(r) {
@@ -37,6 +40,13 @@ func CleanPeerName(name string) string {
 	name = strings.Join(strings.Fields(name), " ")
 	if peerNameKey(name) == "" {
 		return ""
+	}
+	return shorten(name, maxPeerNameRunes)
+}
+
+func shorten(name string, runes int) string {
+	if r := []rune(name); len(r) > runes {
+		return strings.TrimSpace(string(r[:runes]))
 	}
 	return name
 }
@@ -83,7 +93,8 @@ func (s *PeerStore) DistinctName(want string, own func(Peer) bool) string {
 	}
 	name, base := want, nameWithoutNumber(want)
 	for n := 2; taken[peerNameKey(name)]; n++ {
-		name = fmt.Sprintf("%s (%d)", base, n)
+		number := fmt.Sprintf(" (%d)", n)
+		name = shorten(base, maxPeerNameRunes-len(number)) + number
 	}
 	return name
 }

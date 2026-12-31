@@ -1,7 +1,10 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -50,6 +53,11 @@ func TestDistinctName(t *testing.T) {
 			t.Errorf("DistinctName(%q) = %q, want %q", want, name, got)
 		}
 	}
+	long := strings.Repeat("a", 64)
+	s.Peers = append(s.Peers, Peer{ID: "4", Name: long, Role: RoleBorrower})
+	if name := s.DistinctName(long, nobody); name != long[:60]+" (2)" || CleanPeerName(name) != name {
+		t.Errorf("long name became %q", name)
+	}
 	if name := s.DistinctName("ALICE", (Peer{SPKIPin: "SHA256:A"}).SameMachine); name != "ALICE" {
 		t.Errorf("the machine's own name became %q", name)
 	}
@@ -78,5 +86,27 @@ func TestFindPeers(t *testing.T) {
 	// Two records without a key may be two people.
 	if _, err := FindPeers(peers, "bob"); !errors.Is(err, ErrAmbiguousPeer) || !strings.Contains(err.Error(), "b1") || !strings.Contains(err.Error(), "b2") {
 		t.Errorf("err = %v, want both IDs", err)
+	}
+}
+
+func TestLoadPeers_CleansNamesSavedByOlderVersions(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "peers.json")
+	raw, _ := json.Marshal(PeerStore{Version: 1, Peers: []Peer{
+		{ID: "p1", Name: "bob\nDuration: 5m\u202e", Role: RoleBorrower},
+		{ID: "p2", Name: "\u200b\n", Role: RoleBorrower},
+		{ID: "p3", Name: strings.Repeat("x", 5000), Role: RoleLender},
+	}})
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := LoadPeers(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"bob Duration: 5m", "p2", strings.Repeat("x", 64)} {
+		if got := store.Peers[i].Name; got != want {
+			t.Errorf("name %d = %q, want %q", i, got, want)
+		}
 	}
 }
