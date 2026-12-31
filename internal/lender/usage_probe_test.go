@@ -1,13 +1,19 @@
 package lender
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -122,6 +128,108 @@ func TestProbeAccountUsageRecordsClaudeAndCodex(t *testing.T) {
 	cx := d.refreshAccountUsage(context.Background(), "codex")
 	if cx.FiveHour == nil || cx.FiveHour.UsedPct != 31 || cx.SevenDay == nil || cx.SevenDay.UsedPct != 12 {
 		t.Fatalf("codex reading = %+v", cx)
+	}
+}
+
+// newProbeServer returns a lender whose Claude usage endpoint is answer.
+func newProbeServer(t *testing.T, now *time.Time, answer func(*http.Request) (*http.Response, error)) (*Server, *bytes.Buffer) {
+	t.Helper()
+	q, err := NewQuotaEngine(nil, 25)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.now = func() time.Time { return *now }
+	c := newCredStore(t.TempDir(), "claude", "codex", "opencode", "seed", nil)
+	c.now = q.now
+	c.readFile = func(string) ([]byte, error) {
+		return []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-secret","expiresAt":%d}}`, now.Add(24*time.Hour).UnixMilli())), nil
+	}
+	logs := &bytes.Buffer{}
+	d := &Server{quota: q, logger: log.New(logs, "", 0)}
+	d.proxy = &apiProxy{d: d, creds: c, liveProbes: true, claudeUsageURL: "https://usage.test/usage", client: &http.Client{Transport: roundTripFunc(answer)}}
+	return d, logs
+}
+
+func usageAnswer(status int) *http.Response {
+	return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"five_hour":{"utilization":19},"seven_day":{"utilization":7},"echo":"tok-secret"}`))}
+}
+
+func TestUsageProbeRetriesFailuresWithBackoff(t *testing.T) {
+	now := time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC)
+	calls, status := 0, 500
+	d, logs := newProbeServer(t, &now, func(*http.Request) (*http.Response, error) {
+		calls++
+		if status == 0 {
+			return nil, errors.New("connection reset, token tok-secret")
+		}
+		return usageAnswer(status), nil
+	})
+	probe := func(want int, when string) {
+		t.Helper()
+		d.proxy.probeAccountUsage(context.Background(), "claude")
+		if calls != want {
+			t.Fatalf("%s: %d provider calls, want %d", when, calls, want)
+		}
+	}
+	probe(1, "first")
+	for i, wait := range []time.Duration{5, 10, 20, 40, 60, 60} {
+		if i == 2 {
+			status = 0
+		}
+		now = now.Add(wait*time.Second - time.Millisecond)
+		probe(i+1, "before the wait ends")
+		now = now.Add(time.Millisecond)
+		probe(i+2, "after the wait")
+	}
+	if n := strings.Count(logs.String(), "\n"); n != 1 || !strings.Contains(logs.String(), "status 500") {
+		t.Errorf("logs while failing: %q", logs.String())
+	}
+
+	status = 200
+	now = now.Add(time.Minute)
+	probe(8, "recovery")
+	if r := d.quota.FreshReading("claude"); r.FiveHour == nil || r.FiveHour.UsedPct != 19 {
+		t.Errorf("reading = %+v", r)
+	}
+	now = now.Add(59 * time.Second)
+	probe(8, "cooldown after success")
+	status = 500
+	now = now.Add(time.Second)
+	probe(9, "after the cooldown")
+	now = now.Add(5 * time.Second)
+	probe(10, "backoff starts over")
+	if n := strings.Count(logs.String(), "\n"); n != 3 || strings.Contains(logs.String(), "tok-secret") {
+		t.Errorf("logs: %q", logs.String())
+	}
+}
+
+func TestUsageProbeRunsOnceAtATime(t *testing.T) {
+	now := time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC)
+	var calls atomic.Int32
+	started, release := make(chan struct{}, 8), make(chan struct{})
+	d, _ := newProbeServer(t, &now, func(*http.Request) (*http.Response, error) {
+		calls.Add(1)
+		started <- struct{}{}
+		<-release
+		return usageAnswer(500), nil
+	})
+	var wg sync.WaitGroup
+	probe := func() {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d.proxy.probeAccountUsage(context.Background(), "claude")
+		}()
+	}
+	probe()
+	<-started
+	for i := 0; i < 7; i++ {
+		probe()
+	}
+	close(release)
+	wg.Wait()
+	if n := calls.Load(); n != 1 {
+		t.Errorf("%d probes ran", n)
 	}
 }
 

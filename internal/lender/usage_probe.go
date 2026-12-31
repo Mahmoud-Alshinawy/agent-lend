@@ -3,6 +3,8 @@ package lender
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"sync"
@@ -15,7 +17,9 @@ const (
 	defaultClaudeUsageURL = "https://api.anthropic.com/api/oauth/usage"
 	claudeUsageUserAgent  = "claude-code/2.1.345"
 	usageProbeCooldown    = 60 * time.Second
-	usageProbeTimeout     = 4 * time.Second
+	// A failed probe is retried soon, then less often while it keeps failing.
+	usageProbeRetry   = 5 * time.Second
+	usageProbeTimeout = 4 * time.Second
 	// catalogUsageWait caps how long agents.list waits on live usage probes.
 	catalogUsageWait  = 2 * time.Second
 	maxUsageProbeBody = 64 << 10
@@ -34,7 +38,7 @@ func (e *QuotaEngine) ObserveExternal(agent string, windows proxypolicy.Windows)
 }
 
 // refreshAccountUsage returns the freshest known usage reading for agent,
-// probing the provider once per cooldown when either 5h or weekly usage is
+// probing the provider, at most as often as finishUsageProbe allows, when either 5h or weekly usage is
 // still missing or stale.
 func (d *Server) refreshAccountUsage(ctx context.Context, agent string) UsageReading {
 	if d == nil || d.quota == nil {
@@ -51,19 +55,46 @@ func (d *Server) refreshAccountUsage(ctx context.Context, agent string) UsageRea
 	return d.quota.FreshReading(agent)
 }
 
+// usageProbe is one agent's probe state, guarded by apiProxy.mu.
+type usageProbe struct {
+	inflight chan struct{} // closed when the running probe ends
+	next     time.Time     // no new probe before this
+	failures int           // in a row
+}
+
+// errProbeSkipped means the provider was not asked, so nothing failed.
+var errProbeSkipped = errors.New("usage probe skipped")
+
+var (
+	errProbeLogin   = errors.New("the login needs attention")
+	errProbeRequest = errors.New("the request to the provider failed")
+)
+
 func (p *apiProxy) probeAccountUsage(ctx context.Context, agent string) {
 	if p == nil || p.d == nil || p.d.quota == nil || !p.liveProbes {
 		return
 	}
-	now := p.d.quota.now().UTC()
+	var probe func(context.Context) (proxypolicy.Windows, error)
+	switch agent {
+	case "claude":
+		probe = p.probeClaudeUsage
+	case "codex":
+		probe = p.probeCodexUsage
+	case openCodeGo:
+		probe = p.probeOpenCodeGoUsage
+	default:
+		return
+	}
 	p.mu.Lock()
-	if p.usageProbeInflight == nil {
-		p.usageProbeInflight = map[string]chan struct{}{}
+	if p.usageProbes == nil {
+		p.usageProbes = map[string]*usageProbe{}
 	}
-	if p.usageProbeLast == nil {
-		p.usageProbeLast = map[string]time.Time{}
+	st := p.usageProbes[agent]
+	if st == nil {
+		st = &usageProbe{}
+		p.usageProbes[agent] = st
 	}
-	if ch, ok := p.usageProbeInflight[agent]; ok {
+	if ch := st.inflight; ch != nil {
 		p.mu.Unlock()
 		select {
 		case <-ch:
@@ -71,73 +102,97 @@ func (p *apiProxy) probeAccountUsage(ctx context.Context, agent string) {
 		}
 		return
 	}
-	if last, ok := p.usageProbeLast[agent]; ok && now.Sub(last) < usageProbeCooldown {
+	if p.d.quota.now().Before(st.next) {
 		p.mu.Unlock()
 		return
 	}
 	ch := make(chan struct{})
-	p.usageProbeInflight[agent] = ch
-	p.usageProbeLast[agent] = now
+	st.inflight = ch
 	p.mu.Unlock()
 
+	err := errProbeSkipped
 	defer func() {
-		p.mu.Lock()
-		delete(p.usageProbeInflight, agent)
-		p.mu.Unlock()
+		p.finishUsageProbe(agent, st, err)
 		close(ch)
 	}()
 
 	pctx, cancel := context.WithTimeout(ctx, usageProbeTimeout)
 	defer cancel()
-
-	var windows proxypolicy.Windows
-	switch agent {
-	case "claude":
-		windows = p.probeClaudeUsage(pctx)
-	case "codex":
-		windows = p.probeCodexUsage(pctx)
-	case openCodeGo:
-		windows = p.probeOpenCodeGoUsage(pctx)
-	default:
-		return
-	}
-	if !windows.Empty() {
+	windows, perr := probe(pctx)
+	switch {
+	case perr == nil && windows.Empty():
+		perr = errors.New("the provider sent no usage reading")
+	case perr == nil:
 		p.d.quota.ObserveExternal(agent, windows)
+	case ctx.Err() != nil:
+		perr = errProbeSkipped // the caller left
+	case pctx.Err() != nil:
+		perr = errors.New("the provider did not answer in time")
+	}
+	err = perr
+}
+
+// finishUsageProbe schedules the next probe: after the cooldown following a
+// reading, or after a growing wait following failures. It logs only when
+// probing starts to fail or works again. Errors here never carry provider
+// output, which could hold secrets.
+func (p *apiProxy) finishUsageProbe(agent string, st *usageProbe, err error) {
+	p.mu.Lock()
+	failedBefore := st.failures > 0
+	wait := usageProbeCooldown
+	switch {
+	case err == nil:
+		st.failures = 0
+	case errors.Is(err, errProbeSkipped):
+		wait = usageProbeRetry
+	default:
+		wait = min(usageProbeRetry<<min(st.failures, 4), usageProbeCooldown)
+		st.failures++
+	}
+	failing := st.failures > 0
+	st.next = p.d.quota.now().Add(wait)
+	st.inflight = nil
+	p.mu.Unlock()
+	switch {
+	case failing && !failedBefore:
+		p.d.logf("usage: can't read %s usage, will keep trying: %v", agent, err)
+	case failedBefore && !failing:
+		p.d.logf("usage: reading %s usage works again", agent)
 	}
 }
 
-func (p *apiProxy) probeClaudeUsage(ctx context.Context) proxypolicy.Windows {
+func (p *apiProxy) probeClaudeUsage(ctx context.Context) (proxypolicy.Windows, error) {
 	if p.creds == nil || p.client == nil || p.claudeUsageURL == "" {
-		return proxypolicy.Windows{}
+		return proxypolicy.Windows{}, errProbeSkipped
 	}
 	cr, err := p.creds.get(ctx, proxypolicy.ClaudeUpstream())
 	if err != nil {
-		return proxypolicy.Windows{}
+		return proxypolicy.Windows{}, errProbeLogin
 	}
 	auth := cr.headers["Authorization"]
 	if auth == "" {
-		return proxypolicy.Windows{}
+		return proxypolicy.Windows{}, errProbeLogin
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.claudeUsageURL, nil)
 	if err != nil {
-		return proxypolicy.Windows{}
+		return proxypolicy.Windows{}, errProbeRequest
 	}
 	req.Header.Set("Authorization", auth)
 	req.Header.Set("anthropic-beta", "oauth-2025-04-20")
 	req.Header.Set("User-Agent", claudeUsageUserAgent)
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return proxypolicy.Windows{}
+		return proxypolicy.Windows{}, errProbeRequest
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return proxypolicy.Windows{}
+		return proxypolicy.Windows{}, fmt.Errorf("the provider answered with status %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxUsageProbeBody))
 	if err != nil {
-		return proxypolicy.Windows{}
+		return proxypolicy.Windows{}, errProbeRequest
 	}
-	return parseClaudeOAuthUsage(body, p.d.quota.now().UTC())
+	return parseClaudeOAuthUsage(body, p.d.quota.now().UTC()), nil
 }
 
 func parseClaudeOAuthUsage(body []byte, now time.Time) proxypolicy.Windows {
@@ -170,9 +225,9 @@ func parseClaudeOAuthUsage(body []byte, now time.Time) proxypolicy.Windows {
 	}
 }
 
-func (p *apiProxy) probeCodexUsage(ctx context.Context) proxypolicy.Windows {
+func (p *apiProxy) probeCodexUsage(ctx context.Context) (proxypolicy.Windows, error) {
 	if p.creds == nil || p.creds.run == nil {
-		return proxypolicy.Windows{}
+		return proxypolicy.Windows{}, errProbeSkipped
 	}
 	raw, err := p.creds.run(ctx, refreshCmd{
 		name: p.creds.codexBin,
@@ -183,34 +238,34 @@ func (p *apiProxy) probeCodexUsage(ctx context.Context) proxypolicy.Windows {
 		doneMarker: `"id":2`,
 	})
 	if err != nil || ctx.Err() != nil {
-		return proxypolicy.Windows{}
+		return proxypolicy.Windows{}, errors.New("the Codex CLI did not report usage")
 	}
-	return codexAccountWindows(raw, p.d.quota.now().UTC())
+	return codexAccountWindows(raw, p.d.quota.now().UTC()), nil
 }
 
-func (p *apiProxy) probeOpenCodeGoUsage(ctx context.Context) proxypolicy.Windows {
+func (p *apiProxy) probeOpenCodeGoUsage(ctx context.Context) (proxypolicy.Windows, error) {
 	if p.goBillingBlocked.Load() || !p.d.policyConfig().OpenCodeGoEnabled {
-		return proxypolicy.Windows{}
+		return proxypolicy.Windows{}, errProbeSkipped
 	}
 	select {
 	case p.goSlot <- struct{}{}:
 		defer func() { <-p.goSlot }()
 	default:
-		return proxypolicy.Windows{}
+		return proxypolicy.Windows{}, errProbeSkipped
 	}
 	up, err := proxypolicy.OpenCodeUpstream(proxypolicy.OpenCodeGoProvider, nil)
 	if err != nil {
-		return proxypolicy.Windows{}
+		return proxypolicy.Windows{}, errProbeRequest
 	}
 	creds, err := p.creds.get(ctx, up)
 	if err != nil {
-		return proxypolicy.Windows{}
+		return proxypolicy.Windows{}, errProbeLogin
 	}
 	u, err := p.readOpenCodeGoUsage(ctx, creds)
 	if err != nil {
-		return proxypolicy.Windows{}
+		return proxypolicy.Windows{}, errProbeRequest
 	}
-	return u.windows()
+	return u.windows(), nil
 }
 
 func (d *Server) refreshCatalogUsage(ctx context.Context, list []AgentAvailability) {

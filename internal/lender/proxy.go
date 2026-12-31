@@ -54,13 +54,12 @@ type apiProxy struct {
 	// each admission.
 	admitHook func(leaseID string, admitted int)
 
-	mu                 sync.Mutex
-	leases             map[string]*proxyLease
-	lastCodexRead      time.Time
-	liveProbes         bool
-	claudeUsageURL     string
-	usageProbeLast     map[string]time.Time
-	usageProbeInflight map[string]chan struct{}
+	mu             sync.Mutex
+	leases         map[string]*proxyLease
+	lastCodexRead  time.Time
+	liveProbes     bool
+	claudeUsageURL string
+	usageProbes    map[string]*usageProbe
 }
 
 type proxyLease struct {
