@@ -3,6 +3,7 @@
 
 const { spawn } = require("child_process");
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 
 const pkg = require("../package.json");
@@ -79,8 +80,10 @@ child.on("error", (err) => {
 
 child.on("exit", (code, signal) => {
   if (signal) {
-    process.kill(process.pid, signal);
-    return;
+    // Report it the way a shell does. Sending the signal to this process
+    // instead would only reach the handlers above. Windows has no such status.
+    const number = os.constants.signals[signal];
+    process.exit(process.platform !== "win32" && number ? 128 + number : 1);
   }
   process.exit(code === null ? 1 : code);
 });
