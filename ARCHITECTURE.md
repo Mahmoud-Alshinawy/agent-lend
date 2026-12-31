@@ -69,7 +69,7 @@ flowchart LR
 2. `internal/borrower/local_proxy.go` listens on a random `127.0.0.1` port with a secret made for this run.
 3. `launch_agent.go` builds the agent's arguments and environment, and `terminal_wrapper.go` runs the real CLI. The borrower's own agent settings files are not changed. For a one-off prompt, `promptArgs` picks the CLI's non-interactive command and adds no permission flags.
 4. Each model request opens an API stream. `internal/lender/peer_connection.go` accepts it and `proxy.go` handles it.
-5. The lender checks the peer, lease, route, model and limits. The routes come from `internal/proxypolicy/spec.go`, so a borrower cannot choose another host.
+5. The lender checks the peer, lease, route, model and limits. The routes come from `internal/proxypolicy/spec.go`, so a borrower cannot choose another host. `request_limits.go` there covers the other models a request names and features billed outside the lender's Claude plan.
 6. `credentials.go` supplies the lender's login, and the lender forwards the request.
 7. While the response streams back, the lender removes its secrets, reads the usage and charges the lease.
 
@@ -151,6 +151,7 @@ If the data path is too long for a Unix socket, `control.sock` goes in the temp 
 | Lease rules and approval | `internal/lender/lease_request.go` |
 | Percentage, token and spend accounting | `internal/lender/quota*.go` |
 | Allowed provider routes | `internal/proxypolicy/spec.go` |
+| Other models and paid extras in a request | `internal/proxypolicy/request_limits.go` |
 | Model prices | `internal/proxypolicy/pricing.json`, `pricing.go`, `gemini_billing.go`, `opencode_console.go` |
 | How a login is read | `internal/lender/credentials.go` |
 | How an agent starts on the borrower | `internal/borrower/launch_*.go` |

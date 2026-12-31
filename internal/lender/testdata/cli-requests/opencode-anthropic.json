@@ -1,0 +1,144 @@
+{
+ "method": "POST",
+ "target": "/v1/messages?beta=true",
+ "headers": {
+  "Content-Type": "application/json",
+  "User-Agent": "opencode/latest/2.6.7/cli",
+  "anthropic-beta": "interleaved-thinking-2025-05-14",
+  "anthropic-version": "2023-06-01",
+  "b3": "b461df3d8a0395c73528697294fa0ed0-7e23980506a76c9b-1-6cb5d2e739198ea7",
+  "traceparent": "00-b461df3d8a0395c73528697294fa0ed0-7e23980506a76c9b-01",
+  "x-opencode-client": "cli",
+  "x-opencode-project": "999145567467ba3952b44c2f786edde237cb8625",
+  "x-opencode-session": "ses_d333c9d3fffeDcBryxD8AlRq4x",
+  "x-opencode-session-id": "ses_d333c9d3fffeDcBryxD8AlRq4x",
+  "x-session-affinity": "ses_d333c9d3fffeDcBryxD8AlRq4x",
+  "x-session-id": "ses_d333c9d3fffeDcBryxD8AlRq4x",
+  "Accept": "*/*"
+ },
+ "body": {
+  "model": "claude-haiku-4-5",
+  "system": [
+   {
+    "type": "text",
+    "text": "You are an AI agent running in OpenCode, a coding agent harn...",
+    "cache_control": {
+     "type": "ephemeral"
+    }
+   },
+   {
+    "type": "text",
+    "text": "# Your Model\n- Name: claude-haiku-4-5\n- Provider ID: anthropic\n- Model ID: claude-haiku-4-5"
+   },
+   {
+    "type": "text",
+    "text": "# Code Mode\n\nThe tools and namespaces below, and `search`, c..."
+   },
+   {
+    "type": "text",
+    "text": "When you create a worktree outside the current working direc...",
+    "cache_control": {
+     "type": "ephemeral"
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "say PONG",
+      "cache_control": {
+       "type": "ephemeral"
+      }
+     }
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "name": "edit",
+    "description": "Edit the contents of a file by finding and replacing exact t...",
+    "input_schema": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "File to edit"
+      },
+      "oldString": {
+       "type": "string",
+       "description": "Exact text to find and replace"
+      },
+      "newString": {
+       "type": "string",
+       "description": "Text to replace oldString with (must differ from oldString)"
+      },
+      "replaceAll": {
+       "type": "boolean",
+       "description": "Whether to replace every occurrence of oldString. When false, oldString must match exactly once. Defaults to false."
+      }
+     },
+     "required": [
+      "path",
+      "oldString",
+      "newString"
+     ],
+     "additionalProperties": false
+    }
+   },
+   {
+    "name": "glob",
+    "description": "Search file paths using a glob pattern (examples: \"**/*.ts\", \"src/**/*.tsx\").",
+    "input_schema": {
+     "type": "object",
+     "properties": {
+      "pattern": {
+       "type": "string",
+       "description": "Glob pattern to match files against"
+      },
+      "path": {
+       "type": "string",
+       "description": "Directory to search. Defaults to the current working directory."
+      },
+      "hidden": {
+       "type": "boolean",
+       "description": "Include hidden files and directories (default: false)."
+      },
+      "limit": {
+       "type": "integer",
+       "exclusiveMinimum": 0,
+       "description": "Maximum number of matching files to return (default: 100)"
+      }
+     },
+     "required": [
+      "pattern"
+     ],
+     "additionalProperties": false
+    }
+   },
+   {
+    "name": "execute",
+    "description": "Run JavaScript in a confined Code Mode runtime to script too...",
+    "input_schema": {
+     "type": "object",
+     "properties": {
+      "code": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "code"
+     ],
+     "additionalProperties": false
+    },
+    "cache_control": {
+     "type": "ephemeral"
+    }
+   }
+  ],
+  "stream": true,
+  "max_tokens": 64000
+ }
+}

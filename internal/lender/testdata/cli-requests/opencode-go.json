@@ -1,0 +1,106 @@
+{
+ "method": "POST",
+ "target": "/chat/completions",
+ "headers": {
+  "Content-Type": "application/json",
+  "User-Agent": "opencode/latest/2.6.7/cli",
+  "b3": "291b08cf93aa2e34c280bfe511c5135a-c59933d02cde2890-1-fe07f14b86c89b68",
+  "traceparent": "00-291b08cf93aa2e34c280bfe511c5135a-c59933d02cde2890-01",
+  "x-opencode-client": "cli",
+  "x-opencode-project": "999145567467ba3952b44c2f786edde237cb8625",
+  "x-opencode-session": "ses_d333c887bffehHcfh72Iu745Fp",
+  "x-opencode-session-id": "ses_d333c887bffehHcfh72Iu745Fp",
+  "x-session-affinity": "ses_d333c887bffehHcfh72Iu745Fp",
+  "x-session-id": "ses_d333c887bffehHcfh72Iu745Fp",
+  "Accept": "*/*"
+ },
+ "body": {
+  "model": "kimi-k3",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are an AI agent running in OpenCode, a coding agent harn..."
+   },
+   {
+    "role": "user",
+    "content": "say PONG"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "edit",
+     "description": "Edit the contents of a file by finding and replacing exact t...",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string",
+        "description": "File to edit"
+       },
+       "oldString": {
+        "type": "string",
+        "description": "Exact text to find and replace"
+       },
+       "newString": {
+        "type": "string",
+        "description": "Text to replace oldString with (must differ from oldString)"
+       },
+       "replaceAll": {
+        "type": "boolean",
+        "description": "Whether to replace every occurrence of oldString. When false, oldString must match exactly once. Defaults to false."
+       }
+      },
+      "required": [
+       "path",
+       "oldString",
+       "newString"
+      ],
+      "additionalProperties": false
+     },
+     "strict": false
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "glob",
+     "description": "Search file paths using a glob pattern (examples: \"**/*.ts\", \"src/**/*.tsx\").",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "pattern": {
+        "type": "string",
+        "description": "Glob pattern to match files against"
+       },
+       "path": {
+        "type": "string",
+        "description": "Directory to search. Defaults to the current working directory."
+       },
+       "hidden": {
+        "type": "boolean",
+        "description": "Include hidden files and directories (default: false)."
+       },
+       "limit": {
+        "type": "integer",
+        "exclusiveMinimum": 0,
+        "description": "Maximum number of matching files to return (default: 100)"
+       }
+      },
+      "required": [
+       "pattern"
+      ],
+      "additionalProperties": false
+     },
+     "strict": false
+    }
+   }
+  ],
+  "stream": true,
+  "stream_options": {
+   "include_usage": true
+  },
+  "max_completion_tokens": 256000
+ }
+}

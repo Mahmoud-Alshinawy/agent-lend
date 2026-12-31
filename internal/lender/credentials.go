@@ -48,6 +48,7 @@ type upstreamCreds struct {
 	headers   map[string]string
 	secrets   []string
 	expiresAt time.Time
+	plan      string // Claude only; see claudeOAuth.Plan
 }
 
 // refreshCmd is a fixed refresh command. It never carries borrower input.
@@ -156,6 +157,8 @@ type claudeOAuth struct {
 	AccessToken string `json:"accessToken"`
 	ExpiresAt   int64  `json:"expiresAt"`
 	AccountUUID string `json:"accountUuid"`
+	// Plan is "pro", "max", "team" and so on. Older logins may lack it.
+	Plan string `json:"subscriptionType"`
 }
 
 func (c *credStore) claudeOAuth() (claudeOAuth, error) {
@@ -176,6 +179,12 @@ func (c *credStore) claudeOAuth() (claudeOAuth, error) {
 	return doc.OAuth, nil
 }
 
+// claudePlan names the lender's Claude plan, or "" when unknown.
+func (c *credStore) claudePlan() string {
+	o, _ := c.claudeOAuth()
+	return o.Plan
+}
+
 func (c *credStore) claude() (upstreamCreds, error) {
 	o, err := c.claudeOAuth()
 	if err != nil {
@@ -185,6 +194,7 @@ func (c *credStore) claude() (upstreamCreds, error) {
 		headers:   map[string]string{"Authorization": "Bearer " + o.AccessToken},
 		secrets:   []string{o.AccessToken},
 		expiresAt: time.UnixMilli(o.ExpiresAt),
+		plan:      o.Plan,
 	}, nil
 }
 

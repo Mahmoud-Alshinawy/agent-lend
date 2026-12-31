@@ -422,6 +422,19 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID string
 			refuse(refusal{status: http.StatusForbidden, kind: proxypolicy.RefusalModel, message: "this OpenCode Go lease only allows " + rec.Model})
 			return
 		}
+		if up.Wire != proxypolicy.WireGemini { // GeminiBiller accepts known fields only
+			limits := p.requestLimits(rec, up)
+			if limits.Models != nil {
+				err = limits.Models(model)
+			}
+			if err == nil {
+				body, err = limits.Apply(body)
+			}
+			if err != nil {
+				refuse(refusal{status: http.StatusForbidden, kind: proxypolicy.RefusalModel, message: "agent-lend: " + err.Error()})
+				return
+			}
+		}
 		if rec.Agent == openCodeGo {
 			body, err = prepareOpenCodeGoStream(rt.Path, body)
 			if err != nil {
@@ -515,7 +528,7 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID string
 		p.pushUsage(leaseID)
 	}
 	startedAt := p.d.quota.now()
-	resp, secrets, err := p.forward(ctx, up, rt, req, body)
+	resp, secrets, err := p.forward(ctx, up, rt, req, body, model)
 	if err != nil {
 		var r refusal
 		if errors.As(err, &r) {
@@ -553,6 +566,41 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID string
 	p.account(leaseID, up, resp, scan, startedAt, receivedAt, generation && resp.StatusCode >= 200 && resp.StatusCode < 300)
 }
 
+// requestLimits is what a lease may ask for beyond its main model. Codex's
+// service_tier passes: a ChatGPT plan's own allowance pays for Fast, at a
+// higher rate, so the lease's caps and the lender's reserve already cover it.
+func (p *apiProxy) requestLimits(rec LeaseRecord, up proxypolicy.Upstream) proxypolicy.RequestLimits {
+	allowed := p.d.cfg.AllowedModels
+	pinned := ""
+	if rec.Agent == openCodeGo {
+		pinned = rec.Model
+	}
+	l := proxypolicy.RequestLimits{
+		ListedModels: len(allowed) > 0 || pinned != "",
+		ClaudePlan:   up.Agent == "claude",
+	}
+	plan := ""
+	if l.ClaudePlan {
+		plan = p.creds.claudePlan()
+	}
+	if !l.ListedModels && !l.ClaudePlan {
+		return l
+	}
+	l.Models = func(model string) error {
+		if pinned != "" && model != pinned {
+			return errors.New("this OpenCode Go lease only allows " + pinned)
+		}
+		if len(allowed) > 0 && !modelAllowed(allowed, model) {
+			return fmt.Errorf("the lender doesn't allow model %q, which this request also names (allowed: %s)", truncateUTF8(model, 80), strings.Join(allowed, ", "))
+		}
+		if l.ClaudePlan {
+			return proxypolicy.ClaudePlanModel(plan, model, len(allowed) > 0)
+		}
+		return nil
+	}
+	return l
+}
+
 // admit decides whether a new request may start now.
 func (p *apiProxy) admit(leaseID string) (refusal, bool) {
 	p.d.quota.CheckTimers()
@@ -577,7 +625,7 @@ func (r refusal) Error() string { return r.message }
 
 // forward sends the request upstream with fresh lender credentials. A 401
 // triggers one login refresh and, if the token changed, one retry.
-func (p *apiProxy) forward(ctx context.Context, up proxypolicy.Upstream, rt proxypolicy.Route, in *http.Request, body []byte) (*http.Response, []string, error) {
+func (p *apiProxy) forward(ctx context.Context, up proxypolicy.Upstream, rt proxypolicy.Route, in *http.Request, body []byte, model string) (*http.Response, []string, error) {
 	loginErr := refusal{status: http.StatusBadGateway, kind: proxypolicy.RefusalLogin, message: fmt.Sprintf("agent-lend: the lender's %s login needs attention", up.Agent)}
 	for attempt := 0; ; attempt++ {
 		cctx, ccancel := context.WithTimeout(ctx, proxyCredsTimeout)
@@ -597,7 +645,8 @@ func (p *apiProxy) forward(ctx context.Context, up proxypolicy.Upstream, rt prox
 			out.Header.Set(k, v)
 		}
 		if up.Agent == "claude" {
-			out.Header.Set("Anthropic-Beta", addBeta(out.Header.Get("Anthropic-Beta"), "oauth-2025-04-20"))
+			betas := proxypolicy.ClaudePlanBetas(out.Header.Values("Anthropic-Beta"), cr.plan, model)
+			out.Header.Set("Anthropic-Beta", addBeta(betas, "oauth-2025-04-20"))
 		}
 		out.ContentLength = int64(len(body))
 		if body == nil {

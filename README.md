@@ -316,6 +316,8 @@ Yes. In `agent-lend watch`, select the lease and press **r**. This stops new req
 | Agent greyed out | Check the lender’s login and [billing setup](#agents-and-budgets). Go and paid Console access are separate. |
 | “Chat mode was removed” | One device runs an older version or a script passes an old flag. Update agent-lend on both devices and use `agent-lend use` without `--chat`. |
 | “Awaiting fresh usage” | The last reading expired or the provider hasn’t sent one yet. The first fresh reading sets the baseline. |
+| “Billed to paid usage credits” | The lender’s Claude plan doesn’t include that model. Choose another one. Claude fast mode and extra-cost 1M context are turned off on borrowed plans, and requests run at standard speed and context. |
+| “The lender doesn’t allow model …, which this request also names” | A tool such as Claude Code’s advisor uses a model outside `allowed_models`. Turn the tool off, or choose an allowed model for it. |
 | No approval dialog | Check that the lender is signed in to a desktop session and notifications are available. |
 | Can’t install a service from a temporary path | Run `npm install -g agent-lend`, then `agent-lend init`. |
 

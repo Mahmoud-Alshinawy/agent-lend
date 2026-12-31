@@ -96,13 +96,11 @@ func PrepareBody(w Wire, body []byte, id Identity, needModel bool) (model string
 		return "", nil, errors.New(`request body has no "model"`)
 	}
 	rewriteIdentity(w, m, id)
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(m); err != nil {
+	out, err = encodeFields(m)
+	if err != nil {
 		return "", nil, err
 	}
-	return model, bytes.TrimRight(buf.Bytes(), "\n"), nil
+	return model, out, nil
 }
 
 // RewriteBody is PrepareBody without a required model.
