@@ -229,6 +229,10 @@ func (s *apiStream) next() map[string]any {
 func (s *apiStream) expect(typ string) map[string]any {
 	s.t.Helper()
 	m := s.next()
+	// Pairing in the setup can be reported late, before the awaited event.
+	for typ != "peers_changed" && m["type"] == "peers_changed" {
+		m = s.next()
+	}
 	if m["type"] != typ {
 		s.t.Fatalf("event = %v, want type %q; stderr: %s", m, typ, s.errw.String())
 	}
