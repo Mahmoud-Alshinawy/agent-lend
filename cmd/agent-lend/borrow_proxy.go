@@ -465,6 +465,11 @@ func (a *app) runProxy(ctx context.Context, conn *borrower.Conn, env sessionEnv,
 	if spec.Wire != wire {
 		return errProxyBilling
 	}
+	if r.prompt != "" {
+		if spec, err = borrower.WithoutShim(spec); err != nil {
+			return err
+		}
+	}
 
 	// A one-off run prints an answer, so there is no screen to keep a bar on.
 	showBar := !spec.NativeStatus && r.prompt == ""
