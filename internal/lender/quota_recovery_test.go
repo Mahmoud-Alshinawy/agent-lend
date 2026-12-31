@@ -75,7 +75,7 @@ func TestRecoveryEndedLease(t *testing.T) {
 				}
 				e = recoveryEngine(t, store, clock, "")
 				reading := e.FreshReading(agent)
-				if reason, _ := e.noQuotaReason(reading); reason == "" {
+				if reason, _ := e.noQuotaReason(agent, reading); reason == "" {
 					t.Error("approval missed reserve")
 				}
 				if reading.SevenDay == nil || reading.SevenDay.UsedPct != 2 {

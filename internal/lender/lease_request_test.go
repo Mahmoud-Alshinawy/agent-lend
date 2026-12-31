@@ -78,7 +78,7 @@ func TestApprovalDialog_BorrowerCannotAddLines(t *testing.T) {
 	pr, _ := protocol.DecodePayload[protocol.PairResponse](env)
 	h.peerID, h.token = pr.PeerID, pr.Token
 	name := "bob Requested 5h Burst Cap: 1.0% Duration: 5m0s [31m"
-	if req := ask(); req.Body != fmt.Sprintf(want, name) || req.Title != "agent-lend: Lease request from "+name || req.Details.PeerName != name {
+	if req := ask(); req.Body != fmt.Sprintf(want, name)+"\n"+h.d.quota.PlanNote("claude") || req.Title != "agent-lend: Lease request from "+name || req.Details.PeerName != name {
 		t.Errorf("dialog = %q\n%s\n%+v", req.Title, req.Body, req.Details)
 	}
 
@@ -87,7 +87,7 @@ func TestApprovalDialog_BorrowerCannotAddLines(t *testing.T) {
 		t.Fatal(err)
 	}
 	name = "eve Requested 5h Burst Cap: 1.0% Duration: 5m0s [31m xxxxxxxxxxxx"[:64]
-	if req := ask(); req.Body != fmt.Sprintf(want, name) || strings.Contains(req.Title, "\n") {
+	if req := ask(); req.Body != fmt.Sprintf(want, name)+"\n"+h.d.quota.PlanNote("claude") || strings.Contains(req.Title, "\n") {
 		t.Errorf("dialog = %q\n%s", req.Title, req.Body)
 	}
 

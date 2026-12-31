@@ -19,6 +19,7 @@ const freshReadingAge = 5 * time.Minute
 // agentWindowState tracks the account high-water marks, isolated by agent.
 type agentWindowState struct {
 	fiveHour, sevenDay accountWindow
+	models             map[string]modelLimit // by family, see quota_plan.go
 }
 
 type accountWindow struct {
@@ -27,6 +28,9 @@ type accountWindow struct {
 	// A dated snapshot can bound the age of a higher legacy high-water
 	// mark for attribution, without presenting that mark as a live reading.
 	baselineSince time.Time
+	// asOf is when the request that brought the last reading was sent. Usage
+	// from before it is included. ObservedAt can be a whole reply later.
+	asOf time.Time
 }
 
 type windowSnapshot struct {
@@ -120,7 +124,7 @@ func (q *QuotaEngine) restoreLeaseWindows(rec *LeaseRecord, stored rateSnapshotD
 		}
 	}
 	if stored.FiveHour == nil && rec.FiveHourResetsAt.After(now) && rec.FiveHourResetsAt.After(five.ResetsAt) &&
-		(five.ObservedAt.IsZero() || (!five.ResetsAt.IsZero() && five.UsedPct < float64(100-q.reservePct)-1e-9)) {
+		(five.ObservedAt.IsZero() || (!five.ResetsAt.IsZero() && five.UsedPct < q.fiveHourStopLocked(leaseAgent(rec))-1e-9)) {
 		// A legacy lease can supply a deadline, never a 5h percentage.
 		*five = accountWindow{windowSnapshot: windowSnapshot{ResetsAt: rec.FiveHourResetsAt}}
 	}
@@ -182,7 +186,7 @@ func (q *QuotaEngine) reconcileLease(rec *LeaseRecord, stored rateSnapshotDoc, n
 		return
 	}
 	rec.FiveHourResetsAt = five.ResetsAt
-	if five.UsedPct >= float64(100-q.reservePct)-1e-9 && rec.PauseCause != PauseUsageCredits {
+	if five.UsedPct >= q.fiveHourStopLocked(leaseAgent(rec))-1e-9 && rec.PauseCause != PauseUsageCredits {
 		rec.State, rec.PauseCause = protocol.LeasePaused, PauseLenderReserve
 	}
 }
@@ -222,14 +226,14 @@ func (e *QuotaEngine) AgentReading(agent string, maxAge time.Duration) UsageRead
 // noQuotaReason explains why the lender cannot lend right now, or returns
 // "" when the reading leaves room. It refuses inside the 5h reserve and inside
 // the weekly margin.
-func (e *QuotaEngine) noQuotaReason(r UsageReading) (string, *time.Time) {
-	if w := r.FiveHour; w != nil && w.UsedPct >= float64(100-e.ReservePct())-1e-9 {
+func (e *QuotaEngine) noQuotaReason(agent string, r UsageReading) (string, *time.Time) {
+	if w := r.FiveHour; w != nil && w.UsedPct >= float64(100-e.Reserve(agent))-1e-9 {
 		return "Lender has no quota to lend until " + clockTime(w.ResetsAt) + ".", timePtr(w.ResetsAt)
 	}
-	if w := r.SevenDay; w != nil && w.UsedPct >= weeklyStopPct-1e-9 {
+	if w, stop := r.SevenDay, e.weeklyStop(agent); w != nil && w.UsedPct >= stop-1e-9 {
 		limit := "weekly limit reached"
 		if w.UsedPct < 100-1e-9 {
-			limit = fmt.Sprintf("lending stops at %d%% of the weekly limit", weeklyStopPct)
+			limit = fmt.Sprintf("lending stops at %g%% of the weekly limit", stop)
 		}
 		return "Lender has no quota to lend until " + clockTime(w.ResetsAt) + " (" + limit + ").", timePtr(w.ResetsAt)
 	}

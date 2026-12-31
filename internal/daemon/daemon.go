@@ -254,6 +254,7 @@ func (d *Daemon) status() DaemonStatus {
 		FiveHourPct: snap.FiveHourUtilization,
 		WeeklyPct:   snap.SevenDayUtilization,
 		Leases:      []LeaseSummary{},
+		CreditNotes: q.CreditNotes(),
 	}
 	if !snap.FiveHourResetsAt.IsZero() {
 		t := snap.FiveHourResetsAt

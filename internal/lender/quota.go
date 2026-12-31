@@ -76,6 +76,10 @@ type QuotaEngine struct {
 	agentWindows map[string]*agentWindowState
 	credits      map[string]*creditState // by agent, see quota_credits.go
 	allowCredits bool
+	// startedAt is when this engine started. Readings saved by an earlier one
+	// say nothing about what was used in between.
+	startedAt time.Time
+	holds     map[string][]*planHold // by agent, see quota_plan.go
 	// Claude uses the embedded state for legacy snapshot compatibility.
 	agentWindowState
 	snapshotPath string
@@ -142,6 +146,7 @@ func NewQuotaEngine(store *LeaseStore, reservePct int, opts ...QuotaOption) (*Qu
 	}
 	e.usdBlocked = storeData.USDBlocked
 	now := e.now().UTC()
+	e.startedAt = now
 	for agent, doc := range storeData.Windows {
 		e.windowsLocked(agent).restoreSnapshot(doc, now)
 	}
@@ -170,6 +175,9 @@ func NewQuotaEngine(store *LeaseStore, reservePct int, opts ...QuotaOption) (*Qu
 			endedChat = true
 		}
 		e.leases[rec.ID] = &rec
+		if !rec.IsTerminal() && rec.PauseCause == PauseUsageCredits {
+			e.creditsLocked(leaseAgent(&rec)).inUseAt = now // until a new reading
+		}
 		if rec.restoresQuota(now) {
 			e.restoreLeaseWindows(&rec, storeData.Windows[leaseAgent(&rec)], now)
 		}
@@ -204,7 +212,7 @@ func (e *QuotaEngine) Snapshot() QuotaSnapshot {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return QuotaSnapshot{
-		ReservePct:          e.reservePct,
+		ReservePct:          e.reserveLocked("claude"),
 		FiveHourUtilization: e.fiveHour.UsedPct,
 		FiveHourResetsAt:    e.fiveHour.ResetsAt,
 		SevenDayUtilization: e.sevenDay.UsedPct,
@@ -230,7 +238,7 @@ func (e *QuotaEngine) CreateLease(p LeaseCreateParams) (LeaseRecord, error) {
 	// The lender may have taken a while to approve.
 	if e.creditsBlockLocked(agent) {
 		e.mu.Unlock()
-		return LeaseRecord{}, errUsageCreditsOn
+		return LeaseRecord{}, errUsageCreditsInUse
 	}
 	if p.AutoApproveRule != nil {
 		var ok bool
@@ -282,7 +290,7 @@ func (e *QuotaEngine) CreateLease(p LeaseCreateParams) (LeaseRecord, error) {
 		rec.LastPct = st.sevenDay.UsedPct
 		rec.LastResetsAt = st.sevenDay.ResetsAt
 		rec.FiveHourResetsAt = st.fiveHour.ResetsAt
-		if st.fiveHour.known && st.fiveHour.UsedPct >= float64(100-e.reservePct)-1e-9 {
+		if st.fiveHour.known && st.fiveHour.UsedPct >= e.fiveHourStopLocked(agent)-1e-9 {
 			rec.State = protocol.LeasePaused
 			rec.PauseCause = PauseLenderReserve
 		}
@@ -451,8 +459,7 @@ func (e *QuotaEngine) CheckTimers() []QuotaTransition {
 }
 
 func (e *QuotaEngine) isReserveBreachedLocked() bool {
-	threshold := float64(100 - e.reservePct)
-	return e.fiveHour.UsedPct >= threshold-1e-9
+	return e.fiveHour.UsedPct >= e.fiveHourStopLocked("claude")-1e-9
 }
 
 func (e *QuotaEngine) makeTransitionLocked(rec *LeaseRecord, reason string) QuotaTransition {
@@ -474,7 +481,7 @@ func (e *QuotaEngine) makeTransitionLocked(rec *LeaseRecord, reason string) Quot
 		ResetsAt:            resetsAt,
 		UsedWeeklyPct:       rec.UsedWeeklyPct,
 		FiveHourUtilization: e.windowsLocked(leaseAgent(rec)).fiveHour.UsedPct,
-		ReservePct:          e.reservePct,
+		ReservePct:          e.reserveLocked(leaseAgent(rec)),
 	}
 }
 

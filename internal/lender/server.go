@@ -488,7 +488,8 @@ func (d *Server) timerLoop() {
 }
 
 // checkCredits applies a changed allow_usage_credits setting and, while a
-// Claude or Codex lease exists, reads again whether paid credits are on.
+// Claude or Codex lease exists, reads again whether paid credits are on or, if
+// they stopped lending, whether it can resume.
 // Provider responses usually answer that, so this mostly covers idle and
 // paused leases.
 func (d *Server) checkCredits() {
@@ -500,7 +501,7 @@ func (d *Server) checkCredits() {
 			continue
 		}
 		checked[agent] = true
-		if hasUsageCredits(agent) && d.quota.creditsStale(agent, freshReadingAge) {
+		if hasUsageCredits(agent) && (d.quota.CreditsBlock(agent) || d.quota.creditsStale(agent, freshReadingAge)) {
 			d.goTeardown(func() { d.proxy.refreshCredits(d.agentCatalog.base, agent, freshReadingAge) })
 		}
 	}
@@ -528,7 +529,7 @@ func (d *Server) handleQuotaTransition(tr QuotaTransition) {
 			}
 		})
 	case protocol.LeaseActive:
-		// Resumed after the 5h window reset, or once paid credits were off.
+		// Resumed after the 5h window reset, or once paid credits were no longer used.
 		d.goTeardown(func() {
 			d.notifyPeer(tr.PeerID, protocol.MsgLeasePause, protocol.LeasePause{
 				LeaseID:             tr.LeaseID,
@@ -584,14 +585,13 @@ func pauseText(agent string, cause PauseCause) string {
 	case PauseFiveHourBurst:
 		return "this lease's 5-hour limit is used up"
 	case PauseUsageCredits:
-		return creditsOnReason(agent)
+		return creditsInUseReason(agent)
 	}
 	return "the lender's 5-hour safety reserve was reached"
 }
 
 // leaseStatus describes a lease for the borrower's status line.
 func (d *Server) leaseStatus(rec LeaseRecord) protocol.LeaseStatus {
-	snap := d.quota.Snapshot()
 	st := protocol.LeaseStatus{
 		TokenUsage:          rec.TokenUsage,
 		Balance:             rec.Balance,
@@ -610,7 +610,7 @@ func (d *Server) leaseStatus(rec LeaseRecord) protocol.LeaseStatus {
 		UsedTokens:          rec.UsedInputTokens + rec.UsedOutputTokens,
 		MaxTokens:           rec.MaxTokens,
 		FiveHourUtilization: d.quota.leaseFiveHourUtilization(&rec),
-		ReservePct:          snap.ReservePct,
+		ReservePct:          d.quota.Reserve(leaseAgent(&rec)),
 	}
 	if rec.ExpiresAt != nil {
 		if left := time.Until(*rec.ExpiresAt); left > 0 {

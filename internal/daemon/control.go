@@ -107,6 +107,8 @@ type DaemonStatus struct {
 	WeeklyPct        float64        `json:"weekly_pct"`
 	WeeklyResetsAt   *time.Time     `json:"weekly_resets_at,omitempty"`
 	Leases           []LeaseSummary `json:"leases"`
+	// CreditNotes say what borrowers can spend on accounts with paid credits on.
+	CreditNotes []string `json:"credit_notes,omitempty"`
 }
 
 // LeaseSummary is one lease as the lender sees it.

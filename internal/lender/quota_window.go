@@ -92,7 +92,7 @@ func (e *QuotaEngine) accountLocked(agent string, windows proxypolicy.Windows, s
 			transitions = append(transitions, e.expireLeaseLocked(l, now, reason))
 		}
 	}
-	return transitions
+	return append(transitions, e.clearChargeLocked(agent, now)...)
 }
 
 // applyWindowLocked handles account-wide readings. The account reserve uses raw
@@ -150,6 +150,9 @@ func (e *QuotaEngine) applyWindowLocked(agent string, ws *agentWindowState, w pr
 		window.PeakAt = now
 	}
 	window.ResetsAt, window.ObservedAt = w.ResetsAt, now
+	if roll || started.After(window.asOf) {
+		window.asOf = started
+	}
 	var transitions []QuotaTransition
 	matches := func(l *LeaseRecord) bool {
 		return !l.IsTerminal() && l.Balance.Version == 0 && leaseAgent(l) == agent
@@ -270,8 +273,8 @@ func (e *QuotaEngine) applyWindowLocked(agent string, ws *agentWindowState, w pr
 // fiveHourPauseLocked says whether the 5h window pauses l, and why.
 func (e *QuotaEngine) fiveHourPauseLocked(l *LeaseRecord, window *accountWindow) (PauseCause, string) {
 	switch {
-	case window.UsedPct >= float64(100-e.reservePct)-1e-9:
-		return PauseLenderReserve, fmt.Sprintf("lender 5h safety reserve reached for %s (%.1f%% used, %d%% reserve)", leaseAgent(l), window.UsedPct, e.reservePct)
+	case window.UsedPct >= e.fiveHourStopLocked(leaseAgent(l))-1e-9:
+		return PauseLenderReserve, fmt.Sprintf("lender 5h safety reserve reached for %s (%.1f%% used, %d%% reserve)", leaseAgent(l), window.UsedPct, e.reserveLocked(leaseAgent(l)))
 	case l.FiveHourCapPct > 0 && l.UsedFiveHourPct >= l.FiveHourCapPct-1e-9:
 		return PauseFiveHourBurst, fmt.Sprintf("borrower 5h burst cap reached (%.1f%%/%.1f%%)", l.UsedFiveHourPct, l.FiveHourCapPct)
 	}

@@ -95,7 +95,7 @@ func TestParseClaudeOAuthCredits(t *testing.T) {
 			t.Errorf("%s: %d, want %d", body, got, want)
 		}
 	}
-	w := parseClaudeOAuthUsage([]byte(`{"five_hour":{"utilization":108},"seven_day":{"utilization":-1}}`), time.Now())
+	w, _ := proxypolicy.ParseClaudeUsage([]byte(`{"five_hour":{"utilization":108},"seven_day":{"utilization":-1}}`), time.Now())
 	if w.FiveHour == nil || w.FiveHour.UsedPct != 100 || w.SevenDay != nil {
 		t.Errorf("usage above the limit: %+v", w)
 	}
@@ -116,33 +116,68 @@ func TestCodexAccountCredits(t *testing.T) {
 	}
 }
 
-func TestUsageCreditsRefuseLeaseBeforeDialog(t *testing.T) {
-	t.Parallel()
-	h := newServerHarness(t, harnessOpts{noLease: true})
+func usageBody(five, week float64, extra string) string {
+	return fmt.Sprintf(`{"five_hour":{"utilization":%g},"seven_day":{"utilization":%g},"extra_usage":{"is_enabled":true}%s}`, five, week, extra)
+}
+
+// reportUsage makes every reply carry usage headers, as fractions.
+func (h *proxyHarness) reportUsage(five, week string) {
+	h.up.mu.Lock()
+	defer h.up.mu.Unlock()
+	h.up.handle = func(*http.Request, []byte) *http.Response {
+		return respond(200, map[string]string{fiveHourUsed: five, weeklyUsedHdr: week, overageStatus: "allowed"},
+			strings.NewReader(`{"type":"message","usage":{"input_tokens":3,"output_tokens":4}}`))
+	}
+}
+
+func (h *proxyHarness) secondLease() string {
+	h.t.Helper()
+	appr := h.conn.requestLease(protocol.LeaseRequest{RequestID: "second", Agent: "claude", Mode: protocol.ModeProxy, MaxHours: 1})
+	if !appr.Approved {
+		h.t.Fatalf("second lease: %+v", appr)
+	}
+	return appr.LeaseID
+}
+
+func (h *serverHarness) claudeEntry() AgentAvailability {
+	h.t.Helper()
+	list, err := h.d.LendableAgents(h.t.Context(), false)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	for _, a := range list {
+		if a.Name == "claude" {
+			return a
+		}
+	}
+	h.t.Fatal("claude is not listed")
+	return AgentAvailability{}
+}
+
+func TestCreditsOnStillLends(t *testing.T) {
+	h := newProxyHarness(t, nil)
 	useFakeUsage(h.d, creditsBody(true, 20))
-	req := protocol.LeaseRequest{RequestID: "r", Mode: protocol.ModeProxy, MaxHours: 1}
-	if appr := h.conn.requestLease(req); appr.Approved || appr.Reason != creditsOnReason("claude") {
-		t.Fatalf("approval = %+v", appr)
-	}
-	if popup := h.popupTitle(); popup != "" {
-		t.Errorf("the lender was asked: %q", popup)
-	}
-	claude := func() AgentAvailability {
-		list, err := h.d.LendableAgents(t.Context(), false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, a := range list {
-			if a.Name == "claude" {
-				return a
-			}
-		}
-		t.Fatal("claude is not listed")
-		return AgentAvailability{}
-	}
-	if a := claude(); a.Available || a.Reason != creditsOnReason("claude") || len(a.Modes) != 0 ||
-		!strings.Contains(strings.Join(a.Fixes, "\n"), "Settings > Usage") || !strings.Contains(strings.Join(a.Fixes, "\n"), "lender.allow_usage_credits true") {
+	h.reportUsage("0.10", "0.20")
+	const note = "Paid credits are on. Borrowers can use only your plan's included usage; lending stops at 75% of the 5-hour limit and 90% of the weekly limit"
+	if a := h.claudeEntry(); !a.Available || len(a.Modes) == 0 || !strings.Contains(a.Detail, note) || len(a.Fixes) != 0 {
 		t.Errorf("catalog = %+v", a)
+	}
+	h.secondLease()
+	h.plat.mu.Lock()
+	body := h.plat.lastReq.Body
+	h.plat.mu.Unlock()
+	if !strings.Contains(body, note) {
+		t.Errorf("dialog = %q", body)
+	}
+	for range 3 {
+		h.wantServed("credits on, usage low")
+	}
+	if rec := h.lease(); rec.State != protocol.LeaseActive {
+		t.Errorf("lease %s %q", rec.State, rec.PauseCause)
+	}
+
+	if notes := h.d.quota.CreditNotes(); len(notes) != 1 || !strings.HasPrefix(notes[0], "Claude: "+note) {
+		t.Errorf("status notes = %q", notes)
 	}
 
 	// The lender opts in: `agent-lend config set` applies without a restart.
@@ -152,155 +187,139 @@ func TestUsageCreditsRefuseLeaseBeforeDialog(t *testing.T) {
 	if err := config.SaveLenderConfig(h.d.configPath, cfg); err != nil {
 		t.Fatal(err)
 	}
-	if a := claude(); !a.Available {
+	if a := h.claudeEntry(); !a.Available || !strings.Contains(a.Detail, "borrowers can cost you money") {
 		t.Errorf("catalog after opting in = %+v", a)
 	}
-	if appr := h.conn.requestLease(req); !appr.Approved {
-		t.Fatalf("approval after opting in = %+v", appr)
-	}
-	h.plat.mu.Lock()
-	body := h.plat.lastReq.Body
-	h.plat.mu.Unlock()
-	if !strings.Contains(body, "this lease can cost you money") {
-		t.Errorf("dialog = %q", body)
+}
+
+func TestPlanStopLines(t *testing.T) {
+	const reserve, weekly = proxypolicy.RefusalReserve, proxypolicy.RefusalForbidden
+	for _, tc := range []struct {
+		name       string
+		reserve    int
+		credits    proxypolicy.Credits
+		allow      bool
+		five, week float64
+		refused    string
+	}{
+		{"on, below the reserve", 25, proxypolicy.CreditsOn, false, 74, 20, ""},
+		{"on, at the reserve", 25, proxypolicy.CreditsOn, false, 75, 20, reserve},
+		{"on, low reserve, below the minimum", 5, proxypolicy.CreditsOn, false, 79, 20, ""},
+		{"on, low reserve, at the minimum", 5, proxypolicy.CreditsOn, false, 80, 20, reserve},
+		{"on, below the weekly line", 25, proxypolicy.CreditsOn, false, 10, 89, ""},
+		{"on, at the weekly line", 25, proxypolicy.CreditsOn, false, 10, 90, weekly},
+		{"unknown, low reserve", 5, proxypolicy.CreditsUnknown, false, 80, 20, reserve},
+		{"unknown, weekly", 25, proxypolicy.CreditsUnknown, false, 10, 90, weekly},
+		{"off, low reserve", 5, proxypolicy.CreditsOff, false, 94, 20, ""},
+		{"off, at the low reserve", 5, proxypolicy.CreditsOff, false, 95, 20, reserve},
+		{"off, weekly", 25, proxypolicy.CreditsOff, false, 10, 94, ""},
+		{"off, at the weekly line", 25, proxypolicy.CreditsOff, false, 10, 95, weekly},
+		{"allowed, low reserve", 5, proxypolicy.CreditsOn, true, 94, 20, ""},
+		{"allowed, weekly", 25, proxypolicy.CreditsOn, true, 10, 94, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newProxyHarness(t, func(c *config.LenderConfig) { c.ReservePct, c.AllowUsageCredits = tc.reserve, tc.allow })
+			extra := map[proxypolicy.Credits]string{
+				proxypolicy.CreditsOn: `,"extra_usage":{"is_enabled":true}`, proxypolicy.CreditsOff: `,"extra_usage":null`,
+			}[tc.credits]
+			useFakeUsage(h.d, fmt.Sprintf(`{"five_hour":{"utilization":%g},"seven_day":{"utilization":%g}%s}`, tc.five, tc.week, extra))
+			if tc.refused == "" {
+				h.wantServed("below the line")
+			} else {
+				h.wantRefusal("at the line", tc.refused)
+			}
+		})
 	}
 }
 
-func TestUsageCreditsTurnedOnWhileLenderDecides(t *testing.T) {
-	t.Parallel()
-	q, err := NewQuotaEngine(nil, 25)
-	if err != nil {
-		t.Fatal(err)
-	}
-	q.ObserveCredits("claude", proxypolicy.CreditsOn, time.Time{})
-	if _, err := q.CreateLease(LeaseCreateParams{ID: "l", PeerID: "p", Mode: protocol.ModeProxy}); err != errUsageCreditsOn {
-		t.Errorf("err = %v", err)
-	}
-	// API keys are billed on their own.
-	if _, err := q.CreateLease(LeaseCreateParams{ID: "k", PeerID: "p", Agent: "opencode", Mode: protocol.ModeProxy, MaxUSD: 1, Budget: 100 * proxypolicy.Cent}); err != nil {
-		t.Errorf("API-key lease: %v", err)
-	}
-}
-
-func TestUsageCreditsPauseAndResumeLease(t *testing.T) {
+// The lender works on the same account between two readings.
+func TestLenderUseBetweenReadings(t *testing.T) {
 	h := newProxyHarness(t, nil)
-	usage := useFakeUsage(h.d, creditsBody(false, 20))
-	h.wantServed("credits off")
-
-	usage.body.Store(creditsBody(true, 20))
-	h.clock.Advance(freshReadingAge + time.Second)
-	h.d.checkCredits() // the daemon's timer, with nothing running
-	eventually(t, "pause", func() bool { return h.lease().PauseCause == PauseUsageCredits })
-	h.wantRefusal("credits on", proxypolicy.RefusalCredits)
-	var p protocol.LeasePause
-	env := h.conn.next(protocol.MsgLeasePause)
-	if p, _ = protocol.DecodePayload[protocol.LeasePause](env); !p.Paused || p.ResetsAt != nil || p.Reason != creditsOnReason("claude") {
-		t.Errorf("pause = %+v", p)
-	}
-	if st := h.d.proxyLeaseStatus(h.lease()); st.Reason != creditsOnReason("claude") || st.ResetsAt != nil || st.FiveHourResetsAt != nil || !st.FiveHourKnown {
-		t.Errorf("status = %+v", st)
-	}
-
-	// Neither a window reading nor a window reset ends this pause.
-	h.d.quota.ObserveExternal("claude", proxypolicy.Windows{FiveHour: &proxypolicy.Window{UsedPct: 5, ResetsAt: h.clock.Now().Add(time.Minute)}})
-	h.clock.Advance(2 * time.Minute)
-	h.d.quota.CheckTimers()
-	if rec := h.lease(); rec.State != protocol.LeasePaused || rec.PauseCause != PauseUsageCredits {
-		t.Fatalf("lease = %s %q", rec.State, rec.PauseCause)
-	}
-
-	// The borrower's next request notices that they are off again.
-	usage.body.Store(creditsBody(false, 20))
-	h.clock.Advance(usageProbeCooldown + time.Second)
-	h.wantServed("credits off again")
-	if n := usage.probes.Load(); n > 4 {
-		t.Errorf("%d probes", n)
+	usage := useFakeUsage(h.d, usageBody(60, 20, ""))
+	h.wantServed("room left")
+	usage.body.Store(usageBody(77, 20, ""))
+	h.clock.Advance(planWatchAge + time.Second)
+	h.wantRefusal("after the lender's own work", proxypolicy.RefusalReserve)
+	if h.lease().PauseCause != PauseLenderReserve {
+		t.Errorf("lease = %+v", h.lease())
 	}
 }
 
-func TestUsageCreditsResumeRespectsReserve(t *testing.T) {
-	t.Parallel()
-	q, _ := NewQuotaEngine(nil, 25)
-	if _, err := q.CreateLease(LeaseCreateParams{ID: "l", PeerID: "p", Mode: protocol.ModeProxy}); err != nil {
-		t.Fatal(err)
-	}
-	q.ObserveCredits("claude", proxypolicy.CreditsOn, time.Time{})
-	q.ObserveExternal("claude", proxypolicy.Windows{FiveHour: &proxypolicy.Window{UsedPct: 80, ResetsAt: time.Now().Add(time.Hour)}})
-	q.ObserveCredits("claude", proxypolicy.CreditsOff, time.Time{})
-	if rec, _ := q.GetLease("l"); rec.State != protocol.LeasePaused || rec.PauseCause != PauseLenderReserve {
-		t.Errorf("lease = %s %q", rec.State, rec.PauseCause)
-	}
-	// An answer asked for before credits were last seen on is out of date.
-	asked := time.Now().Add(-time.Second)
-	q.ObserveCredits("claude", proxypolicy.CreditsOn, time.Time{})
-	q.ObserveCredits("claude", proxypolicy.CreditsOff, asked)
-	if !q.CreditsBlock("claude") {
-		t.Error("an older answer turned credits off")
-	}
-}
-
-func TestUsageCreditsPauseSurvivesRestart(t *testing.T) {
-	t.Parallel()
-	store := NewLeaseStore(filepath.Join(t.TempDir(), "leases.json"))
-	q, _ := NewQuotaEngine(store, 25)
-	if _, err := q.CreateLease(LeaseCreateParams{ID: "l", PeerID: "p", Mode: protocol.ModeProxy}); err != nil {
-		t.Fatal(err)
-	}
-	q.ObserveCredits("claude", proxypolicy.CreditsOn, time.Time{})
-	q, err := NewQuotaEngine(store, 25)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rec, _ := q.GetLease("l"); rec.PauseCause != PauseUsageCredits {
-		t.Fatalf("after restart: %s %q", rec.State, rec.PauseCause)
-	}
-	q.ObserveCredits("claude", proxypolicy.CreditsOff, time.Time{})
-	if rec, _ := q.GetLease("l"); rec.State != protocol.LeaseActive {
-		t.Errorf("not resumed: %s %q", rec.State, rec.PauseCause)
-	}
-}
-
-func TestUsageCreditsUnknown(t *testing.T) {
+func TestPlanReadings(t *testing.T) {
 	h := newProxyHarness(t, nil)
+	usage := useFakeUsage(h.d, "")
 	h.up.handle = func(*http.Request, []byte) *http.Response {
 		return respond(200, map[string]string{fiveHourUsed: "0.10", weeklyUsedHdr: "0.20"}, strings.NewReader(`{"type":"message","usage":{"input_tokens":3,"output_tokens":4}}`))
 	}
-	usage := useFakeUsage(h.d, "")
 	h.wantRefusal("nothing known", proxypolicy.RefusalCredits)
 	if h.lease().State != protocol.LeaseActive {
 		t.Error("a failed check paused the lease")
 	}
-
-	usage.body.Store(creditsBody(false, 20))
+	// The credit state stays unknown; the plan's usage is enough.
+	reset := h.clock.Now().Add(4 * time.Hour)
+	at := fmt.Sprintf(`"resets_at":%q`, reset.Format(time.RFC3339))
+	usage.body.Store(`{"five_hour":{"utilization":10,` + at + `},"seven_day":{"utilization":20,` + at + `}}`)
 	h.clock.Advance(usageProbeCooldown + time.Second)
-	h.wantServed("credits off")
+	probes := usage.probes.Load()
+	for range 5 {
+		h.wantServed("usage known")
+	}
+	if n := usage.probes.Load() - probes; n > 1 {
+		t.Errorf("%d probes for one reading", n)
+	}
 
-	// Checks start failing: the last answer holds for a while.
+	// Well below the limits, failing checks are tolerated for a while.
 	usage.body.Store("")
 	h.clock.Advance(creditsTrustAge - time.Minute)
-	h.wantServed("recent answer")
-	h.clock.Advance(freshReadingAge + time.Minute)
-	h.wantRefusal("old answer, usage unknown", proxypolicy.RefusalCredits)
+	h.wantServed("recent reading")
+	h.clock.Advance(creditsTrustAge + time.Minute)
+	h.wantRefusal("old reading", proxypolicy.RefusalCredits)
 
-	// Fresh usage well below the limits is enough. Near one it is not.
-	set := func(week float64) {
-		h.d.quota.ObserveExternal("claude", proxypolicy.Windows{
-			FiveHour: &proxypolicy.Window{UsedPct: 10}, SevenDay: &proxypolicy.Window{UsedPct: week},
-		})
-	}
-	set(50)
-	h.wantServed("old answer, room left")
-	set(nearLimitPct)
-	h.wantRefusal("old answer, near the limit", proxypolicy.RefusalCredits)
+	// Close to one they are not.
+	usage.body.Store(usageBody(65, 20, ""))
+	h.clock.Advance(usageProbeCooldown + time.Second)
+	h.wantServed("close, just read")
+	usage.body.Store("")
+	h.clock.Advance(planWatchAge + time.Second)
+	h.wantRefusal("close, not read", proxypolicy.RefusalCredits)
+
+	// Only one window is readable.
+	usage.body.Store(`{"five_hour":{"utilization":66},"seven_day":"new shape"}`)
+	h.clock.Advance(creditsTrustAge)
+	h.wantRefusal("no weekly reading", proxypolicy.RefusalCredits)
 }
 
-func TestUsageCreditsSeenInResponse(t *testing.T) {
-	h := newProxyHarness(t, nil)
-	h.up.handle = func(*http.Request, []byte) *http.Response {
-		return respond(200, map[string]string{overageStatus: "allowed"}, strings.NewReader(`{"type":"message","usage":{"input_tokens":3,"output_tokens":4}}`))
+func TestSavedReadingNeedsConfirming(t *testing.T) {
+	t.Parallel()
+	clock := newTestClock()
+	store := NewLeaseStore(filepath.Join(t.TempDir(), "leases.json"))
+	engine := func() *QuotaEngine {
+		q, err := NewQuotaEngine(store, 25, WithQuotaClock(clock.Now))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return q
 	}
-	h.wantServed("the response that reports it")
-	h.wantRefusal("the next request", proxypolicy.RefusalCredits)
+	windows := proxypolicy.Windows{FiveHour: &proxypolicy.Window{UsedPct: 10}, SevenDay: &proxypolicy.Window{UsedPct: 10}}
+	r := newPlanRequest("claude", "max", "claude-opus-4-8", []byte(`{"max_tokens":1000}`))
+	q := engine()
+	if _, err := q.CreateLease(LeaseCreateParams{ID: "l", PeerID: "p", Mode: protocol.ModeProxy}); err != nil {
+		t.Fatal(err)
+	}
+	q.ObserveExternal("claude", windows)
+	if h, a := q.beginPlan("claude", r, true, true); h == nil {
+		t.Fatalf("before the restart: %+v", a)
+	}
+	clock.Advance(time.Second)
+	q = engine()
+	if h, a := q.beginPlan("claude", r, true, true); h != nil || a.state != planUnread || !strings.Contains(a.message, "try again") {
+		t.Fatalf("after the restart: %+v", a)
+	}
+	q.ObserveExternal("claude", windows)
+	if h, a := q.beginPlan("claude", r, true, true); h == nil {
+		t.Fatalf("after a reading: %+v", a)
+	}
 }
 
 // startStream opens a generation and returns once its first bytes arrived.
@@ -317,25 +336,31 @@ func (h *proxyHarness) startStream(leaseID string) io.ReadCloser {
 	return s
 }
 
-func TestUsageCreditsInUseStopsAccount(t *testing.T) {
+func TestCreditsInUseStopsAccountUntilReset(t *testing.T) {
 	for _, allow := range []bool{false, true} {
 		t.Run(fmt.Sprintf("allowed=%t", allow), func(t *testing.T) {
 			h := newProxyHarness(t, func(c *config.LenderConfig) { c.AllowUsageCredits = allow })
-			other := h.conn.requestLease(protocol.LeaseRequest{RequestID: "second", Agent: "claude", Mode: protocol.ModeProxy, MaxHours: 1})
-			if !other.Approved {
-				t.Fatalf("second lease: %+v", other)
-			}
+			usage := useFakeUsage(h.d, usageBody(10, 20, ""))
+			other := h.secondLease()
 			_, release := slowUpstream(h)
 			defer release()
-			a, b := h.startStream(h.leaseID), h.startStream(other.LeaseID)
+			a, b := h.startStream(h.leaseID), h.startStream(other)
 			defer a.Close()
 			defer b.Close()
 
-			h.up.mu.Lock()
-			h.up.handle = func(*http.Request, []byte) *http.Response {
-				return respond(200, map[string]string{overageInUse: "true"}, strings.NewReader(`{"type":"message","usage":{"input_tokens":3,"output_tokens":4}}`))
+			reply := func(inUse string) {
+				h.up.mu.Lock()
+				defer h.up.mu.Unlock()
+				h.up.handle = func(*http.Request, []byte) *http.Response {
+					return respond(200, map[string]string{overageInUse: inUse}, strings.NewReader(`{"type":"message","usage":{"input_tokens":3,"output_tokens":4}}`))
+				}
 			}
-			h.up.mu.Unlock()
+			reply("true")
+			full := func(five float64, reset time.Duration) string {
+				return fmt.Sprintf(`{"five_hour":{"utilization":%g,"resets_at":%q},"seven_day":{"utilization":40},"extra_usage":{"is_enabled":true}}`,
+					five, h.clock.Now().Add(reset).Format(time.RFC3339))
+			}
+			usage.body.Store(full(100, 20*time.Minute))
 			resp, _ := h.generate()
 			if allow {
 				release()
@@ -357,17 +382,189 @@ func TestUsageCreditsInUseStopsAccount(t *testing.T) {
 					t.Error("a running request finished")
 				}
 			}
-			for _, id := range []string{h.leaseID, other.LeaseID} {
+			for _, id := range []string{h.leaseID, other} {
 				if rec, _ := h.d.quota.GetLease(id); rec.PauseCause != PauseUsageCredits {
 					t.Errorf("lease %s: %s %q", id, rec.State, rec.PauseCause)
 				}
 			}
+			if st := h.d.proxyLeaseStatus(h.lease()); st.Reason != creditsInUseReason("claude") || st.ResetsAt != nil {
+				t.Errorf("status = %+v", st)
+			}
+
+			// Still over the limit.
+			reply("false")
+			h.clock.Advance(usageProbeCooldown + time.Second)
+			h.wantRefusal("limit still full", proxypolicy.RefusalCredits)
+			// The limit reset. The daemon's timer notices, with nothing running.
+			h.clock.Advance(20 * time.Minute)
+			usage.body.Store(full(1, 5*time.Hour))
+			h.d.checkCredits()
+			eventually(t, "resume", func() bool { return h.lease().State == protocol.LeaseActive })
+			h.wantServed("after the reset")
 		})
 	}
 }
 
+func TestCreditsPauseSurvivesRestart(t *testing.T) {
+	t.Parallel()
+	clock := newTestClock()
+	store := NewLeaseStore(filepath.Join(t.TempDir(), "leases.json"))
+	q, _ := NewQuotaEngine(store, 25, WithQuotaClock(clock.Now))
+	if _, err := q.CreateLease(LeaseCreateParams{ID: "l", PeerID: "p", Mode: protocol.ModeProxy}); err != nil {
+		t.Fatal(err)
+	}
+	q.ObserveCredits("claude", proxypolicy.CreditsInUse, time.Time{})
+	if _, err := q.CreateLease(LeaseCreateParams{ID: "new", PeerID: "p", Mode: protocol.ModeProxy}); err != errUsageCreditsInUse {
+		t.Errorf("new lease while charged: %v", err)
+	}
+	q, err := NewQuotaEngine(store, 25, WithQuotaClock(clock.Now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.ObserveCredits("claude", proxypolicy.CreditsOn, time.Time{})
+	if rec, _ := q.GetLease("l"); rec.PauseCause != PauseUsageCredits {
+		t.Fatalf("after restart: %s %q", rec.State, rec.PauseCause)
+	}
+	clock.Advance(time.Second)
+	q.ObserveExternal("claude", proxypolicy.Windows{FiveHour: &proxypolicy.Window{UsedPct: 2}, SevenDay: &proxypolicy.Window{UsedPct: 30}})
+	if rec, _ := q.GetLease("l"); rec.State != protocol.LeaseActive {
+		t.Errorf("not resumed: %s %q", rec.State, rec.PauseCause)
+	}
+}
+
+// A charge that no limit explains would repeat with every try.
+func TestModelChargedBelowLimits(t *testing.T) {
+	h := newProxyHarness(t, nil)
+	useFakeUsage(h.d, usageBody(10, 20, ""))
+	charge := "true"
+	h.up.handle = func(*http.Request, []byte) *http.Response {
+		return respond(200, map[string]string{overageInUse: charge}, strings.NewReader(`{"type":"message","usage":{"input_tokens":3,"output_tokens":4}}`))
+	}
+	h.generate()
+	charge = "false"
+	h.clock.Advance(usageProbeCooldown + time.Second)
+	h.wantRefusal("the same model", proxypolicy.RefusalCredits)
+	if resp, body := h.do("POST", "/v1/messages", borrowerHeaders, borrowerBody("claude-sonnet-4-5")); resp.StatusCode != 200 {
+		t.Errorf("another model: %d %s", resp.StatusCode, body)
+	}
+}
+
+func TestModelWeeklyLimit(t *testing.T) {
+	t.Parallel()
+	clock := newTestClock()
+	q, _ := NewQuotaEngine(nil, 25, WithQuotaClock(clock.Now))
+	read := func(body string) {
+		clock.Advance(time.Minute)
+		w, models := proxypolicy.ParseClaudeUsage([]byte(body), clock.Now())
+		q.observeModelLimits("claude", models, clock.Now(), true)
+		q.ObserveExternal("claude", w)
+	}
+	try := func(model string) planAnswer {
+		h, a := q.beginPlan("claude", newPlanRequest("claude", "max", model, []byte(`{"max_tokens":32000}`)), true, true)
+		if h != nil {
+			q.endPlan(h, 0)
+		}
+		return a
+	}
+	row := func(percent string) string {
+		return usageBody(10, 20, `,"limits":[7,{"kind":"surprise"},{"kind":"weekly_scoped",`+percent+`"scope":{"model":{"display_name":"Fable"}}}]`)
+	}
+	for _, tc := range []struct {
+		body  string
+		fable planState
+	}{
+		{row(`"percent":89,`), planOK},
+		{row(`"percent":90,`), planStop},
+		{row(``), planUnread},
+		{usageBody(10, 20, ""), planUnread},
+	} {
+		read(tc.body)
+		if a := try("claude-fable-5"); a.state != tc.fable {
+			t.Errorf("%s: fable %+v", tc.body, a)
+		}
+		if a := try("claude-opus-4-8"); a.state != planOK {
+			t.Errorf("%s: opus %+v", tc.body, a)
+		}
+	}
+	q.ObserveCredits("claude", proxypolicy.CreditsOff, time.Time{})
+	if a := try("claude-fable-5"); a.state != planOK {
+		t.Errorf("credits off: %+v", a)
+	}
+}
+
+func TestCodexCreditsDoNotBlockLending(t *testing.T) {
+	t.Parallel()
+	clock := newTestClock()
+	q, _ := NewQuotaEngine(nil, 25, WithQuotaClock(clock.Now))
+	for _, agent := range []string{"codex", "claude"} {
+		if _, err := q.CreateLease(LeaseCreateParams{ID: agent, PeerID: "p", Agent: agent, Mode: protocol.ModeProxy}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d := &Server{quota: q}
+	p := &apiProxy{d: d}
+	d.proxy = p
+	reply := func(week int) (*http.Response, proxypolicy.Credits) {
+		resp := respond(200, map[string]string{
+			"X-Codex-Credits-Has-Credits": "true", "X-Codex-Primary-Window-Minutes": "10080", "X-Codex-Primary-Used-Percent": fmt.Sprint(week),
+		}, http.NoBody)
+		q.ObserveExternal("codex", proxypolicy.ParseCodexHeaders(resp.Header, clock.Now()))
+		return resp, responseCredits(proxypolicy.CodexUpstream(), resp, clock.Now())
+	}
+	_, c := reply(40)
+	if c != proxypolicy.CreditsOn || p.observeCredits("codex", "gpt-5.5", c, clock.Now(), nil) {
+		t.Fatalf("credits = %d", c)
+	}
+	r := newPlanRequest("codex", "plus", "gpt-5.5", []byte(`{}`))
+	if h, a := q.beginPlan("codex", r, true, true); h == nil {
+		t.Fatalf("weekly-only plan with credits: %+v", a)
+	} else {
+		q.endPlan(h, 0)
+	}
+	reply(90)
+	if h, a := q.beginPlan("codex", r, true, true); h != nil || a.state != planStop {
+		t.Errorf("at the weekly line: %+v", a)
+	}
+	_, c = reply(100)
+	if c != proxypolicy.CreditsInUse || !p.observeCredits("codex", "gpt-5.5", c, clock.Now(), nil) {
+		t.Fatalf("credits = %d", c)
+	}
+	if rec, _ := q.GetLease("codex"); rec.PauseCause != PauseUsageCredits {
+		t.Errorf("codex: %s %q", rec.State, rec.PauseCause)
+	}
+	if rec, _ := q.GetLease("claude"); rec.State != protocol.LeaseActive {
+		t.Errorf("claude: %s %q", rec.State, rec.PauseCause)
+	}
+}
+
+func TestCreditStateMovesStopLine(t *testing.T) {
+	t.Parallel()
+	q, _ := NewQuotaEngine(nil, 5)
+	if _, err := q.CreateLease(LeaseCreateParams{ID: "l", PeerID: "p", Mode: protocol.ModeProxy}); err != nil {
+		t.Fatal(err)
+	}
+	want := func(what string, cause PauseCause) {
+		t.Helper()
+		if rec, _ := q.GetLease("l"); rec.PauseCause != cause {
+			t.Errorf("%s: %s %q", what, rec.State, rec.PauseCause)
+		}
+	}
+	q.ObserveExternal("claude", proxypolicy.Windows{FiveHour: &proxypolicy.Window{UsedPct: 85, ResetsAt: time.Now().Add(time.Hour)}})
+	want("unknown", PauseLenderReserve)
+	q.ObserveCredits("claude", proxypolicy.CreditsOff, time.Time{})
+	want("off", PauseNone)
+	q.ObserveCredits("claude", proxypolicy.CreditsOn, time.Time{})
+	want("on", PauseLenderReserve)
+	// An answer asked for before credits were last seen on is out of date.
+	q.ObserveCredits("claude", proxypolicy.CreditsOff, time.Now().Add(-time.Minute))
+	want("older answer", PauseLenderReserve)
+	q.SetAllowCredits(true)
+	want("allowed", PauseNone)
+}
+
 func TestWeeklyMarginStopsBeforeLimit(t *testing.T) {
 	h := newProxyHarness(t, nil)
+	h.d.quota.ObserveCredits("claude", proxypolicy.CreditsOff, time.Time{})
 	week := "0.949"
 	h.up.handle = func(*http.Request, []byte) *http.Response {
 		return respond(200, map[string]string{
@@ -383,19 +580,38 @@ func TestWeeklyMarginStopsBeforeLimit(t *testing.T) {
 	h.clock.Advance(time.Hour)
 	h.wantRefusal("an hour later", proxypolicy.RefusalForbidden)
 	r := UsageReading{SevenDay: &windowSnapshot{UsedPct: 95}}
-	if reason, _ := h.d.quota.noQuotaReason(r); !strings.Contains(reason, "lending stops at 95% of the weekly limit") {
+	if reason, _ := h.d.quota.noQuotaReason("claude", r); !strings.Contains(reason, "lending stops at 95% of the weekly limit") {
 		t.Errorf("reason = %q", reason)
 	}
 }
 
-func TestParallelRequestsNearWeeklyLimit(t *testing.T) {
+func TestParallelRequestsNearLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		credits      proxypolicy.Credits
+		live         bool
+		start, serve int32
+	}{
+		// 93 -> 94 -> 95, then the margin stops the rest.
+		{"credits off", proxypolicy.CreditsOff, false, 93, 2},
+		{"credits on", proxypolicy.CreditsOn, true, 87, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testParallelNearLimit(t, tc.credits, tc.live, tc.start, tc.serve) })
+	}
+}
+
+func testParallelNearLimit(t *testing.T, credits proxypolicy.Credits, live bool, start, serve int32) {
 	h := newProxyHarness(t, nil)
+	if live {
+		useFakeUsage(h.d, usageBody(10, float64(start), ""))
+	}
+	h.d.quota.ObserveCredits("claude", credits, time.Time{})
 	h.d.proxy.slotWait = 5 * time.Second
 	h.d.quota.ObserveExternal("claude", proxypolicy.Windows{
-		FiveHour: &proxypolicy.Window{UsedPct: 10}, SevenDay: &proxypolicy.Window{UsedPct: 93},
+		FiveHour: &proxypolicy.Window{UsedPct: 10}, SevenDay: &proxypolicy.Window{UsedPct: float64(start)},
 	})
 	var running, most, served, used atomic.Int32
-	used.Store(93)
+	used.Store(start)
 	h.up.handle = func(*http.Request, []byte) *http.Response {
 		n := running.Add(1)
 		for m := most.Load(); n > m && !most.CompareAndSwap(m, n); m = most.Load() {
@@ -427,34 +643,7 @@ func TestParallelRequestsNearWeeklyLimit(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	// 93 -> 94 -> 95, then the margin stops the rest.
-	if most.Load() != 1 || served.Load() != 2 || h.up.n() != 2 {
+	if most.Load() != 1 || served.Load() != serve || h.up.n() != int(serve) {
 		t.Errorf("at once %d, served %d, upstream calls %d", most.Load(), served.Load(), h.up.n())
-	}
-}
-
-func TestCodexCreditsPauseLease(t *testing.T) {
-	t.Parallel()
-	q, _ := NewQuotaEngine(nil, 25)
-	for _, agent := range []string{"codex", "claude"} {
-		if _, err := q.CreateLease(LeaseCreateParams{ID: agent, PeerID: "p", Agent: agent, Mode: protocol.ModeProxy}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	d := &Server{quota: q}
-	p := &apiProxy{d: d}
-	d.proxy = p
-	resp := respond(200, map[string]string{
-		"X-Codex-Credits-Has-Credits": "true", "X-Codex-Primary-Window-Minutes": "10080", "X-Codex-Primary-Used-Percent": "100",
-	}, http.NoBody)
-	c := responseCredits(proxypolicy.CodexUpstream(), resp, time.Now())
-	if c != proxypolicy.CreditsInUse || !p.observeCredits("codex", c, time.Now(), nil) {
-		t.Fatalf("credits = %d", c)
-	}
-	if rec, _ := q.GetLease("codex"); rec.PauseCause != PauseUsageCredits {
-		t.Errorf("codex: %s %q", rec.State, rec.PauseCause)
-	}
-	if rec, _ := q.GetLease("claude"); rec.State != protocol.LeaseActive {
-		t.Errorf("claude: %s %q", rec.State, rec.PauseCause)
 	}
 }

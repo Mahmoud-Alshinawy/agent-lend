@@ -48,7 +48,7 @@ type upstreamCreds struct {
 	headers   map[string]string
 	secrets   []string
 	expiresAt time.Time
-	plan      string // Claude only; see claudeOAuth.Plan
+	plan      string // Claude; see claudeOAuth.Plan
 }
 
 // refreshCmd is a fixed refresh command. It never carries borrower input.
@@ -229,6 +229,37 @@ func (c *credStore) codex() (upstreamCreds, error) {
 		h["Chatgpt-Account-Id"] = doc.Tokens.AccountID
 	}
 	return upstreamCreds{headers: h, secrets: []string{doc.Tokens.AccessToken}, expiresAt: jwtExpiry(doc.Tokens.AccessToken)}, nil
+}
+
+// planName names the lender's plan with agent, or "" when unknown.
+func (c *credStore) planName(agent string) string {
+	if agent == "claude" {
+		return c.claudePlan()
+	}
+	cr, err := c.codex()
+	if err != nil {
+		return ""
+	}
+	return jwtPlan(cr.secrets[0])
+}
+
+// jwtPlan reads the ChatGPT plan from an access token without verifying it.
+func jwtPlan(tok string) string {
+	parts := strings.Split(tok, ".")
+	if len(parts) < 2 {
+		return ""
+	}
+	b, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
+	if err != nil {
+		return ""
+	}
+	var p struct {
+		Auth struct {
+			Plan string `json:"chatgpt_plan_type"`
+		} `json:"https://api.openai.com/auth"`
+	}
+	_ = json.Unmarshal(b, &p)
+	return p.Auth.Plan
 }
 
 // jwtExpiry reads exp from a JWT payload without verifying it.

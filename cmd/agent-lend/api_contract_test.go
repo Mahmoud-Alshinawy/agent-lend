@@ -263,7 +263,7 @@ func TestAPIContract_Live(t *testing.T) {
 		subs[id] = "<approval>"
 		golden(t, "pending", ev, `{"type":"pending","approval":{"id":"<approval>","peer_id":"<peer>","peer_name":"box","agent":"claude","mode":"proxy","weekly_pct":10,"five_hour_pct":20,
 			"duration_seconds":3600,"expires_at":"<time>","title":"agent-lend: Lease request from box",
-			"body":"Borrower: box\nAgent: claude\nRequested 5h Burst Cap: 20.0%\nRequested Weekly Cap: 10.0%\nDuration: 1h0m0s\nCurrent 5h Usage: unknown (Lender Reserve: 25%)\nCurrent Weekly Usage: unknown\nMode: proxy (the borrower runs the agent on their machine; only API calls use your login)",
+			"body":"Borrower: box\nAgent: claude\nRequested 5h Burst Cap: 20.0%\nRequested Weekly Cap: 10.0%\nDuration: 1h0m0s\nCurrent 5h Usage: unknown (Lender Reserve: 25%)\nCurrent Weekly Usage: unknown\nMode: proxy (the borrower runs the agent on their machine; only API calls use your login)\nCould not check whether paid credits are on. Borrowers can use only your plan's included usage; lending stops at 75% of the 5-hour limit and 90% of the weekly limit, and earlier for very large requests.",
 			"approve_label":"Approve Lease"}}`, subs)
 		golden(t, "decide", lend.api(t, "approvals", "decide", "--id", id, "--approve=true"), `{"ok":true}`, nil)
 		golden(t, "resolved", watch.next(), `{"type":"resolved","id":"<approval>","outcome":"approved_once"}`, subs)

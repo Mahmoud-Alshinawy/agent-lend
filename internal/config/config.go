@@ -83,8 +83,9 @@ type LenderConfig struct {
 	// turned off and a $0 paid budget. Go lending is disabled by default.
 	OpenCodeGoEnabled  bool `json:"opencode_go_enabled"`
 	AutoApproveTrusted bool `json:"auto_approve_trusted"`
-	// AllowUsageCredits lends Claude and Codex plans even while the account can
-	// spend paid credits, so a borrower's request can cost the lender money.
+	// AllowUsageCredits lets borrowers of a Claude or Codex plan continue on the
+	// account's paid credits, so their requests can cost the lender money.
+	// Without it they get the plan's included usage only.
 	AllowUsageCredits bool `json:"allow_usage_credits,omitempty"`
 	// AllowedModels, when set, is the only models any lent agent may use.
 	// It is one list for every agent: each request's "model"

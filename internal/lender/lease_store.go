@@ -21,7 +21,7 @@ const (
 	PauseNone          PauseCause = ""
 	PauseLenderReserve PauseCause = "lender_reserve"
 	PauseFiveHourBurst PauseCause = "five_hour_burst"
-	// PauseUsageCredits ends when credits are off, not when a window resets.
+	// PauseUsageCredits ends when a new reading shows room, not when a window's time is up.
 	PauseUsageCredits PauseCause = "usage_credits"
 )
 

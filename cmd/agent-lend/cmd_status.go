@@ -144,6 +144,9 @@ func cmdStatus(ctx context.Context, a *app, args []string) error {
 	}
 	fmt.Fprintf(w, "Lending as %s on %s: Claude 5h %s, weekly %s, reserve %d%%\n",
 		st.Name, st.Addr, account(st.FiveHourPct, st.FiveHourKnown), account(st.WeeklyPct, st.WeeklyKnown), st.ReservePct)
+	for _, note := range st.CreditNotes {
+		fmt.Fprintf(w, "  %s\n", note)
+	}
 	if len(st.Leases) == 0 {
 		fmt.Fprintln(w, "  no leases")
 	}

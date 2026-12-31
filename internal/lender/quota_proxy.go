@@ -90,8 +90,8 @@ func (e *QuotaEngine) proxyQuotaProblem(r LeaseRecord) string {
 	current := e.AgentReading(leaseAgent(&r), freshReadingAge)
 	if used := e.weeklyUsed(leaseAgent(&r)); used >= 100 {
 		return "the lender's weekly quota has been used up; wait for the weekly reset"
-	} else if used >= weeklyStopPct-1e-9 {
-		return fmt.Sprintf("the lender's weekly quota is almost used up, and lending stops at %d%%; wait for the weekly reset", weeklyStopPct)
+	} else if stop := e.weeklyStop(leaseAgent(&r)); used >= stop-1e-9 {
+		return fmt.Sprintf("the lender's weekly quota is almost used up, and lending stops at %g%%; wait for the weekly reset", stop)
 	}
 	var window string
 	switch {

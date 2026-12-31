@@ -28,12 +28,17 @@ const (
 // ObserveExternal records a fresh lender account usage reading obtained out of
 // band (not from a borrower request) without charging any borrower lease.
 func (e *QuotaEngine) ObserveExternal(agent string, windows proxypolicy.Windows) {
+	e.observeUsage(agent, windows, time.Time{})
+}
+
+// observeUsage is ObserveExternal for an answer to a request sent at started.
+func (e *QuotaEngine) observeUsage(agent string, windows proxypolicy.Windows, started time.Time) {
 	if e == nil || windows.Empty() {
 		return
 	}
 	e.mu.Lock()
 	now := e.now().UTC()
-	transitions := e.accountLocked(agent, windows, now, now, false)
+	transitions := e.accountLocked(agent, windows, started, now, false)
 	_, _ = e.finishSampleLocked(transitions)
 }
 
@@ -56,9 +61,10 @@ func (d *Server) refreshAccountUsage(ctx context.Context, agent string) UsageRea
 }
 
 // refreshCredits asks the provider again whether paid credits are on, if the
-// last answer is older than maxAge. It shares the usage probe and its cooldown.
+// last answer is older than maxAge or they stopped lending. It shares the usage
+// probe and its cooldown.
 func (p *apiProxy) refreshCredits(ctx context.Context, agent string, maxAge time.Duration) {
-	if hasUsageCredits(agent) && p.d.quota.creditsStale(agent, maxAge) {
+	if hasUsageCredits(agent) && (p.d.quota.CreditsBlock(agent) || p.d.quota.creditsStale(agent, maxAge)) {
 		p.probeAccountUsage(ctx, agent)
 	}
 }
@@ -66,6 +72,7 @@ func (p *apiProxy) refreshCredits(ctx context.Context, agent string, maxAge time
 // accountUsage is one answer from a usage probe.
 type accountUsage struct {
 	windows proxypolicy.Windows
+	models  []proxypolicy.ModelLimit
 	credits proxypolicy.Credits
 }
 
@@ -135,7 +142,10 @@ func (p *apiProxy) probeAccountUsage(ctx context.Context, agent string) {
 	startedAt := p.d.quota.now()
 	usage, perr := probe(pctx)
 	if perr == nil {
-		p.d.quota.ObserveExternal(agent, usage.windows)
+		if !usage.windows.Empty() {
+			p.d.quota.observeModelLimits(agent, usage.models, startedAt, true)
+		}
+		p.d.quota.observeUsage(agent, usage.windows, startedAt)
 		p.d.quota.ObserveCredits(agent, usage.credits, startedAt)
 	}
 	switch {
@@ -210,41 +220,8 @@ func (p *apiProxy) probeClaudeUsage(ctx context.Context) (accountUsage, error) {
 	if err != nil {
 		return accountUsage{}, errProbeRequest
 	}
-	return accountUsage{parseClaudeOAuthUsage(body, p.d.quota.now().UTC()), parseClaudeOAuthCredits(body)}, nil
-}
-
-func parseClaudeOAuthUsage(body []byte, now time.Time) proxypolicy.Windows {
-	type oauthWindow struct {
-		Utilization *float64 `json:"utilization"`
-		ResetsAt    string   `json:"resets_at"`
-	}
-	var doc struct {
-		FiveHour *oauthWindow `json:"five_hour"`
-		SevenDay *oauthWindow `json:"seven_day"`
-	}
-	if json.Unmarshal(body, &doc) != nil {
-		return proxypolicy.Windows{}
-	}
-	convert := func(src *oauthWindow) *proxypolicy.Window {
-		if src == nil || src.Utilization == nil {
-			return nil
-		}
-		used, ok := proxypolicy.UsedPercent(*src.Utilization)
-		if !ok {
-			return nil
-		}
-		w := &proxypolicy.Window{UsedPct: used}
-		if src.ResetsAt != "" {
-			if t, err := time.Parse(time.RFC3339Nano, src.ResetsAt); err == nil && t.After(now) {
-				w.ResetsAt = t.UTC()
-			}
-		}
-		return w
-	}
-	return proxypolicy.Windows{
-		FiveHour: convert(doc.FiveHour),
-		SevenDay: convert(doc.SevenDay),
-	}
+	windows, models := proxypolicy.ParseClaudeUsage(body, p.d.quota.now().UTC())
+	return accountUsage{windows: windows, models: models, credits: parseClaudeOAuthCredits(body)}, nil
 }
 
 // parseClaudeOAuthCredits reads extra_usage.is_enabled, which Anthropic's Agent
@@ -299,7 +276,7 @@ func (p *apiProxy) probeCodexUsage(ctx context.Context) (accountUsage, error) {
 	if err != nil || ctx.Err() != nil {
 		return accountUsage{}, errors.New("the Codex CLI did not report usage")
 	}
-	return accountUsage{codexAccountWindows(raw, p.d.quota.now().UTC()), codexAccountCredits(raw)}, nil
+	return accountUsage{windows: codexAccountWindows(raw, p.d.quota.now().UTC()), credits: codexAccountCredits(raw)}, nil
 }
 
 func (p *apiProxy) probeOpenCodeGoUsage(ctx context.Context) (accountUsage, error) {

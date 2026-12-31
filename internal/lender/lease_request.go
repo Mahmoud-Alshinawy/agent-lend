@@ -220,8 +220,8 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 			autoApprovedByPolicy = true
 		case errors.Is(err, errOverTrustLimit):
 			overTrustLimit = true
-		case errors.Is(err, errUsageCreditsOn):
-			refuse(creditsOnReason(agent), nil)
+		case errors.Is(err, errUsageCreditsInUse):
+			refuse(creditsInUseReason(agent), nil)
 			return
 		default:
 			deny(fmt.Sprintf("create lease failed: %v", err))
@@ -248,8 +248,8 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 			deny(reasonPeerRevoked)
 			return
 		}
-		if rec, err = create(params); errors.Is(err, errUsageCreditsOn) {
-			refuse(creditsOnReason(agent), nil)
+		if rec, err = create(params); errors.Is(err, errUsageCreditsInUse) {
+			refuse(creditsInUseReason(agent), nil)
 			return
 		} else if err != nil {
 			deny(fmt.Sprintf("create lease failed: %v", err))
@@ -306,11 +306,11 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 }
 
 // accountProblem says why the account can't start a loan now: no quota to lend,
-// or paid credits that a loan could spend. Credits that can't be read don't
-// refuse the lease; its requests check again (QuotaEngine.creditsProblem).
+// or paid credits being charged. Usage that can't be read doesn't refuse the
+// lease; its requests check again (QuotaEngine.beginPlan).
 func (d *Server) accountProblem(agent string) (UsageReading, string, *time.Time) {
 	reading := d.quota.FreshReading(agent)
-	if reason, reset := d.quota.noQuotaReason(reading); reason != "" {
+	if reason, reset := d.quota.noQuotaReason(agent, reading); reason != "" {
 		return reading, reason, reset
 	}
 	d.syncCreditsPolicy()
@@ -318,10 +318,10 @@ func (d *Server) accountProblem(agent string) (UsageReading, string, *time.Time)
 	d.proxy.refreshCredits(ctx, agent, usageProbeCooldown)
 	cancel()
 	if d.quota.CreditsBlock(agent) {
-		return reading, creditsOnReason(agent), nil
+		return reading, creditsInUseReason(agent), nil
 	}
 	reading = d.quota.FreshReading(agent)
-	reason, reset := d.quota.noQuotaReason(reading)
+	reason, reset := d.quota.noQuotaReason(agent, reading)
 	return reading, reason, reset
 }
 
@@ -341,6 +341,7 @@ func (pc *peerConn) askLender(agent, model string, req protocol.LeaseRequest, sn
 		reading = d.refreshAccountUsage(ctx, agent)
 		cancel()
 	}
+	snap.ReservePct = d.quota.Reserve(agent)
 	popup := buildApprovalPopup(pc.peer.Name, agent, req, snap, reading, dur, timeout)
 	if overTrustLimit {
 		popup.Body += "\nYou are asked because this would exceed what you let this borrower have automatically."
@@ -349,8 +350,8 @@ func (pc *peerConn) askLender(agent, model string, req protocol.LeaseRequest, sn
 	if req.Budget > 0 {
 		maxUSD = req.Budget.Float64()
 	}
-	if d.quota.allowedCredits(agent) {
-		popup.Body += "\nPaid credits are on and you allow lending them: this lease can cost you money."
+	if note := d.quota.PlanNote(agent); note != "" {
+		popup.Body += "\n" + note
 	}
 	popup.Details = &platform.ApprovalDetails{
 		PeerID:          pc.peer.ID,

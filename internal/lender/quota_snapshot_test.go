@@ -113,7 +113,7 @@ func TestQuota_SnapshotDropsWindowsThatAlreadyReset(t *testing.T) {
 	if r.SevenDay == nil || !approxEqual(r.SevenDay.UsedPct, 40) {
 		t.Errorf("weekly window = %+v", r.SevenDay)
 	}
-	if reason, _ := eng.noQuotaReason(r); reason != "" {
+	if reason, _ := eng.noQuotaReason("claude", r); reason != "" {
 		t.Errorf("refused on a reset window: %q", reason)
 	}
 	if fresh := eng.Reading(time.Second); fresh.SevenDay != nil {
@@ -138,7 +138,7 @@ func TestQuota_NoQuotaReason(t *testing.T) {
 		{"at reserve refuses", UsageReading{FiveHour: &windowSnapshot{UsedPct: 75, ResetsAt: at}}, true},
 		{"weekly used up refuses", UsageReading{SevenDay: &windowSnapshot{UsedPct: 100, ResetsAt: at}}, true},
 	} {
-		reason, _ := eng.noQuotaReason(tt.r)
+		reason, _ := eng.noQuotaReason("claude", tt.r)
 		if (reason != "") != tt.want {
 			t.Errorf("%s: reason %q", tt.name, reason)
 		}

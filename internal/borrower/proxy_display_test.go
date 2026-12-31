@@ -635,8 +635,8 @@ func TestPauseWithoutResetShowsNoResumeTime(t *testing.T) {
 	reset := now.Add(time.Hour)
 	b := NewStatusBoard("friend", "claude")
 	b.ApplyLeaseStatus(protocol.LeaseStatus{State: protocol.LeaseActive, FiveHourKnown: true, FiveHourResetsAt: &reset})
-	b.ApplyPause(protocol.LeasePause{Paused: true, Reason: "the lender's paid Claude usage credits are on"})
-	if line := FormatStatusLine(b.Get(), now); !strings.Contains(line, "usage credits are on") || strings.Contains(line, "resumes") {
+	b.ApplyPause(protocol.LeasePause{Paused: true, Reason: "the lender's Claude plan has started using paid credits, which are not lent"})
+	if line := FormatStatusLine(b.Get(), now); !strings.Contains(line, "started using paid credits") || strings.Contains(line, "resumes") {
 		t.Errorf("status line = %q", line)
 	}
 }

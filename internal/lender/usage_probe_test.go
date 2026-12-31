@@ -23,7 +23,7 @@ import (
 func TestParseClaudeOAuthUsage(t *testing.T) {
 	now := time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC)
 	body := []byte(`{"five_hour":{"utilization":18.5,"resets_at":"2026-12-17T18:00:00Z"},"seven_day":{"utilization":42,"resets_at":"2026-12-23T00:00:00Z"}}`)
-	w := parseClaudeOAuthUsage(body, now)
+	w, _ := proxypolicy.ParseClaudeUsage(body, now)
 	if w.FiveHour == nil || w.FiveHour.UsedPct != 18.5 || !w.FiveHour.ResetsAt.Equal(time.Date(2026, 12, 17, 18, 0, 0, 0, time.UTC)) {
 		t.Fatalf("FiveHour = %+v", w.FiveHour)
 	}

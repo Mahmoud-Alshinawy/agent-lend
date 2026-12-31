@@ -346,8 +346,8 @@ func (d *Server) LendableAgents(ctx context.Context, refresh bool) ([]AgentAvail
 	d.refreshCatalogUsage(ctx, list, cfg.SharesUsageSummary())
 	d.syncCreditsPolicy()
 	for i := range list {
-		if a := &list[i]; a.Available && d.quota.CreditsBlock(a.Name) {
-			blockForCredits(a)
+		if a := &list[i]; a.Available && a.Detail == "" {
+			a.Detail = d.quota.PlanNote(a.Name)
 		}
 	}
 	// Window availability changes independently of cached binary detection.
@@ -358,21 +358,6 @@ func (d *Server) LendableAgents(ctx context.Context, refresh bool) ([]AgentAvail
 	}
 	applyUsageSharing(list, cfg, d.quota)
 	return list, nil
-}
-
-// blockForCredits takes an agent off the list while its plan could charge a
-// loan to the lender's paid credits.
-func blockForCredits(a *AgentAvailability) {
-	a.Available, a.Modes, a.ProxyVersion = false, nil, 0
-	a.Reason = creditsOnReason(a.Name)
-	allow := "agent-lend config set lender.allow_usage_credits true (borrowers can then cost you money)"
-	if a.Name == "codex" {
-		a.Detail = "Codex spends credits once a plan limit is reached"
-		a.Fixes = []string{allow}
-		return
-	}
-	a.Detail = "Claude charges usage credits once a plan limit is reached"
-	a.Fixes = []string{"turn usage credits off in claude.ai Settings > Usage", "or: " + allow}
 }
 
 // usageSummaryAgents are the subscription agents whose window usage a lender
@@ -392,7 +377,7 @@ func applyUsageSharing(list []AgentAvailability, cfg config.LenderConfig, quota 
 		if !a.Available || !slices.Contains(usageSummaryAgents, a.Name) {
 			continue
 		}
-		a.Usage = usageSummary(quota.FreshReading(a.Name), quota.ReservePct())
+		a.Usage = usageSummary(quota.FreshReading(a.Name), quota.Reserve(a.Name))
 	}
 }
 

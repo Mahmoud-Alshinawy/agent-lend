@@ -37,22 +37,23 @@ func UsedPercent(p float64) (float64, bool) {
 // ParseClaudeHeaders reads Anthropic's unified rate-limit headers.
 // Utilization is a 0-1 fraction; resets are Unix seconds.
 func ParseClaudeHeaders(h http.Header) Windows {
-	var out Windows
-	read := func(prefix string) *Window {
-		u, err := strconv.ParseFloat(strings.TrimSpace(h.Get(prefix+"-Utilization")), 64)
-		used, ok := UsedPercent(u * 100)
-		if err != nil || !ok {
-			return nil
-		}
-		w := &Window{UsedPct: used}
-		if s, err := strconv.ParseInt(strings.TrimSpace(h.Get(prefix+"-Reset")), 10, 64); err == nil && s > 0 {
-			w.ResetsAt = time.Unix(s, 0).UTC()
-		}
-		return w
+	return Windows{
+		FiveHour: claudeHeaderWindow(h, "Anthropic-Ratelimit-Unified-5h"),
+		SevenDay: claudeHeaderWindow(h, "Anthropic-Ratelimit-Unified-7d"),
 	}
-	out.FiveHour = read("Anthropic-Ratelimit-Unified-5h")
-	out.SevenDay = read("Anthropic-Ratelimit-Unified-7d")
-	return out
+}
+
+func claudeHeaderWindow(h http.Header, prefix string) *Window {
+	u, err := strconv.ParseFloat(strings.TrimSpace(h.Get(prefix+"-Utilization")), 64)
+	used, ok := UsedPercent(u * 100)
+	if err != nil || !ok {
+		return nil
+	}
+	w := &Window{UsedPct: used}
+	if s, err := strconv.ParseInt(strings.TrimSpace(h.Get(prefix+"-Reset")), 10, 64); err == nil && s > 0 {
+		w.ResetsAt = time.Unix(s, 0).UTC()
+	}
+	return w
 }
 
 // ParseCodexHeaders reads x-codex-{primary,secondary}-* headers. Windows are

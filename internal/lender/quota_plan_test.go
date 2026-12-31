@@ -1,0 +1,171 @@
+package lender
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
+)
+
+func TestPlanRequestBound(t *testing.T) {
+	t.Parallel()
+	image := "iVBOR" + strings.Repeat("A", 2_000_000)
+	message := func(block string) string {
+		return `{"max_tokens":1000,"messages":[{"role":"user","content":[` + block + `]}]}`
+	}
+	for _, tc := range []struct {
+		name, agent, plan, model, body string
+		min, max                       float64
+	}{
+		{"small", "claude", "pro", "claude-opus-4-8", message(`{"type":"text","text":"hi"}`), 0.25, 0.3},
+		{"unknown reply length", "claude", "pro", "claude-opus-4-8", `{}`, 32, 32.1},
+		{"larger plan", "claude", "max", "claude-opus-4-8", `{}`, 6.4, 6.5},
+		{"Fable counts double", "claude", "max", "claude-fable-5", `{}`, 12.8, 12.9},
+		{"ChatGPT Pro", "codex", "pro", "gpt-5.5", `{}`, 6.4, 6.5},
+		{"Codex Fast", "codex", "plus", "gpt-5.5", `{"service_tier":"priority"}`, 80, 80.1},
+		{"200 KB of text", "claude", "pro", "claude-opus-4-8", message(`{"type":"text","text":"` + strings.Repeat("a", 200_000) + `"}`), 6.4, 6.6},
+		{"cached for an hour", "claude", "pro", "claude-opus-4-8", message(`{"type":"text","cache_control":{"type":"ephemeral","ttl":"1h"},"text":"` + strings.Repeat("a", 200_000) + `"}`), 10.2, 10.4},
+		{"image", "claude", "pro", "claude-opus-4-8", message(`{"type":"image","source":{"type":"base64","data":"` + image + `"}}`), 0.5, 0.7},
+		{"image in Codex", "codex", "plus", "gpt-5.5", `{"max_output_tokens":1000,"input":[{"type":"input_image","image_url":"data:image/png;base64,` + image + `"}]}`, 0.5, 0.7},
+		{"text dressed as an image", "claude", "pro", "claude-opus-4-8", message(`{"type":"text","text":"` + image + ` x"}`), 62, 64},
+		{"document by URL", "claude", "pro", "claude-opus-4-8", message(`{"type":"document","source":{"type":"url","url":"https://x"}}`), 62, 64},
+		{"web search", "claude", "pro", "claude-opus-4-8", `{"max_tokens":1000,"tools":[{"type":"web_search_20250305"}]}`, 6.4, 6.6},
+		{"unreadable", "claude", "pro", "claude-opus-4-8", `[]`, 132, 132},
+	} {
+		if got := newPlanRequest(tc.agent, tc.plan, tc.model, []byte(tc.body)).need; got < tc.min || got > tc.max {
+			t.Errorf("%s: %.2f%%, want %g to %g", tc.name, got, tc.min, tc.max)
+		}
+	}
+}
+
+// A provider that moves to paid credits at 100%, and borrowers and a lender
+// using it at random. Requests are up to the bound of newPlanRequest, on a plan
+// of the size it assumes, and the lender's own use stays within planLenderPct.
+func TestPlanOnlyNeverCharged(t *testing.T) {
+	t.Parallel()
+	for seed := range uint64(8) {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
+			simulatePlan(t, rand.New(rand.NewPCG(seed, 1)), []int{1, 25}[seed%2])
+		})
+	}
+}
+
+func simulatePlan(t *testing.T, rng *rand.Rand, reserve int) {
+	type running struct {
+		hold       *planHold
+		r          planRequest
+		start, end time.Time
+		seen       proxypolicy.Windows
+		scan       *proxypolicy.UsageScanner
+	}
+	clock := newTestClock()
+	q, err := NewQuotaEngine(nil, reserve, WithQuotaClock(clock.Now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.ObserveCredits("claude", proxypolicy.CreditsOn, time.Time{})
+	type sized struct {
+		planRequest
+		input, output int
+	}
+	// From 2 KB to the largest context, mostly small.
+	var pool []sized
+	for range 60 {
+		size := int(2000 * math.Pow(1000, rng.Float64()))
+		limit := []int{1000, 32_000, 64_000, 128_000}[rng.IntN(4)]
+		body := fmt.Appendf(nil, `{"max_tokens":%d,"messages":[{"content":[{"type":"text","cache_control":{"ttl":"1h"},"text":"%s"}]}]}`, limit, strings.Repeat("a", size))
+		pool = append(pool, sized{newPlanRequest("claude", "pro", "claude-opus-4-8", body), min(len(body)/planBytesToken, planContext), limit})
+	}
+	// Percent of each limit.
+	var five, week float64
+	fiveEnd, weekEnd := clock.Now().Add(5*time.Hour), clock.Now().Add(7*24*time.Hour)
+	usage := func() proxypolicy.Windows { // whole percent, as the provider rounds
+		return proxypolicy.Windows{
+			FiveHour: &proxypolicy.Window{UsedPct: math.Floor(min(five, 100)), ResetsAt: fiveEnd},
+			SevenDay: &proxypolicy.Window{UsedPct: math.Floor(min(week, 100)), ResetsAt: weekEnd},
+		}
+	}
+	var active []running
+	var nextProbe time.Time
+	served, refused, peakFive, peakWeek := 0, 0, 0.0, 0.0
+	spend := func(pct float64) {
+		five, week = five+pct, week+pct*planWeeklyShare
+		peakFive, peakWeek = max(peakFive, five), max(peakWeek, week)
+	}
+	for range 40_000 {
+		step := time.Duration(1+rng.IntN(40)) * time.Second
+		if len(active) == 0 && rng.IntN(3) == 0 {
+			step = time.Duration(rng.IntN(120)) * time.Minute
+		}
+		clock.Advance(step)
+		now := clock.Now()
+		if !now.Before(fiveEnd) {
+			five, fiveEnd = 0, now.Add(5*time.Hour)
+		}
+		if !now.Before(weekEnd) {
+			week, weekEnd = 0, now.Add(7*24*time.Hour)
+		}
+		q.CheckTimers()
+		// The lender: at most planLenderPct in the 25 minutes that a reading
+		// (15) and a request (10) can take.
+		if rng.IntN(4) == 0 && five < 100-planLenderPct && week < 100-planLenderPct {
+			spend(rng.Float64() * planLenderPct * min(1, step.Minutes()/25))
+		}
+		active = slices.DeleteFunc(active, func(a running) bool {
+			if now.Before(a.end) {
+				return false
+			}
+			fresh := a.scan.InputTokens
+			spend(a.r.weight * (float64(fresh)*2 + float64(a.scan.OutputTokens)*5))
+			if five > 100 || week > 100 {
+				t.Fatalf("charged to credits: 5h %.1f%%, weekly %.1f%%, request of up to %.1f%%", five, week, a.r.need)
+			}
+			scan := a.scan
+			if rng.IntN(10) == 0 {
+				scan = nil // cut off
+			}
+			q.endPlan(a.hold, a.r.used(200, scan))
+			q.observeUsage("claude", a.seen, a.start)
+			return true
+		})
+		if len(active) == 8 {
+			continue
+		}
+		r := pool[rng.IntN(len(pool))]
+		hold, a := q.beginPlan("claude", r.planRequest, false, true)
+		if hold == nil && (a.state == planUnread || a.state == planAging) {
+			if !now.Before(nextProbe) && rng.IntN(5) != 0 {
+				q.observeUsage("claude", usage(), now)
+				nextProbe = now.Add(usageProbeCooldown)
+			}
+			hold, _ = q.beginPlan("claude", r.planRequest, true, true)
+		}
+		if hold == nil {
+			refused++
+			continue
+		}
+		served++
+		part := func(n int) int { return int(float64(n) * math.Sqrt(rng.Float64())) }
+		scan := proxypolicy.NewUsageScanner("application/json")
+		reply, _ := json.Marshal(map[string]any{"type": "message", "usage": map[string]int{
+			"input_tokens": 0, "cache_creation_input_tokens": part(r.input), "output_tokens": part(r.output),
+		}})
+		_, _ = scan.Write(reply)
+		scan.Close()
+		if !scan.CompleteUsage() {
+			t.Fatal("unreadable reply")
+		}
+		active = append(active, running{hold, r.planRequest, now, now.Add(time.Duration(2+rng.IntN(598)) * time.Second), usage(), scan})
+	}
+	t.Logf("served %d, refused %d, highest 5h %.1f%%, weekly %.1f%%", served, refused, peakFive, peakWeek)
+	if served < 200 || refused == 0 || peakFive < 60 || peakWeek < 60 {
+		t.Error("the simulation did not come near the limits")
+	}
+}
