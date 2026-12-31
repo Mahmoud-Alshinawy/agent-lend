@@ -208,6 +208,7 @@ func TestFinancialApprovalPolicy(t *testing.T) {
 		det.KeyProviders = []string{"deepseek"}
 		reg := adapters.NewRegistry(&stubDetect{Adapter: adapters.NewOpenCode(), res: det})
 		h.d.adapters = reg
+		h.d.approvals.pause = 0
 		peers, _ := config.LoadPeers(h.paths.PeersPath())
 		peer, _ := peers.GetByID(h.peerID)
 		peer.AutoApprove = &config.AutoApprovePolicy{Enabled: true, MaxUSD: 10}

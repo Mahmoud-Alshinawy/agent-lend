@@ -236,6 +236,7 @@ func revoke(p *config.Peer) { p.Revoked = true }
 func TestLeaseDecision_ApprovalOutcomes(t *testing.T) {
 	t.Parallel()
 	h, p := hookedHarness(t, harnessOpts{adapters: contractRegistry(t)})
+	h.d.approvals.pause = 0
 	for _, tt := range []struct {
 		name    string
 		outcome platform.ApprovalOutcome
@@ -266,10 +267,9 @@ func TestLeaseDecision_ApprovalOutcomes(t *testing.T) {
 	if n := len(h.d.quota.ListLeases()); n != 0 {
 		t.Errorf("refusals left %d leases", n)
 	}
-	// From now on the connection itself refuses.
-	if err := h.conn.ctrl.WriteMessage(protocol.MsgLeaseRequest, "after", protocol.LeaseRequest{}); err != nil {
-		t.Fatal(err)
-	}
+	// From now on the connection itself refuses. The write may report an error,
+	// because the lender closes the connection right after its answer.
+	_ = h.conn.ctrl.WriteMessage(protocol.MsgLeaseRequest, "after", protocol.LeaseRequest{})
 	if e, _ := protocol.DecodePayload[protocol.ErrorMessage](h.conn.next(protocol.MsgError)); e.Code != "peer_revoked" || e.Message != "peer access has been revoked" {
 		t.Errorf("request after revocation = %+v", e)
 	}
@@ -347,6 +347,7 @@ func TestLeaseDecision_AutoApprove(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Error("no notification")
 		}
+		paid := paid // shared with the other subtest
 		paid.MaxHours = 1
 		if got := h.conn.requestLease(paid); got.Approved || got.Reason != "denied by lender" {
 			t.Errorf("paid approval = %+v", got)
@@ -354,31 +355,60 @@ func TestLeaseDecision_AutoApprove(t *testing.T) {
 	})
 }
 
+// slowDetect holds requests in the checks before the dialog.
+type slowDetect struct {
+	stubDetect
+	release chan struct{}
+}
+
+func (d *slowDetect) Detect(ctx context.Context) adapters.DetectResult {
+	<-d.release
+	return d.stubDetect.Detect(ctx)
+}
+
 func TestLeaseDecision_TooManyPending(t *testing.T) {
 	t.Parallel()
-	h, p := hookedHarness(t, harnessOpts{adapters: contractRegistry(t)})
-	release := make(chan struct{})
-	p.answer = func(ctx context.Context) (platform.ApprovalResult, error) {
-		select {
-		case <-release:
-		case <-ctx.Done():
-		}
-		return platform.ApprovalResult{Outcome: platform.Denied}, nil
+	ad := &slowDetect{stubDetect: stubDetect{Adapter: adapters.NewCodex(), res: installed("codex")}, release: make(chan struct{})}
+	h, p := hookedHarness(t, harnessOpts{adapters: contractRegistry(t, ad)})
+	h.d.approvals.pause = 0
+	p.answer = func(context.Context) (platform.ApprovalResult, error) {
+		return platform.ApprovalResult{Outcome: platform.TimedOut}, nil
 	}
 	req := protocol.LeaseRequest{RequestID: "waiting", Agent: "codex", Mode: "proxy"}
-	for range 4 {
-		if err := h.conn.ctrl.WriteMessage(protocol.MsgLeaseRequest, "w", req); err != nil {
-			t.Fatal(err)
+	const tooMany = "too many concurrent lease approval requests"
+	send := func(bc *borrowerConn) {
+		t.Helper()
+		for range maxConnLeaseRequests {
+			if err := bc.ctrl.WriteMessage(protocol.MsgLeaseRequest, "w", req); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
-	req.RequestID = "fifth"
-	if got := h.conn.requestLease(req); got.RequestID != "fifth" || got.Reason != "too many concurrent lease approval requests" {
+	last := req
+	last.RequestID = "fifth"
+	send(h.conn)
+	if got := h.conn.requestLease(last); got.RequestID != "fifth" || got.Reason != tooMany {
 		t.Errorf("fifth request = %+v", got)
 	}
-	close(release)
-	for range 4 {
-		if got, _ := protocol.DecodePayload[protocol.LeaseApproval](h.conn.next(protocol.MsgLeaseApproval)); got.Reason != "denied by lender" {
-			t.Errorf("waiting request = %+v", got)
+	// The limit per friend holds however many connections it opens.
+	second, third := h.connect(), h.connect()
+	send(second)
+	if err := second.ctrl.WriteMessage(protocol.MsgHeartbeat, "", protocol.Heartbeat{}); err != nil {
+		t.Fatal(err)
+	}
+	second.next(protocol.MsgHeartbeatAck)
+	if got := third.requestLease(last); got.Reason != tooMany {
+		t.Errorf("request on a third connection = %+v", got)
+	}
+	close(ad.release)
+	for _, bc := range []*borrowerConn{h.conn, second} {
+		for range maxConnLeaseRequests {
+			if got, _ := protocol.DecodePayload[protocol.LeaseApproval](bc.next(protocol.MsgLeaseApproval)); got.Approved || got.Reason == tooMany {
+				t.Errorf("waiting request = %+v", got)
+			}
 		}
 	}
+	eventually(t, "slots freed", func() bool {
+		return third.requestLease(req).Reason == "approval request timed out"
+	})
 }

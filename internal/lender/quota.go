@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
@@ -55,6 +56,10 @@ type LeaseCreateParams struct {
 	MaxTokens        int64
 	AllowRollover    bool
 	ExpiresAt        *time.Time
+	// AutoApproveRule, when set, is the lender's rule this lease is granted
+	// under without asking. CreateLease then fails with errOverTrustLimit if the
+	// borrower's automatic leases would pass the rule's limits together.
+	AutoApproveRule *config.AutoApprovePolicy
 }
 
 // QuotaEngine enforces lender safety reserve, borrower 5h burst cap, borrower weekly % cap,
@@ -150,6 +155,8 @@ func NewQuotaEngine(store *LeaseStore, reservePct int, opts ...QuotaOption) (*Qu
 			return nil, err
 		}
 		rec.restoreTokenUsage()
+		// Older versions saved these as the borrower sent them.
+		rec.Provider, rec.Model = cleanLabel(rec.Provider), cleanLabel(rec.Model)
 		// Chat leases ran the agent on this machine. Nothing can serve or
 		// meter one any more, so it ends here instead of idling until expiry.
 		if rec.Mode != protocol.ModeProxy && !rec.IsTerminal() {
@@ -217,7 +224,15 @@ func (e *QuotaEngine) CreateLease(p LeaseCreateParams) (LeaseRecord, error) {
 	if agent == "" {
 		agent = "claude"
 	}
+	if p.AutoApproveRule != nil {
+		var ok bool
+		if p.FiveHourCapPct, p.WeeklyCapPct, ok = e.trustRoomLocked(p, agent, now); !ok {
+			e.mu.Unlock()
+			return LeaseRecord{}, errOverTrustLimit
+		}
+	}
 	rec := &LeaseRecord{
+		AutoApproved:      p.AutoApproveRule != nil,
 		ID:                p.ID,
 		PeerID:            p.PeerID,
 		Agent:             agent,

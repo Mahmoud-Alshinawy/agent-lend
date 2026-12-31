@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,6 +15,8 @@ import (
 	"github.com/agent-lend/agent-lend/internal/protocol"
 	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
+
+const reasonPeerRevoked = "peer access has been revoked"
 
 func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 	req, err := protocol.DecodePayload[protocol.LeaseRequest](env)
@@ -33,7 +36,7 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 	refuse := func(reason string, resetsAt *time.Time) {
 		_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
 			RequestID: req.RequestID,
-			Agent:     agent,
+			Agent:     cleanLabel(agent),
 			Reason:    reason,
 			ResetsAt:  resetsAt,
 		})
@@ -45,6 +48,10 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		return
 	}
 	if reason := limitProblem(agent, req); reason != "" {
+		refuse(reason, nil)
+		return
+	}
+	if reason := cleanRequest(agent, &req); reason != "" {
 		refuse(reason, nil)
 		return
 	}
@@ -159,119 +166,21 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 			return
 		}
 	}
+	// These refusals do not name the agent.
+	deny := func(reason string) {
+		_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{RequestID: req.RequestID, Reason: reason})
+	}
 	livePeer, peerOK := pc.daemon.lookupLivePeer(pc.peer.ID)
 	if !peerOK || livePeer.Revoked {
-		_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
-			RequestID: req.RequestID,
-			Approved:  false,
-			Reason:    "peer access has been revoked",
-		})
-		return
-	}
-
-	manual := agent == openCodeGo || manualUSD(agent, req)
-	approved := !manual && pc.daemon.cfg.AutoApproveTrusted
-	autoApprovedByPolicy := false
-	if !manual && !approved && livePeer.AutoApprove.Allows(agent, false, req.AllowRollover, dur, req.FiveHourPct, req.WeeklyPct, req.MaxUSD, req.MaxTurns) {
-		approved = true
-		autoApprovedByPolicy = true
-	}
-	denyReason := ""
-
-	if !approved {
-		if (agent == "claude" || agent == "codex") && (reading.FiveHour == nil || reading.SevenDay == nil) {
-			pctx, pcancel := context.WithTimeout(context.Background(), usageProbeTimeout)
-			reading = pc.daemon.refreshAccountUsage(pctx, agent)
-			pcancel()
-		}
-		popupReq := buildApprovalPopup(pc.peer.Name, agent, req, snap, reading, dur, pc.daemon.cfg.ApprovalTimeout.Duration)
-		maxUSD := req.MaxUSD
-		if req.Budget > 0 {
-			maxUSD = req.Budget.Float64()
-		}
-		popupReq.Details = &platform.ApprovalDetails{
-			PeerID:          pc.peer.ID,
-			PeerName:        pc.peer.Name,
-			Agent:           agent,
-			Provider:        req.Provider,
-			Mode:            req.Mode,
-			Model:           leaseModel,
-			WeeklyPct:       req.WeeklyPct,
-			FiveHourPct:     req.FiveHourPct,
-			MaxUSD:          maxUSD,
-			MaxTokens:       req.MaxTokens,
-			DurationSeconds: int64(dur / time.Second),
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), pc.daemon.cfg.ApprovalTimeout.Duration)
-		watchDone := make(chan struct{})
-		go func() {
-			select {
-			case <-pc.daemon.stopCh:
-				cancel()
-			case <-pc.closeCh:
-				cancel()
-			case <-watchDone:
-			}
-		}()
-		res, err := pc.daemon.plat.RequestApproval(ctx, popupReq)
-		close(watchDone)
-		cancel()
-		if err != nil {
-			denyReason = fmt.Sprintf("approval dialog error: %v", err)
-		} else if !res.Approved() {
-			if res.Outcome == platform.TimedOut {
-				denyReason = "approval request timed out"
-			} else {
-				denyReason = "denied by lender"
-			}
-		} else {
-			approved = true
-		}
-	}
-
-	if !approved {
-		_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
-			RequestID: req.RequestID,
-			Approved:  false,
-			Reason:    denyReason,
-		})
-		return
-	}
-	if agent == openCodeGo && !pc.daemon.policyConfig().OpenCodeGoEnabled {
-		refuse(reasonOpenCodeGoOff, nil)
-		return
-	}
-	if agent == openCodeGo && pc.daemon.proxy.goBillingBlocked.Load() {
-		refuse(reasonOpenCodeGoBillingBlocked, nil)
-		return
-	}
-
-	// Re-check peer revocation and connection liveness after any blocking popup
-	// so a concurrent RevokePeer cannot miss a newly created lease.
-	livePeer, peerOK = pc.daemon.lookupLivePeer(pc.peer.ID)
-	if autoApprovedByPolicy && (livePeer.AutoApprove == nil || !livePeer.AutoApprove.Enabled) {
-		peerOK = false // untrusted while the request was being checked
-	}
-	if !peerOK || livePeer.Revoked || pc.isClosed() {
-		_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
-			RequestID: req.RequestID,
-			Approved:  false,
-			Reason:    "peer access has been revoked",
-		})
+		deny(reasonPeerRevoked)
 		return
 	}
 
 	leaseID, err := randomID("lease")
 	if err != nil {
-		_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
-			RequestID: req.RequestID,
-			Approved:  false,
-			Reason:    "internal error generating lease id",
-		})
+		deny("internal error generating lease id")
 		return
 	}
-
-	expiresAt := time.Now().UTC().Add(dur)
 	params := LeaseCreateParams{
 		ID:               leaseID,
 		PeerID:           pc.peer.ID,
@@ -286,19 +195,68 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		MaxTokens:        req.MaxTokens,
 		AllowRollover:    req.AllowRollover,
 		Mode:             protocol.ModeProxy,
-		ExpiresAt:        &expiresAt,
 	}
-	create := pc.daemon.quota.CreateLease
-	if agent == openCodeGo {
-		create = pc.daemon.proxy.createOpenCodeGoLease
+	create := func(p LeaseCreateParams) (LeaseRecord, error) {
+		expiresAt := time.Now().UTC().Add(dur)
+		p.ExpiresAt = &expiresAt
+		if agent == openCodeGo {
+			return pc.daemon.proxy.createOpenCodeGoLease(p)
+		}
+		return pc.daemon.quota.CreateLease(p)
 	}
-	rec, err := create(params)
-	if err != nil {
-		_ = pc.codec.WriteMessage(protocol.MsgLeaseApproval, env.ID, protocol.LeaseApproval{
-			RequestID: req.RequestID,
-			Approved:  false,
-			Reason:    fmt.Sprintf("create lease failed: %v", err),
-		})
+
+	manual := agent == openCodeGo || manualUSD(agent, req)
+	approved := !manual && pc.daemon.cfg.AutoApproveTrusted
+	autoApprovedByPolicy, overTrustLimit := false, false
+	var rec LeaseRecord
+	if !manual && !approved && livePeer.AutoApprove.Allows(agent, false, req.AllowRollover, dur, req.FiveHourPct, req.WeeklyPct, req.MaxUSD, req.MaxTurns) {
+		auto := params
+		auto.AutoApproveRule = livePeer.AutoApprove
+		rec, err = create(auto)
+		switch {
+		case err == nil:
+			autoApprovedByPolicy = true
+		case errors.Is(err, errOverTrustLimit):
+			overTrustLimit = true
+		default:
+			deny(fmt.Sprintf("create lease failed: %v", err))
+			return
+		}
+	}
+
+	if !approved && !autoApprovedByPolicy {
+		if reason := pc.askLender(agent, leaseModel, req, snap, reading, dur, overTrustLimit); reason != "" {
+			deny(reason)
+			return
+		}
+	}
+	if !autoApprovedByPolicy {
+		if agent == openCodeGo && !pc.daemon.policyConfig().OpenCodeGoEnabled {
+			refuse(reasonOpenCodeGoOff, nil)
+			return
+		}
+		if agent == openCodeGo && pc.daemon.proxy.goBillingBlocked.Load() {
+			refuse(reasonOpenCodeGoBillingBlocked, nil)
+			return
+		}
+		if pc.isClosed() || !pc.daemon.isPeerActive(pc.peer.ID) {
+			deny(reasonPeerRevoked)
+			return
+		}
+		if rec, err = create(params); err != nil {
+			deny(fmt.Sprintf("create lease failed: %v", err))
+			return
+		}
+	}
+	// Check again now that the lease exists: RevokePeer ends the leases it can
+	// see, so a removal either ended this one or is visible here.
+	livePeer, peerOK = pc.daemon.lookupLivePeer(pc.peer.ID)
+	if autoApprovedByPolicy && (livePeer.AutoApprove == nil || !livePeer.AutoApprove.Enabled) {
+		peerOK = false // untrusted while the request was being checked
+	}
+	if !peerOK || livePeer.Revoked || pc.isClosed() {
+		_, _ = pc.daemon.quota.RevokeLease(rec.ID, reasonPeerRevoked)
+		deny(reasonPeerRevoked)
 		return
 	}
 
@@ -327,7 +285,7 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		Mode:                   protocol.ModeProxy,
 	})
 	if autoApprovedByPolicy && pc.daemon.plat != nil {
-		peerName, leaseAgent, leaseDur := pc.peer.Name, rec.Agent, dur
+		peerName, leaseAgent, leaseDur := peerLabel(pc.peer.Name), rec.Agent, dur
 		go func() {
 			nctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -339,42 +297,119 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 	}
 }
 
+// askLender puts the request in front of the lender. It returns "" if the lender
+// approved it, or why there is no lease.
+func (pc *peerConn) askLender(agent, model string, req protocol.LeaseRequest, snap QuotaSnapshot, reading UsageReading, dur time.Duration, overTrustLimit bool) string {
+	d := pc.daemon
+	if problem := d.approvals.enter(pc.peer.ID); problem != "" {
+		return problem
+	}
+	denied := false
+	defer func() { d.approvals.leave(pc.peer.ID, denied) }()
+
+	timeout := d.cfg.ApprovalTimeout.Duration
+	if (agent == "claude" || agent == "codex") && (reading.FiveHour == nil || reading.SevenDay == nil) {
+		ctx, cancel := context.WithTimeout(context.Background(), usageProbeTimeout)
+		reading = d.refreshAccountUsage(ctx, agent)
+		cancel()
+	}
+	popup := buildApprovalPopup(pc.peer.Name, agent, req, snap, reading, dur, timeout)
+	if overTrustLimit {
+		popup.Body += "\nYou are asked because this would exceed what you let this borrower have automatically."
+	}
+	maxUSD := req.MaxUSD
+	if req.Budget > 0 {
+		maxUSD = req.Budget.Float64()
+	}
+	popup.Details = &platform.ApprovalDetails{
+		PeerID:          pc.peer.ID,
+		PeerName:        peerLabel(pc.peer.Name),
+		Agent:           agent,
+		Provider:        req.Provider,
+		Mode:            req.Mode,
+		Model:           model,
+		WeeklyPct:       req.WeeklyPct,
+		FiveHourPct:     req.FiveHourPct,
+		MaxUSD:          maxUSD,
+		MaxTokens:       req.MaxTokens,
+		DurationSeconds: int64(dur / time.Second),
+	}
+	// A borrower that leaves takes its dialog off the screen.
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	go func() {
+		select {
+		case <-d.stopCh:
+			cancel()
+		case <-pc.closeCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	res, err := d.plat.RequestApproval(ctx, popup)
+	switch {
+	case err != nil:
+		return fmt.Sprintf("approval dialog error: %v", err)
+	case res.Approved():
+		return ""
+	case res.Outcome == platform.TimedOut:
+		return "approval request timed out"
+	}
+	// Some dialogs report a withdrawn request as denied.
+	denied = ctx.Err() == nil
+	return "denied by lender"
+}
+
+// peerLabel is a borrower's name as shown to the lender.
+func peerLabel(name string) string { return cleanLabel(config.CleanPeerName(name)) }
+
+// pctCap says a percentage cap, or that there is none.
+func pctCap(p float64) string {
+	if p > 0 {
+		return fmt.Sprintf("%.1f%%", p)
+	}
+	return "no limit"
+}
+
+// buildApprovalPopup says who asks for what first; the rest explains it. Only
+// checked fields of req may be shown: a line the borrower could add would look
+// like one of these.
 func buildApprovalPopup(peerName, agent string, req protocol.LeaseRequest, snap QuotaSnapshot, reading UsageReading, dur, timeout time.Duration) platform.ApprovalRequest {
 	if protocol.UsesUSD(agent, req.Mode) {
 		return financialPopup(peerName, agent, req, dur, timeout)
 	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "Borrower: %s\n", peerName)
 	if agent == "" {
 		agent = "claude"
 	}
-	if req.Provider != "" {
-		fmt.Fprintf(&b, "Agent: %s (provider: %s)\n", agent, req.Provider)
-	} else {
-		fmt.Fprintf(&b, "Agent: %s\n", agent)
-	}
-	b.WriteString("Mode: proxy (the borrower runs the agent on their machine; only API calls use your login)\n")
+	peerName = peerLabel(peerName)
+	var b strings.Builder
+	fmt.Fprintf(&b, "Borrower: %s\n", peerName)
+	fmt.Fprintf(&b, "Agent: %s\n", agent)
 	approveLabel := "Approve Lease"
 	if agent == openCodeGo {
 		if m := strings.TrimPrefix(strings.TrimSpace(req.RequestedModel), proxypolicy.OpenCodeGoProvider+"/"); m != "" {
-			fmt.Fprintf(&b, "OpenCode Go subscription model: %s\n", m)
+			fmt.Fprintf(&b, "OpenCode Go subscription model: %s\n", cleanLabel(m))
 		} else {
 			b.WriteString("OpenCode Go subscription (all Go models)\n")
 		}
-		b.WriteString("Paid fallback risk: OpenCode can charge your Console balance when Use balance is on. Agent-lend cannot verify that setting. Approve only after confirming Use balance is OFF and your paid budget is zero.\n")
 		approveLabel = "Confirm and approve Go"
 	}
-	if req.WeeklyPct > 0 {
-		fmt.Fprintf(&b, "Requested Weekly Cap: %.1f%%\n", req.WeeklyPct)
-	}
-	if req.FiveHourPct > 0 {
-		fmt.Fprintf(&b, "Requested 5h Burst Cap: %.1f%%\n", req.FiveHourPct)
-	}
-	if req.MaxTokens > 0 {
-		fmt.Fprintf(&b, "Requested Token Cap: %d\n", req.MaxTokens)
-		b.WriteString("Requires output limit support. Input is estimated, so provider overhead can push usage over the cap.\n")
+	fmt.Fprintf(&b, "Requested 5h Burst Cap: %s\n", pctCap(req.FiveHourPct))
+	fmt.Fprintf(&b, "Requested Weekly Cap: %s\n", pctCap(req.WeeklyPct))
+	if agent == "codex" {
+		tokens := "no limit"
+		if req.MaxTokens > 0 {
+			tokens = strconv.FormatInt(req.MaxTokens, 10)
+		}
+		fmt.Fprintf(&b, "Requested Token Cap: %s\n", tokens)
 	}
 	fmt.Fprintf(&b, "Duration: %s\n", dur.Round(time.Minute))
+	if req.AllowRollover {
+		b.WriteString("Rollover: ALLOWED across weekly reset\n")
+	}
+	if agent == openCodeGo {
+		b.WriteString("Paid fallback risk: OpenCode can charge your Console balance when Use balance is on. Agent-lend cannot verify that setting. Approve only after confirming Use balance is OFF and your paid budget is zero.\n")
+	}
 	if reading.FiveHour != nil {
 		fmt.Fprintf(&b, "Current 5h Usage: %.1f%% (Lender Reserve: %d%%)\n", reading.FiveHour.UsedPct, snap.ReservePct)
 	} else {
@@ -385,12 +420,13 @@ func buildApprovalPopup(peerName, agent string, req protocol.LeaseRequest, snap 
 	} else {
 		b.WriteString("Current Weekly Usage: unknown\n")
 	}
-	if req.AllowRollover {
-		b.WriteString("Rollover: ALLOWED across weekly reset\n")
+	if req.MaxTokens > 0 {
+		b.WriteString("The token cap requires output limit support. Input is estimated, so provider overhead can push usage over the cap.\n")
 	}
+	b.WriteString("Mode: proxy (the borrower runs the agent on their machine; only API calls use your login)")
 	return platform.ApprovalRequest{
 		Title:        fmt.Sprintf("agent-lend: Lease request from %s", peerName),
-		Body:         strings.TrimSpace(b.String()),
+		Body:         b.String(),
 		ApproveLabel: approveLabel,
 		DenyLabel:    "Deny",
 		Timeout:      timeout,
@@ -415,7 +451,7 @@ func limitProblem(agent string, req protocol.LeaseRequest) string {
 	switch agent {
 	case "claude", "codex", "opencode", "agy", openCodeGo:
 	default:
-		return agent + " can't be lent"
+		return cleanLabel(agent) + " can't be lent"
 	}
 	if req.MaxHours != 0 && !(req.MaxHours*float64(time.Hour) >= 1) {
 		return "--hours must be greater than zero"
@@ -435,6 +471,25 @@ func limitProblem(agent string, req protocol.LeaseRequest) string {
 		return "--tokens must be greater than zero"
 	case !validPct(req.WeeklyPct) || !validPct(req.FiveHourPct):
 		return "--5h and --weekly caps must be percentages from 0 to 100"
+	}
+	return ""
+}
+
+// cleanRequest refuses text no real borrower sends, and drops fields that have no
+// effect on the lease. What is left may be shown to the lender and saved. The
+// agents that are billed per provider or model check those themselves.
+func cleanRequest(agent string, req *protocol.LeaseRequest) string {
+	if len(req.RequestID) > maxControlID {
+		req.RequestID = ""
+		return "the request ID is too long"
+	}
+	req.Agent, req.Reason, req.WorkdirHint = agent, "", ""
+	if agent == "claude" || agent == "codex" {
+		p := strings.TrimSpace(req.Provider)
+		if p != "" && !slices.ContainsFunc(config.SupportedOpenCodeProviders(), func(k string) bool { return strings.EqualFold(k, p) }) {
+			return fmt.Sprintf("unknown provider %q for %s", cleanLabel(p), agent)
+		}
+		req.Provider, req.RequestedModel = "", ""
 	}
 	return ""
 }

@@ -2,6 +2,7 @@ package lender
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -17,13 +18,18 @@ func TestApprovalExplainsProxyLimits(t *testing.T) {
 		{Mode: protocol.ModeProxy, MaxTokens: 500},
 		{Mode: protocol.ModeProxy, WeeklyPct: 5},
 		{Mode: protocol.ModeProxy, FiveHourPct: 10},
+		{Mode: protocol.ModeProxy, AllowRollover: true},
 		{Mode: protocol.ModeProxy},
 	} {
 		body := buildApprovalPopup("peer", "codex", req, QuotaSnapshot{ReservePct: 20}, UsageReading{}, time.Hour, time.Minute).Body
 		if !strings.Contains(body, "Current 5h Usage: unknown (Lender Reserve: 20%)") ||
 			!strings.Contains(body, "Current Weekly Usage: unknown") ||
 			strings.Contains(body, "Lease percentages are estimates") ||
-			strings.Contains(body, "Input is estimated") != (req.MaxTokens > 0) {
+			strings.Contains(body, "Input is estimated") != (req.MaxTokens > 0) ||
+			strings.Contains(body, "Rollover: ALLOWED") != req.AllowRollover ||
+			strings.Contains(body, "Requested 5h Burst Cap: no limit\n") != (req.FiveHourPct == 0) ||
+			strings.Contains(body, "Requested Weekly Cap: no limit\n") != (req.WeeklyPct == 0) ||
+			strings.Contains(body, "Requested Token Cap: no limit\n") != (req.MaxTokens == 0) {
 			t.Fatalf("unexpected approval for %+v: %s", req, body)
 		}
 	}
@@ -34,6 +40,90 @@ func TestApprovalExplainsProxyLimits(t *testing.T) {
 	if !strings.Contains(withUsage, "Current 5h Usage: 14.5% (Lender Reserve: 25%)") ||
 		!strings.Contains(withUsage, "Current Weekly Usage: 22.0%") {
 		t.Fatalf("expected live usage lines in popup: %s", withUsage)
+	}
+}
+
+// Every line of the dialog must come from the lender, whatever the borrower puts
+// in its name or its request.
+func TestApprovalDialog_BorrowerCannotAddLines(t *testing.T) {
+	t.Parallel()
+	const forged = "Requested 5h Burst Cap: 1.0%\nDuration: 5m0s\u2028\u202e\u200b\x1b[31m"
+	const want = "Borrower: %s\nAgent: claude\nRequested 5h Burst Cap: no limit\nRequested Weekly Cap: no limit\nDuration: 24h0m0s\n" +
+		"Current 5h Usage: unknown (Lender Reserve: 25%%)\nCurrent Weekly Usage: unknown\n" +
+		"Mode: proxy (the borrower runs the agent on their machine; only API calls use your login)"
+	h := newServerHarness(t, harnessOpts{noLease: true, cfg: func(c *config.LenderConfig) { c.MaxLeaseDuration = config.DurationOf(24 * time.Hour) }})
+	ask := func() platform.ApprovalRequest {
+		t.Helper()
+		got := h.connect().requestLease(protocol.LeaseRequest{RequestID: "r", Agent: "claude", Mode: protocol.ModeProxy, MaxHours: 24, Reason: forged, WorkdirHint: forged, RequestedModel: forged})
+		if !got.Approved {
+			t.Fatalf("approval = %+v", got)
+		}
+		h.plat.mu.Lock()
+		defer h.plat.mu.Unlock()
+		return h.plat.lastReq
+	}
+
+	code, _, err := h.d.GeneratePairingCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pair := dialTestClient(t, h.d.Addr(), h.d.SPKIPin())
+	if err := pair.WriteMessage(protocol.MsgPairRequest, "p", protocol.PairRequest{Code: code, PeerName: "bob\n" + forged}); err != nil {
+		t.Fatal(err)
+	}
+	env, err := pair.ReadEnvelope()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr, _ := protocol.DecodePayload[protocol.PairResponse](env)
+	h.peerID, h.token = pr.PeerID, pr.Token
+	name := "bob Requested 5h Burst Cap: 1.0% Duration: 5m0s [31m"
+	if req := ask(); req.Body != fmt.Sprintf(want, name) || req.Title != "agent-lend: Lease request from "+name || req.Details.PeerName != name {
+		t.Errorf("dialog = %q\n%s\n%+v", req.Title, req.Body, req.Details)
+	}
+
+	// A name saved by an older version, as the other machine sent it.
+	if err := h.editPeer(func(p *config.Peer) { p.Name = "eve\n" + forged + strings.Repeat("\n", 40) + strings.Repeat("x", 500) }); err != nil {
+		t.Fatal(err)
+	}
+	name = "eve Requested 5h Burst Cap: 1.0% Duration: 5m0s [31m xxxxxxxxxxxx"[:64]
+	if req := ask(); req.Body != fmt.Sprintf(want, name) || strings.Contains(req.Title, "\n") {
+		t.Errorf("dialog = %q\n%s", req.Title, req.Body)
+	}
+
+	leases := len(h.d.quota.ListLeases())
+	for _, req := range []protocol.LeaseRequest{
+		{Agent: "claude", Provider: "anthropic)\n" + forged},
+		{Agent: "codex", Provider: forged},
+		{Agent: "claude\n" + forged},
+		{Agent: "claude", Mode: "proxy\n" + forged},
+	} {
+		if req.Mode == "" {
+			req.Mode = protocol.ModeProxy
+		}
+		if got := h.conn.requestLease(req); got.Approved || strings.ContainsAny(got.Reason+got.Agent, "\n\x1b") || len(got.Reason)+len(got.Agent) > 300 {
+			t.Errorf("request %.60q = %+v", req.Provider+req.Agent+req.Mode, got)
+		}
+	}
+	if err := h.conn.ctrl.WriteMessage(protocol.MsgLeaseRequest, "long", protocol.LeaseRequest{RequestID: strings.Repeat("r", 10_000), Mode: protocol.ModeProxy}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := protocol.DecodePayload[protocol.LeaseApproval](h.conn.next(protocol.MsgLeaseApproval)); got.Approved || got.RequestID != "" || got.Reason != "the request ID is too long" {
+		t.Errorf("long request ID = %.200v", got)
+	}
+	if n := len(h.d.quota.ListLeases()); n != leases {
+		t.Errorf("refused requests made %d leases", n-leases)
+	}
+	for line := range strings.Lines(h.logs.String()) {
+		if strings.HasPrefix(line, "Requested") || strings.HasPrefix(line, "Duration") {
+			t.Errorf("forged log line %q", line)
+		}
+	}
+	// A provider name that means nothing for this agent is not repeated.
+	if got := h.conn.requestLease(protocol.LeaseRequest{RequestID: "k", Agent: "claude", Provider: "Anthropic", Mode: protocol.ModeProxy}); !got.Approved {
+		t.Errorf("known provider = %+v", got)
+	} else if rec, _ := h.d.quota.GetLease(got.LeaseID); rec.Provider != "" {
+		t.Errorf("saved provider %q", rec.Provider)
 	}
 }
 

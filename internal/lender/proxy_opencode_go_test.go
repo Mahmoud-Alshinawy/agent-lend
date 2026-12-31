@@ -120,6 +120,7 @@ func TestOpenCodeGoApproval(t *testing.T) {
 			}
 			return respond(200, nil, strings.NewReader(goMeters(now, 13, 17, 25)))
 		})
+		h.d.approvals.pause = 0
 		invalid := goRequest()
 		invalid.MaxUSD = 1
 		if got := h.conn.requestLease(invalid); got.Approved || !strings.Contains(got.Reason, "zero paid budget") || h.up.n() != 0 {

@@ -41,6 +41,9 @@ type LeaseRecord struct {
 	State             protocol.LeaseState `json:"state"`
 	PauseCause        PauseCause          `json:"pause_cause,omitempty"`
 	StopAtWeeklyReset bool                `json:"stop_at_weekly_reset"`
+	// AutoApproved leases were granted by the borrower's auto-approve rule and
+	// count towards its limits (quota_trust.go).
+	AutoApproved bool `json:"auto_approved,omitempty"`
 
 	// Approved caps (0 means uncapped on that dimension).
 	WeeklyCapPct   float64 `json:"weekly_cap_pct,omitempty"`

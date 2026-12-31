@@ -80,7 +80,7 @@ func financialPopup(peer, agent string, req protocol.LeaseRequest, dur, timeout 
 			agent = "OpenCode or Codex (paid API credits)"
 		}
 	}
-	text := fmt.Sprintf("Borrower: %s\nAgent: %s\nProvider: %s\nBudget: %s\nDuration: %s\nMode: Native proxy", cleanLabel(peer), agent, proxypolicy.ProviderLabel(req.Provider), req.Budget, dur)
+	text := fmt.Sprintf("Borrower: %s\nAgent: %s\nProvider: %s\nBudget: %s\nDuration: %s\nMode: Native proxy", peerLabel(peer), agent, proxypolicy.ProviderLabel(req.Provider), req.Budget, dur)
 	if req.Provider == "openrouter" {
 		text += "\nApprove only for an account without BYOK or paid routing extras."
 	}
