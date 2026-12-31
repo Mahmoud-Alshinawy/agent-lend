@@ -443,6 +443,7 @@ func (d *Server) Stop() error {
 
 	if ln != nil {
 		d.stopErr = ln.Close()
+		platform.WaitForStartingPrograms()
 	}
 	for _, c := range clients {
 		c.Close()

@@ -3,6 +3,9 @@ package daemon
 import (
 	"context"
 	"net"
+	"os"
+	"os/exec"
+	"sync"
 	"testing"
 	"time"
 
@@ -82,5 +85,47 @@ func TestDaemon_StopFreesPortBeforeControl(t *testing.T) {
 			_ = ln.Close()
 		}
 		<-stopped
+	}
+}
+
+// A process that is just being started holds copies of this one's sockets until
+// its program is loaded. The daemon starts agent CLIs at any time, so stopping
+// has to outlast that, or its successor finds the port or the channel in use.
+//
+// Not parallel: other tests check that ports are free too.
+func TestDaemon_StopWhileStartingPrograms(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for ctx.Err() == nil {
+				_ = exec.CommandContext(ctx, self, "-test.run=^$").Run()
+			}
+		})
+	}
+	defer wg.Wait()
+	defer cancel()
+
+	cfg := config.DefaultLenderConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	paths := testPaths(t)
+	for i := range 100 {
+		d, err := StartDaemon(ctx, DaemonOptions{Paths: paths, Config: &cfg})
+		if err != nil {
+			t.Fatalf("start %d: %v", i, err)
+		}
+		addr := d.Addr()
+		if err := d.Stop(); err != nil {
+			t.Fatal(err)
+		}
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Fatalf("stop %d left the port in use: %v", i, err)
+		}
+		_ = ln.Close()
 	}
 }

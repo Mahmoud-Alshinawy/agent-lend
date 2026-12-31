@@ -17,6 +17,7 @@ import (
 
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/lender"
+	"github.com/agent-lend/agent-lend/internal/platform"
 	"github.com/agent-lend/agent-lend/internal/protocol"
 )
 
@@ -202,6 +203,7 @@ func (s *controlServer) Close() error {
 	var err error
 	s.once.Do(func() {
 		err = s.ln.Close()
+		platform.WaitForStartingPrograms()
 		s.wg.Wait()
 		s.cleanup()
 	})
