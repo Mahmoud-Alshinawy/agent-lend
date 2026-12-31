@@ -125,7 +125,11 @@ func (in *Installer) Install(ctx context.Context) error {
 	}
 	switch in.GOOS {
 	case "linux":
-		if err := writeFile(in.Path(), []byte(SystemdUnit(in.Exe))); err != nil {
+		unit, err := SystemdUnit(in.Exe)
+		if err != nil {
+			return err
+		}
+		if err := writeFile(in.Path(), []byte(unit)); err != nil {
 			return err
 		}
 		if err := in.run(ctx, "systemctl", "--user", "daemon-reload"); err != nil {

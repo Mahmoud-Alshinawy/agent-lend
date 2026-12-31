@@ -3,9 +3,12 @@ package daemon
 import (
 	"bytes"
 	"encoding/xml"
+	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // Identifiers of the installed auto-start entries.
@@ -15,34 +18,36 @@ const (
 	TaskName        = "agent-lend"
 )
 
-// systemdQuote quotes one ExecStart word: systemd splits on whitespace,
-// honours C-style escapes inside double quotes, and expands % specifiers
-// and $ variables, so all of those are escaped.
-func systemdQuote(s string) string {
-	var b strings.Builder
-	b.WriteByte('"')
-	for _, r := range s {
-		switch r {
-		case '\\', '"':
-			b.WriteByte('\\')
-			b.WriteRune(r)
-		case '%':
-			b.WriteString("%%")
-		case '$':
-			b.WriteString("$$")
-		case '\n', '\r':
-			// Impossible in a real path; never let it break the unit file.
-		default:
-			b.WriteRune(r)
-		}
+// systemdExecPath quotes the program path of an ExecStart line. The path is not
+// an ordinary argument: systemd expands % specifiers in it, but not $ variables,
+// and rejects the characters below however they are escaped.
+func systemdExecPath(path string) (string, error) {
+	if !utf8.ValidString(path) || strings.ContainsFunc(path, unicode.IsControl) || strings.ContainsAny(path, `"'\*?[`) {
+		return "", fmt.Errorf("systemd cannot start a program from %q: the path must not contain quotes, backslashes, "+
+			"control characters or any of * ? [; move agent-lend to another folder and try again", path)
 	}
-	b.WriteByte('"')
-	return b.String()
+	return `"` + strings.ReplaceAll(path, "%", "%%") + `"`, nil
+}
+
+// checkXMLPath refuses a path that XML cannot hold; encoding/xml would replace
+// the characters and register a program that does not exist.
+func checkXMLPath(path string) error {
+	if !utf8.ValidString(path) || strings.ContainsFunc(path, func(r rune) bool {
+		return unicode.IsControl(r) || r == 0xfffe || r == 0xffff
+	}) {
+		return fmt.Errorf("cannot install auto-start for %q: the path contains control or invalid characters; "+
+			"move agent-lend to another folder and try again", path)
+	}
+	return nil
 }
 
 // SystemdUnit renders the systemd --user unit. It is tied to the graphical
 // session so approval dialogs and notifications can reach the desktop.
-func SystemdUnit(exe string) string {
+func SystemdUnit(exe string) (string, error) {
+	path, err := systemdExecPath(exe)
+	if err != nil {
+		return "", err
+	}
 	return `[Unit]
 Description=agent-lend lender daemon
 After=graphical-session.target
@@ -50,18 +55,23 @@ PartOf=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=` + systemdQuote(exe) + ` daemon
+ExecStart=` + path + ` daemon
 Restart=on-failure
 RestartSec=5
 
 [Install]
 WantedBy=graphical-session.target
-`
+`, nil
 }
 
 // LaunchdPlist renders the LaunchAgent plist. Every string goes through
 // encoding/xml, so paths cannot inject plist markup.
 func LaunchdPlist(exe, logPath string) ([]byte, error) {
+	for _, path := range []string{exe, logPath} {
+		if err := checkXMLPath(path); err != nil {
+			return nil, err
+		}
+	}
 	type kv struct {
 		key   string
 		value any // string, bool, []string or []kv
@@ -198,6 +208,9 @@ type taskExec struct {
 // with no time limit (the XML form of -AtLogOn and -ExecutionTimeLimit 0).
 // It is encoded as UTF-16LE with a BOM, which schtasks /XML expects.
 func TaskSchedulerXML(daemonExe, user string) ([]byte, error) {
+	if err := checkXMLPath(daemonExe); err != nil {
+		return nil, err
+	}
 	t := taskXML{
 		Version: "1.2",
 		Xmlns:   "http://schemas.microsoft.com/windows/2004/02/mit/task",

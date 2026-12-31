@@ -50,10 +50,14 @@ func (f *fakeRunner) commands() []string {
 func newTestInstaller(t *testing.T, goos string, r *fakeRunner) *Installer {
 	t.Helper()
 	home := t.TempDir()
+	exe := filepath.Join(home, "My Apps", "agent-lend")
+	if goos == "linux" {
+		exe = "/opt/My Apps/agent-lend" // a Windows test path has backslashes
+	}
 	return &Installer{
 		GOOS:    goos,
 		Home:    home,
-		Exe:     filepath.Join(home, "My Apps", "agent-lend"),
+		Exe:     exe,
 		UID:     501,
 		User:    `HOST\me`,
 		TempDir: t.TempDir(),
@@ -76,7 +80,7 @@ func TestInstaller_Linux(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(unit), `ExecStart="`+strings.ReplaceAll(in.Exe, `\`, `\\`)+`" daemon`) {
+	if !strings.Contains(string(unit), `ExecStart="`+in.Exe+`" daemon`) {
 		t.Errorf("unit ExecStart wrong:\n%s", unit)
 	}
 	if !in.Installed(ctx) {
@@ -98,6 +102,26 @@ func TestInstaller_Linux(t *testing.T) {
 	}
 	if in.Installed(ctx) {
 		t.Error("Installed = true after Uninstall")
+	}
+}
+
+func TestInstaller_RefusesBadPathBeforeChangingAnything(t *testing.T) {
+	t.Parallel()
+	for _, goos := range []string{"linux", "darwin", "windows"} {
+		r := &fakeRunner{}
+		in := newTestInstaller(t, goos, r)
+		in.Exe = "/opt/bad\x01path/agent-lend"
+		if err := in.Install(context.Background()); err == nil || !strings.Contains(err.Error(), "move agent-lend") {
+			t.Errorf("%s: err = %v", goos, err)
+		}
+		if got := r.commands(); len(got) != 0 {
+			t.Errorf("%s: ran %q", goos, got)
+		}
+		for _, dir := range []string{in.Home, in.TempDir} {
+			if left, err := os.ReadDir(dir); err != nil || len(left) != 0 {
+				t.Errorf("%s: wrote %v, %v", goos, left, err)
+			}
+		}
 	}
 }
 

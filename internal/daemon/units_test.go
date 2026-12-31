@@ -3,33 +3,94 @@ package daemon
 import (
 	"bytes"
 	"encoding/xml"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"unicode/utf16"
 )
 
-func TestSystemdQuote(t *testing.T) {
+func TestSystemdExecPath(t *testing.T) {
 	t.Parallel()
 	tests := []struct{ name, in, want string }{
 		{"plain", "/usr/bin/agent-lend", `"/usr/bin/agent-lend"`},
 		{"space", "/opt/My Apps/agent-lend", `"/opt/My Apps/agent-lend"`},
-		{"quote and backslash", `/a"b\c`, `"/a\"b\\c"`},
-		{"specifier and variable", "/x/100%/$HOME", `"/x/100%%/$$HOME"`},
-		{"newline dropped", "/a\n[Service]", `"/a[Service]"`},
+		{"specifier", "/x/100%/%h", `"/x/100%%/%%h"`},
+		{"variable is literal", "/x/$HOME/${HOME}", `"/x/$HOME/${HOME}"`},
+		{"other shell characters", "/a;b|c&d#e~(f)", `"/a;b|c&d#e~(f)"`},
+		{"not ASCII", "/محمد/é", `"/محمد/é"`},
+		{"double quote", `/a"b`, ""},
+		{"single quote", "/a'b", ""},
+		{"backslash", `/a\b`, ""},
+		{"glob", "/a*b", ""},
+		{"question mark", "/a?b", ""},
+		{"bracket", "/a[b]", ""},
+		{"newline", "/a\n[Service]", ""},
+		{"invalid UTF-8", "/a\xff", ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			if got := systemdQuote(tt.in); got != tt.want {
-				t.Errorf("systemdQuote(%q) = %s, want %s", tt.in, got, tt.want)
+			got, err := systemdExecPath(tt.in)
+			if got != tt.want || (err != nil) != (tt.want == "") {
+				t.Errorf("systemdExecPath(%q) = %s, %v; want %s", tt.in, got, err, tt.want)
 			}
+			if err != nil && !strings.Contains(err.Error(), "move agent-lend") {
+				t.Errorf("error does not say what to do: %v", err)
+			}
+			checkWithSystemd(t, tt.in, err == nil)
 		})
+	}
+}
+
+// checkWithSystemd asks systemd itself, where it is installed, whether it takes
+// a unit for the program at path below a temporary folder.
+func checkWithSystemd(t *testing.T, path string, want bool) {
+	t.Helper()
+	analyze, err := exec.LookPath("systemd-analyze")
+	if err != nil {
+		return
+	}
+	dir := t.TempDir()
+	// The folder name comes from the test name, which systemd may refuse.
+	if plain, err := os.MkdirTemp("", "agent-lend-unit-"); err == nil {
+		t.Cleanup(func() { _ = os.RemoveAll(plain) })
+		dir = plain
+	}
+	exe := dir + path
+	if err := os.MkdirAll(filepath.Dir(exe), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	unit, err := SystemdUnit(exe)
+	if err != nil {
+		if want {
+			t.Error(err)
+		}
+		return
+	}
+	file := filepath.Join(dir, SystemdUnitName)
+	if err := os.WriteFile(file, []byte(unit), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := exec.Command(analyze, "--user", "verify", file).CombinedOutput()
+	for _, line := range strings.Split(string(out), "\n") {
+		// Other units on this computer may have problems of their own.
+		if strings.Contains(line, SystemdUnitName) {
+			t.Errorf("systemd: %s", line)
+		}
 	}
 }
 
 func TestSystemdUnit(t *testing.T) {
 	t.Parallel()
-	unit := SystemdUnit("/home/me/My Tools/agent-lend")
+	unit, err := SystemdUnit("/home/me/My Tools/agent-lend")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, want := range []string{
 		"After=graphical-session.target",
 		"PartOf=graphical-session.target",
@@ -158,5 +219,40 @@ func TestFirewallRuleCommand(t *testing.T) {
 	}
 	if strings.Count(got, "\n") != 0 {
 		t.Error("command must be one line")
+	}
+}
+
+func TestAutoStartXML_KeepsUnusualPaths(t *testing.T) {
+	t.Parallel()
+	for _, dir := range []string{"$HOME", `quo"te`, "apo's", `back\slash`, "100%", "a&b<c>", "محمد é", "]]>", " two  spaces "} {
+		exe := "/x/" + dir + "/agent-lend"
+		plist, err := LaunchdPlist(exe, "/logs/"+dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := plistValues(t, plist)
+		if got := v["ProgramArguments"]; len(got) != 2 || got[0] != exe {
+			t.Errorf("launchd program = %q, want %q", got, exe)
+		}
+		if got := v["StandardOutPath"]; len(got) != 1 || got[0] != "/logs/"+dir {
+			t.Errorf("launchd log = %q", got)
+		}
+		task, err := TaskSchedulerXML(exe, "me")
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc := decodeUTF16(t, task)
+		var got taskXML
+		if err := xml.Unmarshal([]byte(doc[strings.Index(doc, "<Task"):]), &got); err != nil || got.Exec.Command != exe {
+			t.Errorf("task program = %q, %v; want %q", got.Exec.Command, err, exe)
+		}
+	}
+	for _, bad := range []string{"/a\x01b", "/a\nb", "/a\xffb", "/a\uffffb"} {
+		if _, err := LaunchdPlist(bad, "/log"); err == nil {
+			t.Errorf("launchd accepted %q", bad)
+		}
+		if _, err := TaskSchedulerXML(bad, "me"); err == nil {
+			t.Errorf("Task Scheduler accepted %q", bad)
+		}
 	}
 }
