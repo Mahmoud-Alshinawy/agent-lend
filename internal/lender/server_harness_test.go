@@ -23,6 +23,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	proxypolicy.PriceClock = func() time.Time { return proxypolicy.BuiltInPricesExpire().AddDate(0, 0, -90) }
 	// No test may reach a real agent or its login. Any lent CLI but Claude is
 	// missing, and Claude is a file that is found but never run, signed in with
 	// a made-up token.

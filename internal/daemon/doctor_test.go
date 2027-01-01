@@ -8,8 +8,10 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/agent-lend/agent-lend/internal/config"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 func doctorEnv(t *testing.T, goos string, env map[string]string, r *fakeRunner) DoctorEnv {
@@ -147,4 +149,31 @@ func TestFirewallGuidance(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestDoctor_PriceListAge(t *testing.T) {
+	t.Setenv("AGENT_LEND_USD_PRICING", "")
+	end := proxypolicy.BuiltInPricesExpire()
+	for _, tc := range []struct {
+		left     time.Duration
+		severity Severity
+		want     string
+	}{
+		{31 * 24 * time.Hour, OK, "valid until"},
+		{30 * 24 * time.Hour, Warn, "in 30 days; update agent-lend"},
+		{0, Warn, "dollar budgets are off; update agent-lend"},
+	} {
+		if c := checkPrices(end.Add(-tc.left)); c.Severity != tc.severity || !strings.Contains(c.Detail, tc.want) {
+			t.Errorf("%s left: %+v", tc.left, c)
+		}
+	}
+	own := filepath.Join(t.TempDir(), "prices.json")
+	if err := os.WriteFile(own, []byte(`{"reviewed":"2020-01-01","models":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGENT_LEND_USD_PRICING", own)
+	env := doctorEnv(t, "linux", nil, &fakeRunner{})
+	if c := find(Doctor(context.Background(), env), "model prices"); c.Severity != Warn || !strings.Contains(c.Detail, "AGENT_LEND_USD_PRICING") {
+		t.Errorf("own list: %+v", c)
+	}
 }

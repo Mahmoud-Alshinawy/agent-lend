@@ -6,26 +6,23 @@ import (
 	"time"
 )
 
-// Standard text rates, pico-USD per token, reviewed 2026-12-13.
+// Standard text rates, pico-USD per token, reviewed with pricing.json.
 // https://ai.google.dev/gemini-api/docs/pricing
 // Do not apply these prices to other endpoints, service tiers or modalities.
 type geminiRates struct{ input, cached, output USD }
 
-var geminiReview = time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
-var flashChange = time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
-
 func geminiPrice(model string, prompt int64, now time.Time) (geminiRates, error) {
-	if now.Before(geminiReview) || !now.Before(geminiReview.AddDate(0, 0, 30)) {
+	if now.Before(builtInReview) {
 		return geminiRates{}, ErrPricing
+	}
+	if !now.Before(BuiltInPricesExpire()) {
+		return geminiRates{}, ErrPricesExpired
 	}
 	switch model {
 	case GeminiLite:
 		return geminiRates{250000, 25000, 1500000}, nil
 	case GeminiFlash:
-		if !now.Before(flashChange) {
-			return geminiRates{1500000, 150000, 7500000}, nil
-		}
-		return geminiRates{750000, 75000, 3750000}, nil
+		return geminiRates{1500000, 150000, 7500000}, nil
 	case GeminiPro:
 		if prompt > 200000 {
 			return geminiRates{4000000, 400000, 18000000}, nil
@@ -39,13 +36,7 @@ func geminiPrice(model string, prompt int64, now time.Time) (geminiRates, error)
 // CountTokens is not a hard ceiling. Never issue an unreserved API preflight.
 // These products are bounded by the three reviewed rate rows above.
 func reservationRates(model string, now time.Time) (geminiRates, error) {
-	r, err := geminiPrice(model, 1048576, now)
-	// Reserve the higher rate across the transition without applying it
-	// to a completed December request.
-	if err == nil && model == GeminiFlash && now.Before(flashChange) && !now.Before(flashChange.Add(-24*time.Hour)) {
-		r, err = geminiPrice(model, 1048576, flashChange)
-	}
-	return r, err
+	return geminiPrice(model, 1048576, now)
 }
 
 // GeminiReserve is the minimum hold for a single output token.
@@ -66,7 +57,7 @@ type geminiPlan struct {
 func (b GeminiBiller) Preflight(_ context.Context, r USDRequest, _ CountTokensFunc) (USDPlan, error) {
 	now := b.Now
 	if now == nil {
-		now = time.Now
+		now = PriceClock
 	}
 	t := now()
 	if r.Method != "POST" || r.Path != GeminiPath(r.Model) {

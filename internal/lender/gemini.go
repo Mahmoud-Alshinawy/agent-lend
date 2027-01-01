@@ -2,7 +2,6 @@ package lender
 
 import (
 	"errors"
-	"time"
 
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
@@ -15,7 +14,7 @@ func geminiAvailable(paths config.Paths, cfg config.LenderConfig) bool {
 	if !modelAllowed(cfg.AllowedModels, proxypolicy.GeminiLite) {
 		return false
 	}
-	if _, err := proxypolicy.GeminiReserve(proxypolicy.GeminiLite, time.Now()); err != nil {
+	if _, err := proxypolicy.GeminiReserve(proxypolicy.GeminiLite, proxypolicy.PriceClock()); err != nil {
 		return false
 	}
 	_, err := paths.GeminiKey()
@@ -36,6 +35,10 @@ func antigravityAvailability(paths config.Paths, cfg config.LenderConfig) AgentA
 		return a
 	}
 	if _, err := paths.GeminiKey(); err == nil {
+		if problem := proxypolicy.PriceListProblem("gemini"); problem != "" {
+			a.Reason = problem
+			return a
+		}
 		a.Reason = "lender doesn't allow " + proxypolicy.GeminiLite
 		a.Detail = "Antigravity also calls " + proxypolicy.GeminiLite + " in the background, so allowed_models must permit it"
 		return a
@@ -53,5 +56,5 @@ func (d *Server) geminiLease(req protocol.LeaseRequest) error {
 	if !modelAllowed(d.cfg.AllowedModels, req.RequestedModel) {
 		return errors.New("Gemini model not allowed by the lender")
 	}
-	return proxypolicy.CheckGeminiBudget(req.RequestedModel, req.Budget, time.Now())
+	return proxypolicy.CheckGeminiBudget(req.RequestedModel, req.Budget, proxypolicy.PriceClock())
 }

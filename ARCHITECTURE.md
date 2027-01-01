@@ -12,7 +12,7 @@ Terms are defined in [GLOSSARY.md](GLOSSARY.md). Setup and tests are in [CONTRIB
 |---|---|---|
 | `cmd/agent-lend` | The CLI: commands, menus and JSON output | everything except `adapters` |
 | `cmd/agent-lendd` | The Windows daemon without a console window | `config`, `daemon` |
-| `internal/daemon` | Background process, control socket, OS service install, doctor checks | `config`, `lender`, `platform`, `protocol` |
+| `internal/daemon` | Background process, control socket, OS service install, doctor checks | `config`, `lender`, `platform`, `protocol`, `proxypolicy` |
 | `internal/lender` | Lender server: peers, leases, quota, proxying | `adapters`, `borrower`, `config`, `platform`, `protocol`, `proxypolicy`, `trust` |
 | `internal/borrower` | Connecting to lenders, local proxy, launching agents, history | `config`, `protocol`, `proxypolicy`, `trust` |
 | `internal/adapters` | Checks whether Codex and OpenCode are installed and signed in on the lender | `platform` |

@@ -9,9 +9,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/protocol"
+	"github.com/agent-lend/agent-lend/internal/proxypolicy"
 )
 
 // Severity grades a doctor finding.
@@ -80,6 +82,8 @@ func Doctor(ctx context.Context, env DoctorEnv) []Check {
 			Detail: "not installed; borrowers can only reach this machine on the LAN"})
 	}
 
+	checks = append(checks, checkPrices(time.Now()))
+
 	installed := env.Installer != nil && env.Installer.Installed(ctx)
 	st, err := env.Status(ctx)
 	if err != nil || st == nil {
@@ -119,6 +123,31 @@ func Doctor(ctx context.Context, env DoctorEnv) []Check {
 		}
 	}
 	return checks
+}
+
+// priceWarning is how long before the end of the price list doctor warns.
+const priceWarning = 30 * 24 * time.Hour
+
+// checkPrices says how long dollar budgets will keep working.
+func checkPrices(now time.Time) Check {
+	c := Check{Name: "model prices", Severity: OK}
+	end, own, err := proxypolicy.PricesExpire(now)
+	advice := "update agent-lend to keep lending with dollar budgets"
+	if own {
+		advice = "check the prices in your AGENT_LEND_USD_PRICING file and its dates"
+	}
+	day := end.UTC().Format(time.DateOnly)
+	switch {
+	case err != nil:
+		c.Severity, c.Detail = Warn, "dollar budgets are off: "+err.Error()
+	case !now.Before(end):
+		c.Severity, c.Detail = Warn, "out of date since "+day+", so dollar budgets are off; "+advice
+	case end.Sub(now) <= priceWarning:
+		c.Severity, c.Detail = Warn, fmt.Sprintf("dollar budgets stop on %s, in %d days; %s", day, int(end.Sub(now).Hours()/24), advice)
+	default:
+		c.Detail = "valid until " + day
+	}
+	return c
 }
 
 func checkConfigDir(env DoctorEnv) Check {

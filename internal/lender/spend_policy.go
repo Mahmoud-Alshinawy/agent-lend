@@ -53,6 +53,9 @@ func financialProblem(agent string, req protocol.LeaseRequest, cfg config.Lender
 	if err := req.ValidateUSD(); err != nil {
 		return err.Error()
 	}
+	if problem := proxypolicy.PriceListProblem(req.Provider); problem != "" {
+		return problem
+	}
 	if agent == "opencode" && !verifiedProvider(cfg, req.Provider) {
 		return "unverified endpoint or unavailable USD pricing"
 	}

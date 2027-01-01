@@ -12,7 +12,7 @@ import (
 
 const textRequest = `{"contents":[{"role":"user","parts":[{"text":"hello"}]}],"generationConfig":{"maxOutputTokens":65536,"thinkingConfig":{"includeThoughts":true,"thinkingBudget":-1}},"tools":[{"functionDeclarations":[{"name":"read_file","parametersJsonSchema":{"type":"object"}}]}]}`
 
-var geminiTestTime = time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
+var geminiTestTime = builtInReview.AddDate(0, 0, 3)
 
 func testPlan(t *testing.T, m string) USDPlan {
 	t.Helper()
@@ -27,7 +27,7 @@ func TestGeminiBounds(t *testing.T) {
 	for _, tc := range []struct {
 		model string
 		cost  USD
-	}{{GeminiLite, 360448000000}, {GeminiFlash, 1032192000000}, {GeminiPro, 5373952000000}} {
+	}{{GeminiLite, 360448000000}, {GeminiFlash, 2064384000000}, {GeminiPro, 5373952000000}} {
 		p := testPlan(t, tc.model)
 		b, err := p.Bound(tc.cost)
 		if err != nil || b.MaxCharge != tc.cost || !strings.Contains(string(b.Body), `"candidateCount":1`) {
@@ -49,18 +49,7 @@ func TestGeminiBounds(t *testing.T) {
 			t.Fatalf("single-token boundary: %s, %v", one.Body, err)
 		}
 	}
-	for _, tc := range []struct {
-		at   time.Time
-		rate USD
-	}{
-		{geminiTestTime, 750000}, {flashChange, 1500000},
-	} {
-		r, err := geminiPrice(GeminiFlash, 10, tc.at)
-		if err != nil || r.input != tc.rate {
-			t.Fatal(r, err)
-		}
-	}
-	if _, err := GeminiReserve(GeminiLite, flashChange.AddDate(0, 1, 0)); err == nil {
+	if _, err := GeminiReserve(GeminiLite, geminiTestTime.AddDate(0, 0, 180)); err == nil {
 		t.Fatal("stale price accepted")
 	}
 }

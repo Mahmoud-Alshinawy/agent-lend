@@ -141,7 +141,7 @@ func TestProviderLaunchRejectsAlternateRouting(t *testing.T) {
 
 func TestMeteredNativeProxyPreflight(t *testing.T) {
 	t.Setenv("AGENT_LEND_USD_PRICING", "")
-	clock := func() time.Time { return time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC) }
+	clock := func() time.Time { return proxypolicy.BuiltInPricesExpire().AddDate(0, 0, -90) }
 	for _, tc := range []struct {
 		agent, provider, uri, model, body, stream string
 		wire                                      proxypolicy.Wire

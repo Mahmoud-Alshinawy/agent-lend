@@ -15,8 +15,10 @@ import (
 	"time"
 )
 
-// Rates are pico-USD/token. Refresh against api-docs.deepseek.com/quick_start/pricing,
-// developers.openai.com/api/docs/models and platform.claude.com/docs/en/about-claude/pricing.
+// Rates are pico-USD/token. Refresh against api-docs.deepseek.com/quick_start/pricing
+// (peak rates), developers.openai.com/api/docs/models, openrouter.ai/api/v1/models and
+// platform.claude.com/docs/en/about-claude/pricing, and check that no model was retired.
+// "reviewed" also dates the rates in gemini_billing.go: check both before changing it.
 // Lenders can replace the complete reviewed catalog via AGENT_LEND_USD_PRICING.
 // New billing schemes require code review, not just a new model alias.
 //
@@ -33,9 +35,115 @@ type catalog struct {
 	Reviewed string
 	Expires  string
 	Models   []rates
+
+	reviewed, expires time.Time
 }
 
-var ErrPricing = errors.New("no current verified pricing for this provider or model; update the lender's USD catalog")
+var ErrPricing = errors.New("no current verified prices for this provider or model; update agent-lend on the lender")
+
+// PriceLifetime is how long a list counts as current after its review. Old
+// prices could charge a lender more than the agreed budget.
+const PriceLifetime = 180 * 24 * time.Hour
+
+// PriceClock dates the prices. Tests replace it so that they also pass once the
+// list they were written with is out of date.
+var PriceClock = time.Now
+
+// ErrPricesExpired is the ErrPricing of a list that is too old.
+var ErrPricesExpired error = expiredPrices{}
+
+type expiredPrices struct{}
+
+func (expiredPrices) Error() string {
+	return "the lender's list of model prices is out of date, so dollar budgets are off; update agent-lend on the lender"
+}
+func (expiredPrices) Unwrap() error { return ErrPricing }
+
+// PriceListProblem says that dollar budgets on provider stopped because the
+// prices are too old, or returns "".
+func PriceListProblem(provider string) string {
+	var err error
+	switch strings.ToLower(provider) {
+	case OpenCodeConsoleProvider: // priced when used
+	case "gemini":
+		_, err = geminiPrice(GeminiLite, 0, PriceClock())
+	default:
+		_, _, err = currentPrices(PriceClock())
+	}
+	if errors.Is(err, ErrPricesExpired) {
+		return ErrPricesExpired.Error()
+	}
+	return ""
+}
+
+// PricesExpire reports when the prices for dollar budgets stop being used, and
+// whether they come from the lender's own AGENT_LEND_USD_PRICING file.
+func PricesExpire(now time.Time) (end time.Time, own bool, err error) {
+	_, end, err = currentPrices(now)
+	if errors.Is(err, ErrPricesExpired) {
+		err = nil
+	}
+	return end, os.Getenv("AGENT_LEND_USD_PRICING") != "", err
+}
+
+// BuiltInPricesExpire is when the list in this program stops being used. The
+// Gemini prices in gemini_billing.go are reviewed together with it.
+func BuiltInPricesExpire() time.Time { return builtInReview.Add(PriceLifetime) }
+
+var builtInReview = func() time.Time {
+	c, err := readPrices(builtInPrices)
+	if err != nil {
+		panic(err)
+	}
+	return c.reviewed
+}()
+
+func currentPrices(now time.Time) (catalog, time.Time, error) {
+	raw := builtInPrices
+	if file := os.Getenv("AGENT_LEND_USD_PRICING"); file != "" {
+		var err error
+		if raw, err = os.ReadFile(file); err != nil {
+			return catalog{}, time.Time{}, fmt.Errorf("%w: read AGENT_LEND_USD_PRICING: %v", ErrPricing, err)
+		}
+	}
+	c, err := readPrices(raw)
+	if err != nil {
+		return c, time.Time{}, err
+	}
+	end := c.reviewed.Add(PriceLifetime)
+	if !c.expires.IsZero() && c.expires.Before(end) {
+		end = c.expires
+	}
+	if now.Before(c.reviewed) {
+		return c, end, fmt.Errorf("%w: catalog reviewed date %q is in the future at %s", ErrPricing, c.Reviewed, now.UTC().Format(time.RFC3339))
+	}
+	if !now.Before(end) {
+		return c, end, fmt.Errorf("%w (since %s)", ErrPricesExpired, end.UTC().Format(time.DateOnly))
+	}
+	return c, end, nil
+}
+
+func readPrices(raw []byte) (catalog, error) {
+	var c catalog
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&c); err != nil {
+		return c, fmt.Errorf("%w: decode catalog: %v", ErrPricing, err)
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return c, fmt.Errorf("%w: trailing data in catalog", ErrPricing)
+	}
+	var err error
+	if c.reviewed, err = time.Parse(time.DateOnly, c.Reviewed); err != nil {
+		return c, fmt.Errorf("%w: invalid catalog reviewed date %q", ErrPricing, c.Reviewed)
+	}
+	if c.Expires != "" {
+		if c.expires, err = time.Parse(time.RFC3339, c.Expires); err != nil {
+			return c, fmt.Errorf("%w: invalid catalog expires %q", ErrPricing, c.Expires)
+		}
+	}
+	return c, nil
+}
 
 func lookupPrice(provider, model string, now time.Time) (rates, time.Time, error) {
 	if strings.EqualFold(provider, OpenCodeConsoleProvider) {
@@ -44,39 +152,9 @@ func lookupPrice(provider, model string, now time.Time) (rates, time.Time, error
 		}
 		return openCodeConsoleRates, now.Add(openCodeConsolePlanTTL), nil
 	}
-	raw := builtInPrices
-	if file := os.Getenv("AGENT_LEND_USD_PRICING"); file != "" {
-		var err error
-		raw, err = os.ReadFile(file)
-		if err != nil {
-			return rates{}, time.Time{}, fmt.Errorf("%w: read AGENT_LEND_USD_PRICING: %v", ErrPricing, err)
-		}
-	}
-	var c catalog
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&c); err != nil {
-		return rates{}, time.Time{}, fmt.Errorf("%w: decode catalog: %v", ErrPricing, err)
-	}
-	if err := dec.Decode(new(any)); err != io.EOF {
-		return rates{}, time.Time{}, fmt.Errorf("%w: trailing data in catalog", ErrPricing)
-	}
-	start, err := time.Parse(time.DateOnly, c.Reviewed)
-	end := start.AddDate(0, 0, 30)
-	if err != nil || now.Before(start) {
-		return rates{}, end, fmt.Errorf("%w: catalog reviewed date %q not valid at %s", ErrPricing, c.Reviewed, now.UTC().Format(time.RFC3339))
-	}
-	if c.Expires != "" {
-		earlier, err := time.Parse(time.RFC3339, c.Expires)
-		if err != nil {
-			return rates{}, end, fmt.Errorf("%w: invalid catalog expires %q", ErrPricing, c.Expires)
-		}
-		if earlier.Before(end) {
-			end = earlier
-		}
-	}
-	if !now.Before(end) {
-		return rates{}, end, fmt.Errorf("%w: catalog expired at %s", ErrPricing, end.UTC().Format(time.RFC3339))
+	c, end, err := currentPrices(now)
+	if err != nil {
+		return rates{}, end, err
 	}
 	for _, r := range c.Models {
 		if !strings.EqualFold(r.Provider, provider) || r.Context <= 0 || r.Output <= 0 || r.InputRate <= 0 || r.OutputRate <= 0 || r.CachedRate <= 0 || r.CachedRate > r.InputRate || r.Write5 < 0 || r.Write60 < 0 {
@@ -100,7 +178,7 @@ func lookupPrice(provider, model string, now time.Time) (rates, time.Time, error
 // MinUSDBudget returns the minimum whole-cent lease budget required to admit
 // at least one generation request for provider and model under current pricing.
 func MinUSDBudget(provider, model string) (USD, error) {
-	r, _, err := lookupPrice(provider, model, time.Now())
+	r, _, err := lookupPrice(provider, model, PriceClock())
 	if err != nil {
 		return 0, err
 	}
@@ -132,7 +210,7 @@ func MinUSDBudget(provider, model string) (USD, error) {
 }
 
 func DefaultUSDModel(provider string) string {
-	r, _, err := lookupPrice(provider, "", time.Now())
+	r, _, err := lookupPrice(provider, "", PriceClock())
 	if err != nil {
 		return ""
 	}
@@ -222,6 +300,6 @@ func (b *ProviderBiller) router(ctx context.Context, r rates, now time.Time) (ti
 }
 
 func HasUSDModel(provider, model string) bool {
-	_, _, err := lookupPrice(provider, model, time.Now())
+	_, _, err := lookupPrice(provider, model, PriceClock())
 	return model != "" && err == nil
 }

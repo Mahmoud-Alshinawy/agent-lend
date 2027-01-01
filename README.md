@@ -169,6 +169,8 @@ agent-lend use opencode --source api-key --provider openrouter --usd 1.00
 
 The lender reserves money before forwarding a request. If you have $0.15 left and a request could cost $0.20, it won’t go through. Use `--usd` separately from `--5h`, `--weekly`, `--tokens` and `--allow-rollover`.
 
+Budgets rely on model prices built into agent-lend. They count as current for 180 days after their last review, then dollar budgets stop until **the lender** updates agent-lend. `agent-lend doctor` shows the date and warns 30 days before. To use your own prices instead, set `AGENT_LEND_USD_PRICING` to a file in the format of [pricing.json](internal/proxypolicy/pricing.json) for the lender’s service. Gemini prices always come from agent-lend.
+
 <details>
 <summary>Check allowed providers or enable OpenCode Console (formerly Zen)</summary>
 
@@ -359,6 +361,7 @@ Yes. In `agent-lend watch`, select the lease and press **r**. This stops new req
 | “Billed to paid usage credits” | The lender’s Claude plan doesn’t include that model. Choose another one. Claude fast mode and extra-cost 1M context are turned off on borrowed plans, and requests run at standard speed and context. |
 | “Plan has started using paid credits” | A limit was passed and credits were charged, so lending stopped. It resumes by itself once the limits reset. |
 | “Usage could not be read; try again in a minute” | Paid credits may be on, and agent-lend needs a recent usage reading first. If it continues, run `agent-lend doctor` on the lender and check the login. |
+| “An earlier request that just ended may have used most of what is left” | Agent-lend waits for a usage reading after a cancelled or failed request. Try again after the seconds it names. |
 | “This request is too large for what is left” | It might not fit in the lender’s included usage. Start a new conversation or wait for the reset. |
 | “Weekly quota is almost used up” | Lending stops at 95% of the lender’s weekly quota, or 90% while paid credits are on. Wait for the weekly reset. |
 | “The lender’s plan is close to its limit” | Borrowed requests run one at a time near a limit. Try again when the current one ends. |

@@ -77,6 +77,9 @@ func (p *apiProxy) serveUSD(ctx context.Context, stream net.Conn, r LeaseRecord,
 			msg := err.Error()
 			if errors.Is(err, proxypolicy.ErrPricing) {
 				msg = proxypolicy.ErrPricing.Error()
+				if errors.Is(err, proxypolicy.ErrPricesExpired) {
+					msg = proxypolicy.ErrPricesExpired.Error()
+				}
 			}
 			reject(400, msg)
 			return

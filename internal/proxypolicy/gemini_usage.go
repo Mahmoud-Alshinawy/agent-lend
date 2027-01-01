@@ -97,10 +97,6 @@ func (s *geminiScanner) Finish() (USDUsage, error) {
 	if err != nil {
 		return USDUsage{}, err
 	}
-	// Never release the difference when the applicable tariff is ambiguous.
-	if s.plan.model == GeminiFlash && s.plan.start.Before(flashChange) && !s.plan.now().Before(flashChange) {
-		return USDUsage{}, errUncertain
-	}
 	cost := USD(u.Prompt-u.Cached)*r.input + USD(u.Cached)*r.cached + USD(output)*r.output
 	return USDUsage{Input: u.Prompt, Output: output, Charge: cost}, nil
 }

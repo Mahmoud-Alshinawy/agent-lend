@@ -6,12 +6,52 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
 )
 
-func billingClock() time.Time { return time.Date(2026, 12, 14, 2, 0, 0, 0, time.UTC) }
+func init() { PriceClock = billingClock } // the built-in prices expire, these tests should not
+
+func billingClock() time.Time { return builtInReview.Add(74 * time.Hour) }
+
+func TestPriceListLifetime(t *testing.T) {
+	for _, tc := range []struct {
+		at      time.Time
+		expired bool
+	}{
+		{builtInReview, false},
+		{builtInReview.AddDate(0, 0, 179), false},
+		{builtInReview.AddDate(0, 0, 180), true},
+	} {
+		_, _, err := lookupPrice("anthropic", "claude-haiku-4-5", tc.at)
+		_, gemini := GeminiReserve(GeminiLite, tc.at)
+		for _, err := range []error{err, gemini} {
+			if errors.Is(err, ErrPricesExpired) != tc.expired || errors.Is(err, ErrPricing) != tc.expired {
+				t.Errorf("%s: %v", tc.at, err)
+			}
+			if tc.expired && !strings.Contains(err.Error(), "update agent-lend on the lender") {
+				t.Errorf("no advice in %q", err)
+			}
+		}
+	}
+	if _, _, err := lookupPrice("anthropic", "claude-sonnet-4-5", builtInReview); err == nil {
+		t.Error("a retired model is offered")
+	}
+}
+
+// The release workflow sets AGENT_LEND_RELEASE_CHECK. Older commits must still
+// build and pass their tests without it.
+func TestPricesFreshForRelease(t *testing.T) {
+	if os.Getenv("AGENT_LEND_RELEASE_CHECK") == "" {
+		t.Skip("only for releases")
+	}
+	if left := time.Until(BuiltInPricesExpire()); left < 60*24*time.Hour {
+		t.Errorf("the built-in prices end in %d days: review pricing.json and gemini_billing.go, then change \"reviewed\"", int(left.Hours()/24))
+	}
+}
+
 func TestExactBudget(t *testing.T) {
 	for _, raw := range []string{"", "0", "0.001", "1.0000000000001", "-1", "1e-2", "NaN", "+Inf", "Infinity", "abc", "$1", "9223373", "1.2.3"} {
 		if _, err := ParseBudget(raw); err == nil {
@@ -100,7 +140,7 @@ func TestBillingUnknownAndInterruption(t *testing.T) {
 	if _, _, err := lookupPrice("openai", "unknown", billingClock()); err == nil {
 		t.Fatal("unknown model")
 	}
-	if _, _, err := lookupPrice("openai", "gpt-4.1-mini", billingClock().AddDate(0, 1, 0)); err == nil {
+	if _, _, err := lookupPrice("openai", "gpt-4.1-mini", billingClock().AddDate(0, 0, 180)); !errors.Is(err, ErrPricesExpired) {
 		t.Fatal("expired pricing")
 	}
 	for _, raw := range []string{"", `data: {"usage":{"prompt_tokens":1,"completion_tokens":2}}`, "data: [DONE]\n"} {

@@ -122,7 +122,7 @@ func TestUsageScannerHardening(t *testing.T) {
 
 func TestBillingAndGeminiScannerHardening(t *testing.T) {
 	t.Parallel()
-	biller := &ProviderBiller{Provider: "openai", Now: func() time.Time { return time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC) }}
+	biller := &ProviderBiller{Provider: "openai", Now: func() time.Time { return builtInReview.AddDate(0, 0, 4) }}
 	plan, err := biller.Preflight(context.Background(), USDRequest{
 		Method: "POST",
 		Path:   "/chat/completions",
@@ -205,7 +205,7 @@ func TestMinUSDBudgetAndOpenRouterDiagnostics(t *testing.T) {
 		t.Fatalf("MinUSDBudget(opencode) = %s, want $0.22", minZen)
 	}
 
-	now := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	now := builtInReview.AddDate(0, 0, 4)
 	// Optional null pricing fields should be ignored rather than triggering ErrPricing.
 	okClient := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		body := `{"data":{"endpoints":[{"provider_name":"OpenAI","context_length":1047576,"pricing":{"prompt":"0.0000004","completion":"0.0000016","input_cache_read":"0.0000001","discount":null,"internal_reasoning":"0"}}]}}`

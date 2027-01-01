@@ -527,6 +527,11 @@ func setLendModes(a *protocol.LendableAgent, cfg config.LenderConfig) {
 		if len(a.ProxyProviders) == 0 {
 			a.Available = false
 			a.Reason = "no verified USD provider pricing"
+			for _, p := range cfg.AllowedOpenCodeProviders {
+				if problem := proxypolicy.PriceListProblem(p); problem != "" {
+					a.Reason = problem
+				}
+			}
 			return
 		}
 		a.USDVersion = protocol.USDVersion

@@ -97,7 +97,7 @@ func safeContent(v any) bool {
 func (b *ProviderBiller) Preflight(ctx context.Context, req USDRequest, _ CountTokensFunc) (USDPlan, error) {
 	now := b.Now
 	if now == nil {
-		now = time.Now
+		now = PriceClock
 	}
 	start := now()
 	if req.Method != "POST" || req.Model == "" {
