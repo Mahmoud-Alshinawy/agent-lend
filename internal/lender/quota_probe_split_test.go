@@ -24,6 +24,7 @@ type meteredProvider struct {
 	mu      sync.Mutex
 	used    float64 // percent of both windows
 	cost    float64
+	credits bool // Codex only
 	reset   time.Time
 }
 
@@ -43,7 +44,7 @@ func newMeteredProvider(t *testing.T, agent, headers string, tokens bool) *meter
 			w := func(mins int) string {
 				return fmt.Sprintf(`{"usedPercent":%g,"windowDurationMins":%d,"resetsAt":%d}`, m.used, mins, m.reset.Unix())
 			}
-			return fmt.Appendf(nil, `{"id":2,"result":{"rateLimits":{"limitId":"codex","credits":null,"primary":%s,"secondary":%s}}}`, w(300), w(10080)), nil
+			return fmt.Appendf(nil, `{"id":2,"result":{"rateLimits":{"limitId":"codex","credits":{"hasCredits":%t,"unlimited":false},"primary":%s,"secondary":%s}}}`, m.credits, w(300), w(10080)), nil
 		}
 		m.d.proxy.liveProbes = true
 	} else {
@@ -87,7 +88,7 @@ func (m *meteredProvider) reply(*http.Request, []byte) *http.Response {
 	if m.agent == "codex" {
 		at := fmt.Sprint(m.reset.Unix())
 		return respond(200, map[string]string{
-			"Content-Type": "text/event-stream", "X-Codex-Credits-Has-Credits": "false",
+			"Content-Type": "text/event-stream", "X-Codex-Credits-Has-Credits": fmt.Sprint(m.credits),
 			"X-Codex-Primary-Window-Minutes": "300", "X-Codex-Primary-Used-Percent": fmt.Sprint(shown), "X-Codex-Primary-Reset-At": at,
 			"X-Codex-Secondary-Window-Minutes": "10080", "X-Codex-Secondary-Used-Percent": fmt.Sprint(shown), "X-Codex-Secondary-Reset-At": at,
 		}, strings.NewReader(fmt.Sprintf("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":%d,\"output_tokens\":%d}}}\n\n", input, output)))

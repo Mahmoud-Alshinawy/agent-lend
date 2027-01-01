@@ -47,6 +47,9 @@ const (
 	planLenderPct = 5
 	// planSettle is how long after a request ends a reading might not include it.
 	planSettle = 10 * time.Second
+	// planReplySpeed is more tokens than any lent model writes in a second. It
+	// bounds the reply of a request that was cut off or failed.
+	planReplySpeed = 1_500
 
 	// The smallest plan's five-hour window, in tokens of fresh input on the
 	// largest standard model. A Claude Pro window measured in December 2026
@@ -73,6 +76,7 @@ const (
 type planRequest struct {
 	model string
 	need  float64 // percent of the five-hour window
+	reply float64 // the part of need for the reply
 	// weight turns tokens of fresh input into that percentage.
 	weight float64
 }
@@ -130,7 +134,8 @@ func newPlanRequest(agent, plan, model string, body []byte) planRequest {
 			passes = 2
 		}
 	}
-	r.need = r.weight * (float64(input)*write + float64(output)*5) * passes
+	r.reply = r.weight * float64(output) * 5 * passes
+	r.need = r.weight*float64(input)*write*passes + r.reply
 	return r
 }
 
@@ -234,14 +239,16 @@ func isBase64Image(s string) bool {
 	})
 }
 
-// used is what a finished generation used, or its bound if the reply did not
-// say.
-func (r planRequest) used(status int, scan *proxypolicy.UsageScanner) float64 {
+// used is what a generation that took this long used, or its bound if the reply
+// did not say.
+func (r planRequest) used(status int, scan *proxypolicy.UsageScanner, took time.Duration) float64 {
 	if status >= 300 && status < 500 {
 		return 0 // rejected before it ran
 	}
 	if status >= 300 || !scan.CompleteUsage() {
-		return r.need
+		// The provider may notice a moment later that nobody is reading.
+		written := (took + planSettle).Seconds() * planReplySpeed
+		return r.need - r.reply + min(r.reply, r.weight*written*5)
 	}
 	return r.reported(scan)
 }
@@ -363,6 +370,9 @@ type planAnswer struct {
 	kind     string // refusal kind
 	message  string
 	resetsAt time.Time
+	// readAt is set if only usage of ended requests is in the way: a reading
+	// from then on includes it.
+	readAt time.Time
 }
 
 // checkPlanLocked decides whether r may start on included usage only.
@@ -379,6 +389,13 @@ func (e *QuotaEngine) checkPlanLocked(agent string, r planRequest, now time.Time
 	add := func(a planAnswer) {
 		if a.state > worst.state {
 			worst = a
+		} else if a.state == planUnread && worst.state == planUnread {
+			// Waiting helps only if it helps with every limit.
+			if a.readAt.IsZero() || worst.readAt.IsZero() {
+				worst.readAt = time.Time{}
+			} else if a.readAt.After(worst.readAt) {
+				worst.readAt = a.readAt
+			}
 		}
 	}
 	for _, l := range e.planLimitsLocked(agent, r.model, now) {
@@ -407,6 +424,7 @@ func (e *QuotaEngine) checkPlanLocked(agent string, r planRequest, now time.Time
 		}
 		// Usage that the reading does not include yet.
 		var ended, running float64
+		var settled time.Time
 		alone := true
 		for _, h := range e.holds[agent] {
 			switch {
@@ -414,6 +432,9 @@ func (e *QuotaEngine) checkPlanLocked(agent string, r planRequest, now time.Time
 				alone, running = false, running+h.share*l.share
 			case l.asOf.Before(h.endedAt.Add(planSettle)):
 				ended += h.share * l.share
+				if at := h.endedAt.Add(planSettle); at.After(settled) {
+					settled = at
+				}
 			}
 		}
 		used := l.used + ended + running
@@ -425,7 +446,10 @@ func (e *QuotaEngine) checkPlanLocked(agent string, r planRequest, now time.Time
 			add(planAnswer{state: planStop, kind: proxypolicy.RefusalCredits, resetsAt: l.resetsAt,
 				message: fmt.Sprintf("this request is too large for what is left of the lender's %s limit, and paid credits are not lent; start a new conversation or wait for the reset", l.name)})
 		case used >= l.line || used+own > 100:
-			add(unread)
+			wait := unread
+			wait.readAt = settled
+			add(wait)
+			continue
 		}
 		switch age := now.Sub(l.asOf); {
 		case age <= planWatchAge, age <= freshReadingAge && used < l.line-planWatchPct:

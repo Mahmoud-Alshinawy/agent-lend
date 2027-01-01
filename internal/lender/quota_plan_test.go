@@ -164,7 +164,7 @@ func simulatePlan(t *testing.T, rng *rand.Rand, reserve int) {
 			if rng.IntN(10) == 0 {
 				scan = nil // cut off
 			}
-			q.endPlan(a.hold, a.r.used(200, scan))
+			q.endPlan(a.hold, a.r.used(200, scan, a.end.Sub(a.start)))
 			q.observeUsage("claude", a.seen, a.start)
 			return true
 		})
@@ -186,16 +186,17 @@ func simulatePlan(t *testing.T, rng *rand.Rand, reserve int) {
 		}
 		served++
 		part := func(n int) int { return int(float64(n) * math.Sqrt(rng.Float64())) }
+		took := time.Duration(2+rng.IntN(598)) * time.Second
 		scan := proxypolicy.NewUsageScanner("application/json")
 		reply, _ := json.Marshal(map[string]any{"type": "message", "usage": map[string]int{
-			"input_tokens": 0, "cache_creation_input_tokens": part(r.input), "output_tokens": part(r.output),
+			"input_tokens": 0, "cache_creation_input_tokens": part(r.input), "output_tokens": min(part(r.output), int(took.Seconds())*planReplySpeed),
 		}})
 		_, _ = scan.Write(reply)
 		scan.Close()
 		if !scan.CompleteUsage() {
 			t.Fatal("unreadable reply")
 		}
-		active = append(active, running{hold, r.planRequest, now, now.Add(time.Duration(2+rng.IntN(598)) * time.Second), usage(), scan})
+		active = append(active, running{hold, r.planRequest, now, now.Add(took), usage(), scan})
 	}
 	t.Logf("served %d, refused %d, highest 5h %.1f%%, weekly %.1f%%", served, refused, peakFive, peakWeek)
 	if served < 200 || refused == 0 || peakFive < 60 || peakWeek < 60 {

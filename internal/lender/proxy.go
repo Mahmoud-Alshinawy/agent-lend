@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -235,6 +236,8 @@ func (p *apiProxy) enterGeneration(ctx context.Context, agent string, r planRequ
 	defer timer.Stop()
 	// Without live probes (tests) there is nobody to ask.
 	asked := !p.liveProbes
+	settled := false // asked once more after an ended request
+	deadline := time.Now().Add(p.slotWait)
 	for {
 		p.mu.Lock()
 		if p.planEnded == nil {
@@ -256,6 +259,11 @@ func (p *apiProxy) enterGeneration(ctx context.Context, agent string, r planRequ
 			}, refusal{}
 		}
 		no := refusal{status: http.StatusTooManyRequests, kind: a.kind, message: "agent-lend: " + a.message, resetsAt: a.resetsAt}
+		if !a.readAt.IsZero() {
+			a.readAt = p.nextUsageReading(agent, a.readAt)
+			no.retry = max(time.Second, a.readAt.Sub(p.d.quota.now()))
+			no.message = fmt.Sprintf("agent-lend: an earlier request that just ended may have used most of what is left of the lender's plan; try again in %d seconds", int(math.Ceil(no.retry.Seconds())))
+		}
 		if a.message == "" {
 			no.message = proxypolicy.RefusalMessage(a.kind, a.resetsAt, time.Now())
 		}
@@ -263,19 +271,49 @@ func (p *apiProxy) enterGeneration(ctx context.Context, agent string, r planRequ
 		case a.state == planBusy:
 			select {
 			case <-ended:
-				asked = !p.liveProbes // that one's usage may need a new reading
+				asked, settled = !p.liveProbes, false // that one's usage may need a new reading
 			case <-timer.C:
 				return nil, no
 			case <-ctx.Done():
 				return nil, no
 			}
-		case a.state == planStop || asked:
+		case a.state == planStop:
+			return nil, no
+		case !a.readAt.IsZero() && p.liveProbes && !settled:
+			// A reading soon after the request ended settles it. Waiting for
+			// one beats refusing the prompt that follows a cancelled one.
+			if !p.waitUntil(ctx, a.readAt, timer.C, deadline) {
+				return nil, no
+			}
+			p.probeUsageSince(ctx, agent, a.readAt)
+			asked, settled = true, true
+		case asked:
 			return nil, no
 		default:
 			p.probeAccountUsage(ctx, agent)
 			asked = true
 		}
 	}
+}
+
+// waitUntil waits until the clock shows at. It gives up at once if the deadline
+// comes first.
+func (p *apiProxy) waitUntil(ctx context.Context, at time.Time, expired <-chan time.Time, deadline time.Time) bool {
+	if at.Sub(p.d.quota.now()) > time.Until(deadline) {
+		return false
+	}
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for p.d.quota.now().Before(at) {
+		select {
+		case <-tick.C:
+		case <-expired:
+			return false
+		case <-ctx.Done():
+			return false
+		}
+	}
+	return true
 }
 
 // upstreamFor resolves the fixed upstream of a lease.
@@ -314,6 +352,7 @@ type refusal struct {
 	kind     string
 	message  string
 	resetsAt time.Time
+	retry    time.Duration // 0 for the default
 }
 
 func (r refusal) write(w io.Writer, wire proxypolicy.Wire) {
@@ -324,6 +363,9 @@ func (r refusal) write(w io.Writer, wire proxypolicy.Wire) {
 	fmt.Fprintf(&b, "%s: %s\r\n%s: %s\r\n", protocol.HeaderRefusal, r.kind, protocol.HeaderWire, wire)
 	if r.status == http.StatusTooManyRequests {
 		retry := 30
+		if r.retry > 0 {
+			retry = int(math.Ceil(r.retry.Seconds()))
+		}
 		if !r.resetsAt.IsZero() {
 			fmt.Fprintf(&b, "%s: %d\r\n", protocol.HeaderResetsAt, r.resetsAt.Unix())
 			if s := int(time.Until(r.resetsAt).Seconds()); s > retry {
@@ -673,6 +715,7 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID string
 	planUsed = plan.need // until the reply says less
 	resp, secrets, err := p.forward(ctx, up, rt, req, body, model)
 	if err != nil {
+		planUsed = plan.used(http.StatusBadGateway, nil, p.d.quota.now().Sub(startedAt))
 		var r refusal
 		if errors.As(err, &r) {
 			planUsed = 0
@@ -712,7 +755,7 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID string
 		return
 	}
 	n, scan := p.relay(ctx, stream, resp, secrets)
-	planUsed = plan.used(resp.StatusCode, scan)
+	planUsed = plan.used(resp.StatusCode, scan, p.d.quota.now().Sub(startedAt))
 	if scan != nil && up.Agent == "codex" {
 		served := resp.StatusCode >= 200 && resp.StatusCode < 300
 		p.observeCredits(up.Agent, charged, proxypolicy.CodexCreditsCharged(scan.CodexCredits, scan.CodexWindows, served), startedAt, call)

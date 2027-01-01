@@ -18,7 +18,9 @@ const (
 	claudeUsageUserAgent  = "claude-code/2.1.345"
 	usageProbeCooldown    = 60 * time.Second
 	// A failed probe is retried soon, then less often while it keeps failing.
-	usageProbeRetry   = 5 * time.Second
+	usageProbeRetry = 5 * time.Second
+	// usageProbeSoon is the cooldown for a reading that requests wait for.
+	usageProbeSoon    = 15 * time.Second
 	usageProbeTimeout = 4 * time.Second
 	// catalogUsageWait caps how long agents.list waits on live usage probes.
 	catalogUsageWait  = 2 * time.Second
@@ -80,6 +82,8 @@ type accountUsage struct {
 type usageProbe struct {
 	inflight chan struct{} // closed when the running probe ends
 	next     time.Time     // no new probe before this
+	soon     time.Time     // nor before this if a request waits for it
+	began    time.Time     // when the last successful one was sent
 	failures int           // in a row
 }
 
@@ -92,6 +96,22 @@ var (
 )
 
 func (p *apiProxy) probeAccountUsage(ctx context.Context, agent string) {
+	p.probeUsageSince(ctx, agent, time.Time{})
+}
+
+// nextUsageReading is when a reading that shows usage up to at can be had.
+func (p *apiProxy) nextUsageReading(agent string, at time.Time) time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if st := p.usageProbes[agent]; st != nil && st.soon.After(at) {
+		return st.soon
+	}
+	return at
+}
+
+// probeUsageSince reads the usage unless there is a reading from since or later.
+// With a since, it only keeps to the short cooldown.
+func (p *apiProxy) probeUsageSince(ctx context.Context, agent string, since time.Time) {
 	if p == nil || p.d == nil || p.d.quota == nil || !p.liveProbes {
 		return
 	}
@@ -115,15 +135,24 @@ func (p *apiProxy) probeAccountUsage(ctx context.Context, agent string) {
 		st = &usageProbe{}
 		p.usageProbes[agent] = st
 	}
-	if ch := st.inflight; ch != nil {
+	for st.inflight != nil {
+		ch := st.inflight
 		p.mu.Unlock()
 		select {
 		case <-ch:
 		case <-ctx.Done():
+			return
 		}
-		return
+		if since.IsZero() {
+			return
+		}
+		p.mu.Lock() // that one may have been asked too early
 	}
-	if p.d.quota.now().Before(st.next) {
+	wait := st.next
+	if !since.IsZero() {
+		wait = st.soon
+	}
+	if p.d.quota.now().Before(wait) || !since.IsZero() && !st.began.Before(since) {
 		p.mu.Unlock()
 		return
 	}
@@ -132,14 +161,16 @@ func (p *apiProxy) probeAccountUsage(ctx context.Context, agent string) {
 	p.mu.Unlock()
 
 	err := errProbeSkipped
+	var began time.Time
 	defer func() {
-		p.finishUsageProbe(agent, st, err)
+		p.finishUsageProbe(agent, st, began, err)
 		close(ch)
 	}()
 
 	pctx, cancel := context.WithTimeout(ctx, usageProbeTimeout)
 	defer cancel()
 	startedAt := p.d.quota.now()
+	began = startedAt
 	usage, perr := probe(pctx)
 	if perr == nil {
 		if !usage.windows.Empty() {
@@ -164,13 +195,13 @@ func (p *apiProxy) probeAccountUsage(ctx context.Context, agent string) {
 // reading, or after a growing wait following failures. It logs only when
 // probing starts to fail or works again. Errors here never carry provider
 // output, which could hold secrets.
-func (p *apiProxy) finishUsageProbe(agent string, st *usageProbe, err error) {
+func (p *apiProxy) finishUsageProbe(agent string, st *usageProbe, began time.Time, err error) {
 	p.mu.Lock()
 	failedBefore := st.failures > 0
 	wait := usageProbeCooldown
 	switch {
 	case err == nil:
-		st.failures = 0
+		st.failures, st.began = 0, began
 	case errors.Is(err, errProbeSkipped):
 		wait = usageProbeRetry
 	default:
@@ -179,6 +210,10 @@ func (p *apiProxy) finishUsageProbe(agent string, st *usageProbe, err error) {
 	}
 	failing := st.failures > 0
 	st.next = p.d.quota.now().Add(wait)
+	st.soon = p.d.quota.now().Add(min(wait, usageProbeSoon))
+	if st.failures > 1 {
+		st.soon = st.next
+	}
 	st.inflight = nil
 	p.mu.Unlock()
 	switch {
