@@ -152,6 +152,16 @@ func (p *conPTY) Kill() error {
 	return windows.TerminateProcess(p.process, 1)
 }
 
+// Signal types Ctrl+C for the child. Windows leaves too little time to do
+// more when the window closes or the user signs out.
+func (p *conPTY) Signal(sig os.Signal) error {
+	if sig != os.Interrupt {
+		return errors.ErrUnsupported
+	}
+	_, err := p.in.Write([]byte{3})
+	return err
+}
+
 func (p *conPTY) closeConsole() {
 	p.mu.Lock()
 	defer p.mu.Unlock()

@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -40,6 +41,9 @@ const (
 	// drainWait bounds how long output is drained after the child exits;
 	// grandchildren can keep the pseudo terminal open.
 	drainWait = 500 * time.Millisecond
+	// stopGrace is how long an interrupted child may take to finish before the
+	// next step: a stronger signal, or the end.
+	stopGrace = 5 * time.Second
 )
 
 // terminalReset undoes modes a crashed or killed child may have left on.
@@ -117,7 +121,10 @@ func (w *wrapper) cleanupNative(abnormalExit bool) {
 }
 
 func runInherited(ctx context.Context, opts WrapOptions) (int, error) {
-	cmd := exec.CommandContext(ctx, opts.Spec.Path, opts.Spec.Args...)
+	if err := ctx.Err(); err != nil {
+		return 1, err
+	}
+	cmd := exec.Command(opts.Spec.Path, opts.Spec.Args...)
 	cmd.Env = opts.Spec.Env
 	cmd.Dir = opts.Dir
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = opts.Stdin, opts.Stdout, opts.Stderr
@@ -130,15 +137,82 @@ func runInherited(ctx context.Context, opts WrapOptions) (int, error) {
 	if cmd.Stderr == nil {
 		cmd.Stderr = os.Stderr
 	}
-	err := cmd.Run()
+	if err := cmd.Start(); err != nil {
+		return 1, err
+	}
+	exited := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		select {
+		case <-ctx.Done():
+			stopChild(cmd.Process, stopSignal(ctx), exited)
+		case <-exited:
+		}
+	}()
+	err := cmd.Wait()
+	close(exited)
+	<-stopped
+	code, err := childExit(err)
+	return stoppedCode(ctx, code), err
+}
+
+// childExit turns the result of Wait into an exit code, as a shell would.
+func childExit(err error) (int, error) {
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
+		if code := signalledCode(ee.ProcessState); code != 0 {
+			return code, nil
+		}
 		return ee.ExitCode(), nil
 	}
 	if err != nil {
 		return 1, err
 	}
 	return 0, nil
+}
+
+// SignalError is the cancel cause of a context that a signal ended.
+type SignalError struct{ Signal os.Signal }
+
+func (e *SignalError) Error() string { return "stopped by signal: " + e.Signal.String() }
+
+// stopSignal is the signal that ended ctx. Other causes stop a child politely.
+func stopSignal(ctx context.Context) os.Signal {
+	var se *SignalError
+	if errors.As(context.Cause(ctx), &se) {
+		return se.Signal
+	}
+	return syscall.SIGTERM
+}
+
+// SignalExitCode is the exit code a shell reports for a signal.
+func SignalExitCode(sig os.Signal) int {
+	if n, ok := sig.(syscall.Signal); ok {
+		return 128 + int(n)
+	}
+	return 130
+}
+
+// stoppedCode replaces the child's exit code when a signal ended this run.
+func stoppedCode(ctx context.Context, code int) int {
+	var se *SignalError
+	if errors.As(context.Cause(ctx), &se) {
+		return SignalExitCode(se.Signal)
+	}
+	return code
+}
+
+// waitExit reports whether the child exited within d.
+func waitExit(exited <-chan struct{}, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-exited:
+		return true
+	case <-t.C:
+		return false
+	}
 }
 
 type wrapper struct {
@@ -216,6 +290,10 @@ func (w *wrapper) run(ctx context.Context) (code int, err error) {
 	workers.Go(func() {
 		select {
 		case <-ctx.Done():
+			// This terminal is raw, so no Ctrl+C has reached the child.
+			if s, ok := child.(signaller); ok && s.Signal(stopSignal(ctx)) == nil && waitExit(waited, stopGrace) {
+				return
+			}
 			_ = child.Kill()
 		case <-waited:
 		}
@@ -233,7 +311,7 @@ func (w *wrapper) run(ctx context.Context) (code int, err error) {
 	_ = child.Close()
 	<-drained
 	relays.Wait()
-	return code, err
+	return stoppedCode(ctx, code), err
 }
 
 func (w *wrapper) childRows() int {

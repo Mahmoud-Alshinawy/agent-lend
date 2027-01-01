@@ -55,18 +55,16 @@ func (p *unixPTY) Resize(cols, rows int) error {
 }
 
 func (p *unixPTY) Wait() (int, error) {
-	err := p.cmd.Wait()
-	var ee *exec.ExitError
-	if errors.As(err, &ee) {
-		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-			return 128 + int(ws.Signal()), nil
-		}
-		return ee.ExitCode(), nil
+	return childExit(p.cmd.Wait())
+}
+
+// Signal signals the child's foreground processes.
+func (p *unixPTY) Signal(sig os.Signal) error {
+	n, ok := sig.(syscall.Signal)
+	if !ok || p.cmd.Process == nil {
+		return errors.ErrUnsupported
 	}
-	if err != nil {
-		return 1, err
-	}
-	return 0, nil
+	return syscall.Kill(-p.cmd.Process.Pid, n)
 }
 
 // Kill signals the child's session: pty.Start makes it a session leader.

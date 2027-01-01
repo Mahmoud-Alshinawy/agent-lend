@@ -1,6 +1,9 @@
 package borrower
 
-import "io"
+import (
+	"io"
+	"os"
+)
 
 // childPTY is a child process attached to a pseudo terminal.
 type childPTY interface {
@@ -14,6 +17,11 @@ type childPTY interface {
 	Kill() error
 	// Close releases the pseudo terminal.
 	Close() error
+}
+
+// signaller is a childPTY that can pass on a signal.
+type signaller interface {
+	Signal(sig os.Signal) error
 }
 
 // startPTY is replaced in tests.
