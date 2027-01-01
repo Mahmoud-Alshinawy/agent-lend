@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // ErrAmbiguousPeer means a typed name fits several paired machines.
@@ -26,7 +28,9 @@ const maxPeerNameRunes = 64
 
 // CleanPeerName drops control and invisible characters from a name another
 // machine sent, collapses its spaces and shortens it. Joiners stay, because
-// emoji and some scripts need them; peerNameKey ignores those too.
+// emoji and some scripts need them; peerNameKey ignores those too. NFKC gives
+// letters that have several encodings, such as an accented or full-width one,
+// the same one.
 func CleanPeerName(name string) string {
 	name = strings.Map(func(r rune) rune {
 		if unicode.IsSpace(r) {
@@ -36,8 +40,9 @@ func CleanPeerName(name string) string {
 			return -1
 		}
 		return r
-	}, name)
-	name = strings.Join(strings.Fields(name), " ")
+	}, norm.NFKC.String(name))
+	// Again, because dropping a character can bring a letter and its accent together.
+	name = norm.NFKC.String(strings.Join(strings.Fields(name), " "))
 	if peerNameKey(name) == "" {
 		return ""
 	}
@@ -52,7 +57,8 @@ func shorten(name string, runes int) string {
 }
 
 // peerNameKey is equal for names a person would read as the same: it ignores
-// case, extra spaces and invisible characters.
+// case, extra spaces, invisible characters and how accents are encoded. It does
+// not know letters of different scripts that look alike.
 func peerNameKey(name string) string {
 	name = strings.Map(func(r rune) rune {
 		if unicode.IsSpace(r) {
@@ -61,13 +67,16 @@ func peerNameKey(name string) string {
 		if invisible(r) {
 			return -1
 		}
+		return r
+	}, norm.NFKD.String(name))
+	name = strings.Map(func(r rune) rune {
 		// The smallest rune of the folding orbit, as strings.EqualFold pairs them.
 		low := r
 		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
 			low = min(low, f)
 		}
 		return low
-	}, name)
+	}, norm.NFKD.String(name))
 	return strings.Join(strings.Fields(name), " ")
 }
 
@@ -99,12 +108,6 @@ func (s *PeerStore) DistinctName(want string, own func(Peer) bool) string {
 	return name
 }
 
-// IsNumberedName reports whether name is want with a number DistinctName added.
-func IsNumberedName(name, want string) bool {
-	base := nameWithoutNumber(name)
-	return base != name && SamePeerName(base, want)
-}
-
 func nameWithoutNumber(name string) string {
 	i := strings.LastIndex(name, " (")
 	if i <= 0 || !strings.HasSuffix(name, ")") {
@@ -121,7 +124,9 @@ func nameWithoutNumber(name string) string {
 // or else all records of the one machine with that name. Text that fits
 // several machines gives an ErrAmbiguousPeer that lists them.
 func FindPeers(peers []Peer, nameOrID string) ([]Peer, error) {
-	key := peerNameKey(nameOrID)
+	// Cleaned like the saved names, which may have been shortened since a name
+	// was written to default_peer.
+	key := peerNameKey(CleanPeerName(nameOrID))
 	var byID, found []Peer
 	for _, p := range peers {
 		switch {

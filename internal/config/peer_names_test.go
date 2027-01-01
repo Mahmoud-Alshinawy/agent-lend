@@ -110,3 +110,52 @@ func TestLoadPeers_CleansNamesSavedByOlderVersions(t *testing.T) {
 		}
 	}
 }
+
+func TestPeerNames_OneEncodingPerName(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct{ saved, other, want string }{
+		{"Jos\u00e9", "Jose\u0301", "Jos\u00e9"},
+		{"Jos\u00e9", "JOSE\u0301", "JOS\u00c9"},
+		{"Jos\u00e9", "Jose\u200b\u0301", "Jos\u00e9"},
+		{"Jos\u00e9", "Jose\u200d\u0301", "Jose\u200d\u0301"},
+		{"bob", "\uff42\uff4f\uff42", "bob"},
+		{"\u01f0", "J\u030c", "J\u030c"},
+		{"\ud55c", "\u1112\u1161\u11ab", "\ud55c"},
+		{"\u1ec7", "e\u0302\u0323", "\u1ec7"},
+	} {
+		if !SamePeerName(tt.saved, tt.other) {
+			t.Errorf("%+q and %+q read the same but count as different", tt.saved, tt.other)
+		}
+		got := CleanPeerName(tt.other)
+		if got != tt.want || CleanPeerName(got) != got {
+			t.Errorf("CleanPeerName(%+q) = %+q, want %+q", tt.other, got, tt.want)
+		}
+		s := &PeerStore{Peers: []Peer{{ID: "1", Name: tt.saved, SPKIPin: "k1"}}}
+		if name := s.DistinctName(got, func(Peer) bool { return false }); !strings.HasSuffix(name, " (2)") {
+			t.Errorf("a second machine called %+q was saved as %+q", tt.other, name)
+		}
+	}
+	// Names in any script stay as written, and different ones stay different.
+	names := []string{"Jose", "Jos\u00e9", "محمود", "मोहित", "山田さん", "한국", "Ольга", "Ελένη", "👩\u200d💻", "สมชาย", "က\u103cည်"}
+	for i, a := range names {
+		if got := CleanPeerName(a); got != a {
+			t.Errorf("CleanPeerName(%q) = %+q", a, got)
+		}
+		for _, b := range names[i+1:] {
+			if SamePeerName(a, b) {
+				t.Errorf("%q and %q count as the same", a, b)
+			}
+		}
+	}
+}
+
+// default_peer keeps the name as an older version saved it.
+func TestFindPeers_NameSavedByAnOlderVersion(t *testing.T) {
+	t.Parallel()
+	for _, old := range []string{"Jose\u0301", strings.Repeat("long ", 20)} {
+		peers := []Peer{{ID: "1", Name: CleanPeerName(old)}, {ID: "2", Name: "bob"}}
+		if got, err := FindPeers(peers, old); err != nil || len(got) != 1 || got[0].ID != "1" {
+			t.Errorf("FindPeers(%q) = %+v, %v", old, got, err)
+		}
+	}
+}
