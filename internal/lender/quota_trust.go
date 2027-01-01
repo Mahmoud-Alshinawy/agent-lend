@@ -2,17 +2,30 @@ package lender
 
 import (
 	"errors"
+	"fmt"
 	"time"
 )
 
 // errOverTrustLimit means the lender has to be asked.
 var errOverTrustLimit = errors.New("over the auto-approve limit")
 
+// errTooManyLeases is the errOverTrustLimit for a borrower that got too many
+// leases without asking.
+var errTooManyLeases = fmt.Errorf("%w: too many leases", errOverTrustLimit)
+
 const (
 	// minTrustRoomPct is the smallest rest of a percentage limit worth a lease.
 	minTrustRoomPct = 1.0
 	// trustHoursSlack absorbs the time between granting two leases.
 	trustHoursSlack = time.Minute
+
+	// maxAutoLeases is how many leases one borrower can get within
+	// autoLeaseWindow before the lender is asked again.
+	maxAutoLeases   = 30
+	autoLeaseWindow = 10 * time.Minute
+	// maxCountedLeases caps one borrower's automatic leases that have to be kept,
+	// because they run or still count towards its limits.
+	maxCountedLeases = 1000
 )
 
 // trustRoomLocked decides whether a lease fits what the rule lets this borrower
@@ -29,6 +42,8 @@ const (
 // renewing keeps working without a dialog until the limit is used up. The
 // returned caps are the ones to grant.
 func (e *QuotaEngine) trustRoomLocked(p LeaseCreateParams, agent string, now time.Time) (fiveHour, weekly float64, ok bool) {
+	// r.AutoApproved leases that do not count here can be forgotten: see
+	// countsTowardsTrust.
 	rule := p.AutoApproveRule
 	var left time.Duration
 	if p.ExpiresAt != nil {
@@ -64,6 +79,38 @@ func (e *QuotaEngine) trustRoomLocked(p LeaseCreateParams, agent string, now tim
 	fiveHour, fiveOK := trustPct(rule.MaxFiveHourPct, p.FiveHourCapPct, five.running, five.ended)
 	weekly, weekOK := trustPct(rule.MaxWeeklyPct, p.WeeklyCapPct, week.running, week.ended)
 	return fiveHour, weekly, fiveOK && weekOK
+}
+
+// countsTowardsTrust reports whether trustRoomLocked still needs the ended
+// lease r. A rule can change, so this does not depend on its limits.
+func countsTowardsTrust(r *LeaseRecord, now time.Time) bool {
+	return r.AutoApproved &&
+		(windowRunning(r, r.FiveHourResetsAt, 5*time.Hour, now) && endedPct(r, r.FiveHourCapPct, r.UsedFiveHourPct) > 0 ||
+			windowRunning(r, r.LastResetsAt, 7*24*time.Hour, now) && endedPct(r, r.WeeklyCapPct, r.UsedWeeklyPct) > 0)
+}
+
+// TooManyLeases reports whether the lender has to be asked before this borrower
+// gets another lease, because it got so many lately.
+func (e *QuotaEngine) TooManyLeases(peerID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.tooManyLeasesLocked(peerID, e.now().UTC())
+}
+
+func (e *QuotaEngine) tooManyLeasesLocked(peerID string, now time.Time) bool {
+	recent, counted := 0, 0
+	for _, r := range e.leases {
+		if r.PeerID != peerID {
+			continue
+		}
+		if now.Sub(r.CreatedAt) < autoLeaseWindow {
+			recent++
+		}
+		if r.AutoApproved && (!r.IsTerminal() || countsTowardsTrust(r, now)) {
+			counted++
+		}
+	}
+	return recent >= maxAutoLeases || counted >= maxCountedLeases
 }
 
 // trustPct fits a requested cap into a limit (0 means none).
@@ -103,9 +150,5 @@ func windowRunning(r *LeaseRecord, resetsAt time.Time, length time.Duration, now
 	if !resetsAt.IsZero() {
 		return now.Before(resetsAt)
 	}
-	ended := r.UpdatedAt
-	if r.EndedAt != nil {
-		ended = *r.EndedAt
-	}
-	return now.Before(ended.Add(length))
+	return now.Before(r.ended().Add(length))
 }

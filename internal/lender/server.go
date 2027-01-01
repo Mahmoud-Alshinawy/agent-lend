@@ -105,6 +105,8 @@ type Server struct {
 	onPeersChanged func()
 	syncPeers      chan struct{}
 	pairBackMu     sync.Mutex
+
+	autoNotices *grantNotices
 }
 
 // NewServer initializes a lender Server from opts.
@@ -231,6 +233,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		logger:           opts.Logger,
 		configPath:       opts.ConfigPath,
 	}
+	d.autoNotices = newGrantNotices(d.notify)
 	leaseStore := NewLeaseStore(paths.LeasesPath())
 	qOpts := append([]QuotaOption{
 		WithQuotaTransitionHandler(d.handleQuotaTransition),
@@ -452,6 +455,7 @@ func (d *Server) Stop() error {
 	}
 	d.mu.Unlock()
 
+	d.autoNotices.stop()
 	if ln != nil {
 		d.stopErr = ln.Close()
 		platform.WaitForStartingPrograms()

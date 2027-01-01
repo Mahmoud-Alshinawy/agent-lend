@@ -108,7 +108,7 @@ stateDiagram-v2
 "Ended" is drawn as one state here. In the code it is `released`, `revoked` or `expired`.
 
 - **Request**: `lease_request.go` limits the duration and checks the agent's login, quota and policy. It refuses chat requests, and any limit it can't enforce, before asking the lender.
-- **Approval**: some percentage-limited requests can be approved automatically. `quota_trust.go` checks the trust limits against the borrower's other automatic leases and grants under one lock. Otherwise the lender is asked, in an app watching for approvals or in a native dialog. Spend-limited and OpenCode Go requests always ask. Text from the borrower is cleaned before it is shown, and `peer_limits.go` limits how many requests can wait.
+- **Approval**: some percentage-limited requests can be approved automatically. `quota_trust.go` checks the trust limits against the borrower's other automatic leases and grants under one lock. A borrower that got 30 leases within 10 minutes is no longer approved automatically until that is over. `grant_notices.go` notifies the lender of a friend's first automatic lease at once and sums up further ones every five minutes. Otherwise the lender is asked, in an app watching for approvals or in a native dialog. Spend-limited and OpenCode Go requests always ask. Text from the borrower is cleaned before it is shown, and `peer_limits.go` limits how many requests can wait.
 - **Pause**: the lease pauses when the lender's five-hour use reaches the reserve, or when the lease reaches its own five-hour cap. It also pauses when a reply shows paid credits being charged (below).
 - **End**: weekly, token, spend and time limits end the lease. So does a weekly reset, unless rollover was allowed.
 - **Cleanup**: running requests are cut and the borrower is told.
@@ -137,6 +137,8 @@ Below the stop lines, a request starts only if its worst case still fits:
 `quota_credits.go` keeps the last known credit state. It comes from response headers (`proxypolicy/credits.go`) and the usage probe, and is read again after five minutes during a lease. An "off" counts for 15 minutes, or 5 from 90% of a window. For Codex, a charge is inferred from a served request with a full window and credits available.
 
 The provider headers are undocumented. The comments in `credits.go` say what is inferred.
+
+Ended leases stay in `leases.json` while they count towards the trust limits (up to seven days) or are among the borrower's newest 100; the rest is dropped (`pruneLocked`). `status` lists every running lease and at most 50 that ended in the last day, because versions up to 0.3.5 read only 64 KiB of a reply.
 
 Leases survive a daemon restart, except chat leases saved by an older version, which end when the daemon loads them. If a borrower releases a lease while the lender is offline, the borrower forgets it at once and the lender's copy ends when it expires.
 

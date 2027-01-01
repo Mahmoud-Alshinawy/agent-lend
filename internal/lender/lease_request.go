@@ -209,7 +209,10 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 
 	manual := agent == openCodeGo || manualUSD(agent, req)
 	approved := !manual && pc.daemon.cfg.AutoApproveTrusted
-	autoApprovedByPolicy, overTrustLimit := false, false
+	autoApprovedByPolicy, whyAsked := false, ""
+	if approved && pc.daemon.quota.TooManyLeases(pc.peer.ID) {
+		approved, whyAsked = false, askedTooMany
+	}
 	var rec LeaseRecord
 	if !manual && !approved && livePeer.AutoApprove.Allows(agent, false, req.AllowRollover, dur, req.FiveHourPct, req.WeeklyPct, req.MaxUSD, req.MaxTurns) {
 		auto := params
@@ -218,8 +221,10 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		switch {
 		case err == nil:
 			autoApprovedByPolicy = true
+		case errors.Is(err, errTooManyLeases):
+			whyAsked = askedTooMany
 		case errors.Is(err, errOverTrustLimit):
-			overTrustLimit = true
+			whyAsked = askedOverLimit
 		case errors.Is(err, errUsageCreditsInUse):
 			refuse(creditsInUseReason(agent), nil)
 			return
@@ -230,7 +235,7 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 	}
 
 	if !approved && !autoApprovedByPolicy {
-		if reason := pc.askLender(agent, leaseModel, req, snap, reading, dur, overTrustLimit); reason != "" {
+		if reason := pc.askLender(agent, leaseModel, req, snap, reading, dur, whyAsked); reason != "" {
 			deny(reason)
 			return
 		}
@@ -293,15 +298,8 @@ func (pc *peerConn) handleLeaseRequest(env protocol.Envelope) {
 		Mode:                   protocol.ModeProxy,
 	})
 	if autoApprovedByPolicy && pc.daemon.plat != nil {
-		peerName, leaseAgent, leaseDur := peerLabel(pc.peer.Name), rec.Agent, dur
-		go func() {
-			nctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = pc.daemon.plat.Notify(nctx, platform.Notification{
-				Title: "Agent-Lend Auto-Approved",
-				Body:  fmt.Sprintf("Approved %s lease for %s (%s)", leaseAgent, peerName, leaseDur.Round(time.Minute)),
-			})
-		}()
+		name := peerLabel(pc.peer.Name)
+		pc.daemon.autoNotices.granted(pc.peer.ID, name, fmt.Sprintf("Approved %s lease for %s (%s)", rec.Agent, name, dur.Round(time.Minute)))
 	}
 }
 
@@ -325,9 +323,15 @@ func (d *Server) accountProblem(agent string) (UsageReading, string, *time.Time)
 	return reading, reason, reset
 }
 
+// Why the lender is asked although this borrower normally needs no approval.
+const (
+	askedOverLimit = "You are asked because this would exceed what you let this borrower have automatically."
+	askedTooMany   = "You are asked because this borrower got many leases automatically in a short time."
+)
+
 // askLender puts the request in front of the lender. It returns "" if the lender
 // approved it, or why there is no lease.
-func (pc *peerConn) askLender(agent, model string, req protocol.LeaseRequest, snap QuotaSnapshot, reading UsageReading, dur time.Duration, overTrustLimit bool) string {
+func (pc *peerConn) askLender(agent, model string, req protocol.LeaseRequest, snap QuotaSnapshot, reading UsageReading, dur time.Duration, whyAsked string) string {
 	d := pc.daemon
 	if problem := d.approvals.enter(pc.peer.ID); problem != "" {
 		return problem
@@ -343,8 +347,8 @@ func (pc *peerConn) askLender(agent, model string, req protocol.LeaseRequest, sn
 	}
 	snap.ReservePct = d.quota.Reserve(agent)
 	popup := buildApprovalPopup(pc.peer.Name, agent, req, snap, reading, dur, timeout)
-	if overTrustLimit {
-		popup.Body += "\nYou are asked because this would exceed what you let this borrower have automatically."
+	if whyAsked != "" {
+		popup.Body += "\n" + whyAsked
 	}
 	maxUSD := req.MaxUSD
 	if req.Budget > 0 {

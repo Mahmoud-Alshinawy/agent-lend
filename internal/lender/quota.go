@@ -192,6 +192,7 @@ func NewQuotaEngine(store *LeaseStore, reservePct int, opts ...QuotaOption) (*Qu
 	for _, ws := range e.agentWindows {
 		ws.dropExpired(now)
 	}
+	e.pruneLocked(now) // saved with the next change
 	if endedChat {
 		if err := e.persistLocked(); err != nil {
 			return nil, err
@@ -241,6 +242,10 @@ func (e *QuotaEngine) CreateLease(p LeaseCreateParams) (LeaseRecord, error) {
 		return LeaseRecord{}, errUsageCreditsInUse
 	}
 	if p.AutoApproveRule != nil {
+		if e.tooManyLeasesLocked(p.PeerID, now) {
+			e.mu.Unlock()
+			return LeaseRecord{}, errTooManyLeases
+		}
 		var ok bool
 		if p.FiveHourCapPct, p.WeeklyCapPct, ok = e.trustRoomLocked(p, agent, now); !ok {
 			e.mu.Unlock()
@@ -305,6 +310,7 @@ func (e *QuotaEngine) CreateLease(p LeaseCreateParams) (LeaseRecord, error) {
 		rec.PauseCause = PauseNone
 	}
 	e.leases[rec.ID] = rec
+	e.pruneLocked(now)
 	cp := *rec
 	err := e.persistLocked()
 	if err != nil {
@@ -482,6 +488,36 @@ func (e *QuotaEngine) makeTransitionLocked(rec *LeaseRecord, reason string) Quot
 		UsedWeeklyPct:       rec.UsedWeeklyPct,
 		FiveHourUtilization: e.windowsLocked(leaseAgent(rec)).fiveHour.UsedPct,
 		ReservePct:          e.reserveLocked(leaseAgent(rec)),
+	}
+}
+
+const (
+	// keptEndedLeases is how many ended leases of each borrower are kept.
+	keptEndedLeases = 100
+	// keepEndedFor covers requests that are still being settled after their
+	// lease ended, and autoLeaseWindow.
+	keepEndedFor = time.Hour
+)
+
+// pruneLocked forgets old ended leases, because every change rewrites
+// leases.json as a whole. It keeps each borrower's newest ones and those that
+// still count for something. A borrower that asks about a forgotten lease is told
+// that it was not found, and then asks for a new one.
+func (e *QuotaEngine) pruneLocked(now time.Time) {
+	old := map[string][]*LeaseRecord{}
+	for _, r := range e.leases {
+		if r.IsTerminal() && now.Sub(r.ended()) >= keepEndedFor && r.Balance.Reserved == 0 && !countsTowardsTrust(r, now) {
+			old[r.PeerID] = append(old[r.PeerID], r)
+		}
+	}
+	for _, list := range old {
+		if len(list) <= keptEndedLeases {
+			continue
+		}
+		sort.Slice(list, func(i, j int) bool { return list[i].ended().After(list[j].ended()) })
+		for _, r := range list[keptEndedLeases:] {
+			delete(e.leases, r.ID)
+		}
 	}
 }
 

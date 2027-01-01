@@ -103,6 +103,14 @@ func (r LeaseRecord) IsTerminal() bool {
 	}
 }
 
+// ended is when a terminal lease ended.
+func (r *LeaseRecord) ended() time.Time {
+	if r.EndedAt != nil {
+		return *r.EndedAt
+	}
+	return r.UpdatedAt
+}
+
 type leaseStoreFile struct {
 	Version    int                        `json:"version"`
 	USDBlocked bool                       `json:"usd_blocked,omitempty"`
