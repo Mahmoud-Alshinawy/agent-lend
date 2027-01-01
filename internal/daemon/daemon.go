@@ -2,10 +2,12 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -265,10 +267,7 @@ func (d *Daemon) status() DaemonStatus {
 		st.WeeklyResetsAt = &t
 	}
 	names := d.peerNames()
-	for _, rec := range q.ListLeases() {
-		if rec.IsTerminal() && rec.EndedAt != nil && time.Since(*rec.EndedAt) > 24*time.Hour {
-			continue
-		}
+	for _, rec := range statusLeases(q.ListLeases()) {
 		row := summarize(rec, names)
 		if row.Proxy {
 			r := q.FreshReading(row.Agent)
@@ -277,7 +276,61 @@ func (d *Daemon) status() DaemonStatus {
 		}
 		st.Leases = append(st.Leases, row)
 	}
+	dropEndedRows(&st)
 	return st
+}
+
+// maxEndedRows is how many ended leases status lists.
+const maxEndedRows = 50
+
+// statusLeases picks the leases status lists, in the same order: every running
+// one, and the newest of those that ended in the last 24 hours.
+func statusLeases(all []lender.LeaseRecord) []lender.LeaseRecord {
+	var ended []time.Time
+	for _, r := range all {
+		if r.IsTerminal() && time.Since(endedAt(r)) <= 24*time.Hour {
+			ended = append(ended, endedAt(r))
+		}
+	}
+	slices.SortFunc(ended, func(a, b time.Time) int { return b.Compare(a) })
+	room := min(len(ended), maxEndedRows)
+	return slices.DeleteFunc(all, func(r lender.LeaseRecord) bool {
+		if !r.IsTerminal() {
+			return false
+		}
+		if room == 0 || endedAt(r).Before(ended[min(len(ended), maxEndedRows)-1]) {
+			return true
+		}
+		room--
+		return false
+	})
+}
+
+func endedAt(r lender.LeaseRecord) time.Time {
+	if r.EndedAt != nil {
+		return *r.EndedAt
+	}
+	return r.UpdatedAt
+}
+
+// dropEndedRows removes ended leases, oldest first, while the reply would be too
+// long for an older CLI.
+func dropEndedRows(st *DaemonStatus) {
+	size := func(v any) int {
+		b, _ := json.Marshal(v)
+		return len(b) + 1
+	}
+	over := size(ControlResponse{Status: st}) - oldControlReply
+	if over <= 0 {
+		return
+	}
+	st.Leases = slices.DeleteFunc(st.Leases, func(l LeaseSummary) bool {
+		if over <= 0 || !l.Ended() {
+			return false
+		}
+		over -= size(l)
+		return true
+	})
 }
 
 // peerNames maps peer IDs to display names from peers.json.

@@ -27,9 +27,16 @@ import (
 // directory, never in argv or service files.
 
 const (
-	controlFile       = "control.json"
-	controlIOTimeout  = 10 * time.Second
-	maxControlMessage = 64 * 1024
+	controlFile      = "control.json"
+	controlIOTimeout = 10 * time.Second
+	// maxControlRequest bounds what the daemon reads from a caller.
+	maxControlRequest = 64 << 10
+	// maxControlReply bounds what the CLI reads from the daemon: thousands of
+	// running leases, which status always lists in full.
+	maxControlReply = 16 << 20
+	// oldControlReply is what versions up to 0.3.5 read. Lists that can be cut
+	// short, such as ended leases, must keep a reply below it.
+	oldControlReply = 64 << 10
 )
 
 // ErrDaemonNotRunning means no daemon answered on the control channel.
@@ -132,6 +139,11 @@ type LeaseSummary struct {
 	UsedUSD         float64             `json:"used_usd"`
 	MaxUSD          float64             `json:"max_usd,omitempty"`
 	ExpiresAt       *time.Time          `json:"expires_at,omitempty"`
+}
+
+// Ended reports whether the lease is over.
+func (l LeaseSummary) Ended() bool {
+	return lender.LeaseRecord{State: protocol.LeaseState(l.State)}.IsTerminal()
 }
 
 type controlInfo struct {
@@ -239,7 +251,7 @@ func (s *controlServer) serve(conn net.Conn) {
 	defer func() { _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(controlIOTimeout))
 	var req ControlRequest
-	if err := json.NewDecoder(io.LimitReader(conn, maxControlMessage)).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(conn, maxControlRequest)).Decode(&req); err != nil {
 		return
 	}
 	if len(req.Secret) != len(s.secret) || subtle.ConstantTimeCompare([]byte(req.Secret), []byte(s.secret)) != 1 {
@@ -295,7 +307,7 @@ func Call(ctx context.Context, paths config.Paths, req ControlRequest) (ControlR
 		return ControlResponse{}, err
 	}
 	var resp ControlResponse
-	if err := json.NewDecoder(io.LimitReader(conn, maxControlMessage)).Decode(&resp); err != nil {
+	if err := json.NewDecoder(io.LimitReader(conn, maxControlReply)).Decode(&resp); err != nil {
 		return ControlResponse{}, fmt.Errorf("read daemon reply: %w", err)
 	}
 	if resp.Error != "" {

@@ -382,7 +382,7 @@ func WatchApprovals(ctx context.Context, paths config.Paths, fn func(PendingAppr
 		return err
 	}
 	sc := bufio.NewScanner(conn)
-	sc.Buffer(make([]byte, 0, 64*1024), maxControlMessage)
+	sc.Buffer(make([]byte, 0, 64*1024), maxControlReply)
 	for sc.Scan() {
 		var probe struct {
 			Error string `json:"error"`
