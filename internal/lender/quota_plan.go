@@ -1,8 +1,13 @@
 package lender
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
+	_ "image/gif" // sizes of borrowed images
+	_ "image/jpeg"
+	_ "image/png"
 	"strings"
 	"time"
 
@@ -60,8 +65,8 @@ const (
 	planContext    = 1_000_000 // largest context of any lent model
 	planMaxOutput  = 128_000   // largest reply, assumed when a request sets no limit
 	planBytesToken = 2         // fewer bytes per token than code, JSON or prose need
-	planImage      = 5_000     // tokens of one image
-	planWebSearch  = 100_000   // what a provider-run web tool may read
+	planImage      = 5_000     // tokens of one image on Claude
+	planWebSearch  = 100_000   // what a provider-run web search may read
 )
 
 // planRequest is the most one generation can use.
@@ -95,6 +100,7 @@ func newPlanRequest(agent, plan, model string, body []byte) planRequest {
 		context = 200_000
 	}
 	input, output, write := context, int64(planMaxOutput), 2.0
+	passes := 1.0
 	var fields map[string]any
 	if json.Unmarshal(body, &fields) == nil {
 		in := planInput{tokens: int64(len(body)) / planBytesToken}
@@ -102,7 +108,10 @@ func newPlanRequest(agent, plan, model string, body []byte) planRequest {
 		if in.web {
 			in.tokens += planWebSearch
 		}
-		if in.remote || fields["previous_response_id"] != nil {
+		for _, key := range []string{"previous_response_id", "conversation", "prompt"} {
+			in.remote = in.remote || fields[key] != nil
+		}
+		if servers, ok := fields["mcp_servers"].([]any); in.remote || len(servers) > 0 || !ok && fields["mcp_servers"] != nil {
 			in.tokens = context
 		}
 		input = min(context, in.tokens)
@@ -117,17 +126,22 @@ func newPlanRequest(agent, plan, model string, body []byte) planRequest {
 		if tier, _ := fields["service_tier"].(string); agent == "codex" && tier != "" && tier != "auto" && tier != "default" && tier != "flex" {
 			r.weight *= 2.5
 		}
+		if in.again {
+			passes = 2
+		}
 	}
-	r.need = r.weight * (float64(input)*write + float64(output)*5)
+	r.need = r.weight * (float64(input)*write + float64(output)*5) * passes
 	return r
 }
 
-// planInput bounds a request's input tokens.
+// planInput bounds a request's input tokens. Everything counts by its length,
+// unless the provider reads something else in its place.
 type planInput struct {
 	tokens int64
-	web    bool // has a web tool that the provider runs
-	remote bool // names a document that the provider fetches, of any size
+	web    bool // has a web search or image tool that the provider runs
+	remote bool // brings in content of any size that the request doesn't show
 	hour   bool // caches for an hour, which costs more than five minutes
+	again  bool // may be read a second time, to shorten the conversation
 }
 
 func (p *planInput) add(v any) {
@@ -138,38 +152,84 @@ func (p *planInput) add(v any) {
 		}
 	case map[string]any:
 		kind, _ := v["type"].(string)
-		p.web = p.web || strings.HasPrefix(kind, "web_search") || strings.HasPrefix(kind, "web_fetch_")
 		p.hour = p.hour || v["ttl"] == "1h"
-		if kind == "document" || kind == "input_file" {
+		switch kind {
+		case "image":
 			src, _ := v["source"].(map[string]any)
-			p.remote = p.remote || src["type"] == "url" || src["type"] == "file" || v["file_url"] != nil || v["file_id"] != nil
-			// An encoded PDF holds more tokens per byte than text.
-			for _, data := range []any{src["data"], v["file_data"]} {
-				if s, ok := data.(string); ok {
-					p.tokens += int64(len(s)) / planBytesToken
+			data, _ := src["data"].(string)
+			p.image(data, planImage)
+		case "input_image", "image_url", "computer_screenshot":
+			data, _ := v["image_url"].(string)
+			if nested, ok := v["image_url"].(map[string]any); ok {
+				data, _ = nested["url"].(string)
+			}
+			p.image(data, openAIImage(data, v["detail"]))
+		case "document":
+			// A PDF can pack hundreds of pages into a few kilobytes.
+			src, _ := v["source"].(map[string]any)
+			p.remote = p.remote || src["type"] != "text" && src["type"] != "content"
+		case "input_file", "container_upload", "item_reference":
+			p.remote = true
+		case "file":
+			p.remote = p.remote || v["file"] != nil
+		default:
+			p.web = p.web || strings.HasPrefix(kind, "web_search") && !strings.HasSuffix(kind, "_result") || kind == "image_generation"
+			p.again = p.again || strings.HasPrefix(kind, "compact_")
+			for _, hosted := range []string{"web_fetch_2", "code_execution_2", "code_interpreter", "file_search", "advisor_2"} {
+				p.remote = p.remote || strings.HasPrefix(kind, hosted) && !strings.HasSuffix(kind, "_call")
+			}
+			p.remote = p.remote || kind == "mcp" || kind == "mcp_toolset"
+		}
+		for key, x := range v {
+			switch key {
+			case "input_schema", "output_schema", "parameters", "schema", "input_examples", "arguments":
+				continue // text to the model, whatever it looks like
+			case "input":
+				if strings.HasSuffix(kind, "tool_use") {
+					continue
 				}
 			}
-		}
-		for _, x := range v {
 			p.add(x)
 		}
-	case string:
-		// An image counts by its size on screen, not its bytes.
-		if len(v) > planImage*planBytesToken && isBase64Image(v) {
-			p.tokens += planImage - int64(len(v))/planBytesToken
+	}
+}
+
+// image counts an image as tokens instead of the length of its data. Without
+// data, it is one the provider fetches or keeps.
+func (p *planInput) image(data string, tokens int64) {
+	p.tokens += tokens
+	if isBase64Image(data) {
+		p.tokens -= int64(len(data)) / planBytesToken
+	}
+}
+
+// openAIImage bounds the tokens of an image for OpenAI models: up to two for
+// each patch of 32 by 32 pixels. Detail "high" shrinks an image to 2,500
+// patches, and the rest may keep up to 30,000.
+func openAIImage(data string, detail any) int64 {
+	patches := int64(30_000)
+	if detail == "high" {
+		patches = 2_500
+	}
+	_, data, _ = strings.Cut(data, ";base64,")
+	if c, _, err := image.DecodeConfig(base64.NewDecoder(base64.StdEncoding, strings.NewReader(data))); err == nil && c.Width > 0 && c.Height > 0 {
+		wide, high := (int64(c.Width)+31)/32, (int64(c.Height)+31)/32
+		if wide <= patches && high <= patches {
+			patches = min(patches, wide*high)
 		}
 	}
+	return 2 * patches
 }
 
 func isBase64Image(s string) bool {
 	if strings.HasPrefix(s, "data:image/") {
 		_, s, _ = strings.Cut(s, ";base64,")
 	}
-	image := false
+	known := false
 	for _, magic := range []string{"iVBOR", "/9j/", "R0lGOD", "UklGR"} {
-		image = image || strings.HasPrefix(s, magic)
+		known = known || strings.HasPrefix(s, magic)
 	}
-	return image && !strings.ContainsFunc(s, func(c rune) bool {
+	return known && !strings.ContainsFunc(s, func(c rune) bool {
 		return !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '+' || c == '/' || c == '=')
 	})
 }

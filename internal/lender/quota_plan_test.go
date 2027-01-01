@@ -32,8 +32,23 @@ func TestPlanRequestBound(t *testing.T) {
 		{"200 KB of text", "claude", "pro", "claude-opus-4-8", message(`{"type":"text","text":"` + strings.Repeat("a", 200_000) + `"}`), 1.6, 1.65},
 		{"cached for an hour", "claude", "pro", "claude-opus-4-8", message(`{"type":"text","cache_control":{"type":"ephemeral","ttl":"1h"},"text":"` + strings.Repeat("a", 200_000) + `"}`), 2.55, 2.6},
 		{"image", "claude", "pro", "claude-opus-4-8", message(`{"type":"image","source":{"type":"base64","data":"` + image + `"}}`), 0.125, 0.175},
-		{"image in Codex", "codex", "plus", "gpt-5.5", `{"max_output_tokens":1000,"input":[{"type":"input_image","image_url":"data:image/png;base64,` + image + `"}]}`, 0.5, 0.7},
+		{"image in Codex", "codex", "plus", "gpt-5.5", `{"max_output_tokens":1000,"input":[{"type":"message","content":[{"type":"input_image","detail":"high","image_url":"data:image/png;base64,` + image + `"}]}]}`, 0.5, 0.7},
 		{"text dressed as an image", "claude", "pro", "claude-opus-4-8", message(`{"type":"text","text":"` + image + ` x"}`), 15.5, 16},
+		{"text starting like an image", "claude", "pro", "claude-opus-4-8", message(`{"type":"text","text":"` + image + `"}`), 15.5, 16},
+		{"tool arguments like an image", "claude", "pro", "claude-opus-4-8", message(`{"type":"tool_use","input":{"type":"image","source":{"type":"base64","data":"` + image + `"}}}`), 15.5, 16},
+		{"Codex text starting like an image", "codex", "plus", "gpt-5.5", `{"max_output_tokens":1000,"input":[{"type":"message","content":[{"type":"input_text","text":"data:image/png;base64,` + image + `"}]}]}`, 62.5, 63},
+		{"100 images by URL", "claude", "pro", "claude-opus-4-8", message(strings.Repeat(`{"type":"image","source":{"type":"url","url":"https://x"}},`, 99) + `{"type":"image","source":{"type":"file","file_id":"x"}}`), 7.8, 8},
+		{"images in a tool result", "claude", "pro", "claude-opus-4-8", message(`{"type":"tool_result","content":[{"type":"image","source":{"type":"base64","data":"` + image + `"}},{"type":"image","source":{"type":"url","url":"https://x"}}]}`), 0.2, 0.25},
+		{"Codex image by URL", "codex", "plus", "gpt-5.5", `{"max_output_tokens":1000,"input":[{"type":"message","content":[{"type":"input_image","image_url":"https://x"}]}]}`, 3.9, 4.1},
+		{"Codex image by file", "codex", "plus", "gpt-5.5", `{"max_output_tokens":1000,"input":[{"type":"function_call_output","output":[{"type":"input_image","file_id":"x","detail":"high"}]}]}`, 0.5, 0.7},
+		{"small PDF", "claude", "pro", "claude-opus-4-8", message(`{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0x"}}`), 15.5, 16},
+		{"text document", "claude", "pro", "claude-opus-4-8", message(`{"type":"document","source":{"type":"text","data":"` + strings.Repeat("a", 200_000) + `"}}`), 1.6, 1.65},
+		{"Codex file", "codex", "plus", "gpt-5.5", `{"max_output_tokens":1000,"input":[{"type":"message","content":[{"type":"input_file","file_data":"data:application/pdf;base64,JVBERi0x"}]}]}`, 62.5, 63},
+		{"MCP servers", "claude", "pro", "claude-opus-4-8", `{"max_tokens":1000,"mcp_servers":[{"type":"url","url":"https://x","name":"x"}]}`, 15.5, 16},
+		{"shortens the conversation", "claude", "pro", "claude-opus-4-8", `{"max_tokens":8000,"context_management":{"edits":[{"type":"compact_20260112"}]}}`, 1, 1.05},
+		{"web fetch", "claude", "pro", "claude-opus-4-8", `{"max_tokens":1000,"tools":[{"type":"web_fetch_20250910"}]}`, 15.5, 16},
+		{"Codex hosted tool in a namespace", "codex", "plus", "gpt-5.5", `{"max_output_tokens":1000,"input":[{"type":"additional_tools","tools":[{"type":"namespace","tools":[{"type":"file_search"}]}]}]}`, 62.5, 63},
+		{"Codex stored prompt", "codex", "plus", "gpt-5.5", `{"max_output_tokens":1000,"prompt":{"id":"x"}}`, 62.5, 63},
 		{"document by URL", "claude", "pro", "claude-opus-4-8", message(`{"type":"document","source":{"type":"url","url":"https://x"}}`), 15.5, 16},
 		{"web search", "claude", "pro", "claude-opus-4-8", `{"max_tokens":1000,"tools":[{"type":"web_search_20250305"}]}`, 1.6, 1.65},
 		{"unreadable", "claude", "pro", "claude-opus-4-8", `[]`, 33, 33},
@@ -82,6 +97,24 @@ func simulatePlan(t *testing.T, rng *rand.Rand, reserve int) {
 		limit := []int{1000, 32_000, 64_000, 128_000}[rng.IntN(4)]
 		body := fmt.Appendf(nil, `{"max_tokens":%d,"messages":[{"content":[{"type":"text","cache_control":{"ttl":"1h"},"text":"%s"}]}]}`, limit, strings.Repeat("a", size))
 		pool = append(pool, sized{newPlanRequest("claude", "pro", "claude-opus-4-8", body), min(len(body)/planBytesToken, planContext), limit})
+	}
+	// Bodies that hold more than their size says, with what they really cost.
+	message := func(block string) []byte {
+		return fmt.Appendf(nil, `{"max_tokens":1000,"messages":[{"role":"user","content":[{"type":"text","cache_control":{"ttl":"1h"},"text":"x"},%s]}]}`, block)
+	}
+	picture := "iVBOR" + strings.Repeat("A", 1_700_000)
+	for _, b := range []struct {
+		body  []byte
+		input int
+	}{
+		{message(`{"type":"text","text":"` + picture + `"}`), len(picture) / planBytesToken},
+		{message(`{"type":"image","source":{"type":"base64","data":"` + picture + `"}}`), 4784},
+		{message(strings.Repeat(`{"type":"image","source":{"type":"url","url":"https://x"}},`, 99) + `{"type":"image","source":{"type":"file","file_id":"x"}}`), 100 * 4784},
+		{message(`{"type":"tool_result","content":[{"type":"document","source":{"type":"base64","data":"JVBERi0x"}}]}`), planContext},
+	} {
+		for range 4 {
+			pool = append(pool, sized{newPlanRequest("claude", "pro", "claude-opus-4-8", b.body), b.input, 1000})
+		}
 	}
 	// Percent of each limit.
 	var five, week float64
