@@ -39,7 +39,11 @@ type ProxyStatus struct {
 	Paused         bool      `json:"paused,omitempty"`
 	Ended          bool      `json:"ended,omitempty"`
 	Reason         string    `json:"reason,omitempty"`
+	// Reconnecting means the numbers are from before the connection dropped.
+	Reconnecting bool `json:"reconnecting,omitempty"`
 }
+
+const reconnecting = "RECONNECTING"
 
 // StatusBoard holds the current ProxyStatus and notifies watchers.
 type StatusBoard struct {
@@ -128,11 +132,15 @@ func (b *StatusBoard) ApplyLeaseStatus(s protocol.LeaseStatus) {
 		} else {
 			st.Reason = ""
 		}
-		switch s.State {
-		case protocol.LeaseRevoked, protocol.LeaseExpired, protocol.LeaseReleased:
+		if LeaseEnded(s.State) {
 			st.Ended = true
 		}
 	})
+}
+
+// ApplyConnection records that the connection dropped, or is back.
+func (b *StatusBoard) ApplyConnection(up bool) {
+	b.update(func(st *ProxyStatus) { st.Reconnecting = !up && !st.Ended })
 }
 
 // ApplyPause folds a lease.pause message in.
@@ -167,6 +175,7 @@ func (b *StatusBoard) ApplyRevoke(reason string) {
 	b.update(func(st *ProxyStatus) {
 		st.Ended = true
 		st.Paused = false
+		st.Reconnecting = false
 		st.Reason = CleanText(reason, 120)
 	})
 }
@@ -245,11 +254,14 @@ func FormatStatusLine(st ProxyStatus, now time.Time) string {
 		if label := st.geminiState(); label != "" {
 			return label
 		}
-		return Badge + " · " + USDStatus(st.Provider, st.Balance)
+		return Badge + " · " + st.connection() + USDStatus(st.Provider, st.Balance)
 	}
 	parts := []string{Badge}
 	if st.Lender != "" {
 		parts[0] += " from " + st.Lender
+	}
+	if st.Reconnecting {
+		parts = append(parts, reconnecting)
 	}
 	five := st.HaveFiveHour && (st.ResetsAt.IsZero() || st.ResetsAt.After(now))
 	weekly := st.HaveWeekly && (st.WeeklyResetsAt.IsZero() || st.WeeklyResetsAt.After(now))
@@ -311,11 +323,14 @@ func FormatTitle(st ProxyStatus, child string) string {
 		if label := st.geminiState(); label != "" {
 			return label
 		}
-		return Badge + " · " + USDStatus(st.Provider, st.Balance)
+		return Badge + " · " + st.connection() + USDStatus(st.Provider, st.Balance)
 	}
 	parts := []string{Badge}
 	if st.Agent != "" {
 		parts = append(parts, st.Agent)
+	}
+	if st.Reconnecting {
+		parts = append(parts, reconnecting)
 	}
 	if st.HaveFiveHour {
 		parts = append(parts, fmt.Sprintf("lender 5h %.0f%%", st.FiveHourPct))
@@ -331,12 +346,22 @@ func FormatTitle(st ProxyStatus, child string) string {
 	return strings.Join(parts, " · ")
 }
 
+func (st ProxyStatus) connection() string {
+	if st.Reconnecting {
+		return reconnecting + " · "
+	}
+	return ""
+}
+
 func (st ProxyStatus) geminiState() string {
 	if st.Agent != "agy" || st.Balance.Exhausted() {
 		return ""
 	}
 	if st.Ended {
 		return Badge + " · Gemini · DISCONNECTED"
+	}
+	if st.Reconnecting {
+		return Badge + " · Gemini · " + reconnecting
 	}
 	if !st.Routed {
 		return Badge + " · Gemini · CONNECTING"

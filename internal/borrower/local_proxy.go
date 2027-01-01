@@ -33,6 +33,9 @@ type streamOpener func(leaseID string) (net.Conn, error)
 
 // LocalProxyOptions configures the borrower's loopback proxy.
 type LocalProxyOptions struct {
+	// Link carries the requests and survives dropped connections. Without
+	// one, they all go over Conn.
+	Link    *LenderLink
 	Conn    *Conn
 	LeaseID string
 	// Agent is the effective local CLI. Codex using WireOpenAI needs its
@@ -65,6 +68,9 @@ type LocalProxy struct {
 	secret    string
 	statusKey string
 	opts      LocalProxyOptions
+	// closing ends requests that still wait for a connection.
+	closing context.Context
+	close   context.CancelFunc
 
 	mu    sync.Mutex
 	stats ProxyStats
@@ -72,7 +78,7 @@ type LocalProxy struct {
 
 // StartLocalProxy starts the listener on a random loopback port.
 func StartLocalProxy(opts LocalProxyOptions) (*LocalProxy, error) {
-	if opts.open == nil {
+	if opts.open == nil && opts.Link == nil {
 		if opts.Conn == nil {
 			return nil, errors.New("api proxy needs a lender connection")
 		}
@@ -86,6 +92,7 @@ func StartLocalProxy(opts LocalProxyOptions) (*LocalProxy, error) {
 		return nil, fmt.Errorf("start the local API proxy: %w", err)
 	}
 	p := &LocalProxy{ln: ln, secret: "al-" + randomHex(32), statusKey: randomHex(24), opts: opts}
+	p.closing, p.close = context.WithCancel(context.Background())
 	p.srv = &http.Server{
 		Handler:           p,
 		ReadHeaderTimeout: 30 * time.Second,
@@ -125,10 +132,22 @@ func (p *LocalProxy) Stats() ProxyStats {
 
 // Close stops the listener and in-flight requests.
 func (p *LocalProxy) Close() error {
+	p.close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_ = p.srv.Shutdown(ctx)
 	return p.srv.Close()
+}
+
+// openStream opens a lender stream for one request.
+func (p *LocalProxy) openStream(ctx context.Context) (net.Conn, error) {
+	if p.opts.Link == nil {
+		return p.opts.open(p.opts.LeaseID)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(p.closing, cancel)()
+	return p.opts.Link.openAPI(ctx)
 }
 
 func (p *LocalProxy) refuse(w http.ResponseWriter, status int, msg string) {
@@ -206,9 +225,17 @@ func (p *LocalProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	stream, err := p.opts.open(p.opts.LeaseID)
+	stream, err := p.openStream(r.Context())
 	if err != nil {
-		p.refuse(w, http.StatusBadGateway, "agent-lend: the connection to the lender is down")
+		status, msg := http.StatusBadGateway, "the connection to the lender is down"
+		var over *LeaseOverError
+		var offline *NotConnectedError
+		if errors.As(err, &over) {
+			status, msg = http.StatusForbidden, over.Error()+". Start a new one with `agent-lend use`"
+		} else if errors.As(err, &offline) {
+			msg = offline.Error()
+		}
+		p.refuse(w, status, "agent-lend: "+CleanText(msg, 400))
 		return
 	}
 	defer func() { _ = stream.Close() }()
@@ -231,13 +258,13 @@ func (p *LocalProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	out.ContentLength = int64(len(body))
 	out.Close = true
 	if err := out.Write(stream); err != nil {
-		p.refuse(w, http.StatusBadGateway, "agent-lend: the connection to the lender dropped")
+		p.refuse(w, http.StatusBadGateway, "agent-lend: the connection to the lender dropped while the request was sent. It may have arrived, so agent-lend did not send it again")
 		return
 	}
 
 	resp, err := http.ReadResponse(bufio.NewReaderSize(stream, 32<<10), out)
 	if err != nil {
-		p.refuse(w, http.StatusBadGateway, "agent-lend: the lender closed the request (lender outdated, lease ended, or connection lost)")
+		p.refuse(w, http.StatusBadGateway, "agent-lend: the lender closed the request (lender outdated, lease ended, or connection lost). It may have been processed, so agent-lend did not send it again")
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()

@@ -640,3 +640,40 @@ func TestPauseWithoutResetShowsNoResumeTime(t *testing.T) {
 		t.Errorf("status line = %q", line)
 	}
 }
+
+func TestReconnectingIsShown(t *testing.T) {
+	for _, agent := range []string{"claude", "opencode", "agy"} {
+		b := NewStatusBoard("lender", agent)
+		st := protocol.LeaseStatus{State: protocol.LeaseActive}
+		if agent != "claude" {
+			st.Balance = protocol.Balance{Version: protocol.USDVersion, Limit: proxypolicy.Cent * 100}
+		}
+		b.ApplyLeaseStatus(st)
+		shown := func() []bool {
+			s := b.Get()
+			out := []bool{strings.Contains(FormatStatusLine(s, time.Now()), reconnecting), strings.Contains(FormatTitle(s, ""), reconnecting)}
+			if agent != "claude" {
+				out = append(out, strings.Contains(usdBar(s, 200), reconnecting), strings.Contains(usdBar(s, 60), reconnecting))
+			}
+			return out
+		}
+		for _, step := range []struct {
+			name string
+			do   func()
+			want bool
+		}{
+			{"connected", func() {}, false},
+			{"dropped", func() { b.ApplyConnection(false) }, true},
+			{"back", func() { b.ApplyConnection(true) }, false},
+			{"dropped again", func() { b.ApplyConnection(false) }, true},
+			{"over", func() { b.ApplyRevoke("revoked") }, false},
+		} {
+			step.do()
+			for i, got := range shown() {
+				if got != step.want {
+					t.Errorf("%s %s: display %d shows reconnecting = %v", agent, step.name, i, got)
+				}
+			}
+		}
+	}
+}

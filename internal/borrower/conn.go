@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/config"
@@ -64,10 +65,12 @@ type Endpoints struct {
 // requests are matched by envelope ID; unsolicited messages (lease pause,
 // revoke, session close) are delivered on Events.
 type Conn struct {
-	raw      net.Conn
+	raw      *heardConn
 	mux      *yamux.Session
 	codec    *protocol.ControlCodec
 	endpoint string
+	// requests counts the model requests in progress.
+	requests atomic.Int64
 
 	mu      sync.Mutex
 	waiters map[string]chan protocol.Envelope
@@ -76,6 +79,23 @@ type Conn struct {
 	events chan protocol.Envelope
 	done   chan struct{}
 	once   sync.Once
+}
+
+// heardConn notes when the lender was last heard. It keeps wall-clock time,
+// which goes on while this computer sleeps.
+type heardConn struct {
+	net.Conn
+	reads atomic.Int64
+	last  atomic.Int64
+}
+
+func (h *heardConn) Read(b []byte) (int, error) {
+	n, err := h.Conn.Read(b)
+	if n > 0 {
+		h.last.Store(time.Now().UnixNano())
+		h.reads.Add(1)
+	}
+	return n, err
 }
 
 // Dial connects to the first reachable endpoint. LAN is tried first with a
@@ -165,7 +185,9 @@ func dialOne(ctx context.Context, addr string, timeout time.Duration, tlsCfg *tl
 		return nil, errors.New("lender did not negotiate TLS 1.3")
 	}
 
-	mux, err := protocol.NewClientSession(tlsConn, nil)
+	raw := &heardConn{Conn: tlsConn}
+	raw.last.Store(time.Now().UnixNano())
+	mux, err := protocol.NewClientSession(raw, nil)
 	if err != nil {
 		_ = tlsConn.Close()
 		return nil, err
@@ -176,7 +198,7 @@ func dialOne(ctx context.Context, addr string, timeout time.Duration, tlsCfg *tl
 		return nil, err
 	}
 	c := &Conn{
-		raw:      tlsConn,
+		raw:      raw,
 		mux:      mux,
 		codec:    protocol.NewControlCodec(ctrl),
 		endpoint: addr,
@@ -202,6 +224,38 @@ func (c *Conn) Done() <-chan struct{} { return c.done }
 func (c *Conn) Close() error {
 	c.shutdown()
 	return nil
+}
+
+// down reports whether the connection has ended, even if Done is not closed yet.
+func (c *Conn) down() bool { return c.mux.IsClosed() }
+
+// silence is how long ago the lender was last heard.
+func (c *Conn) silence() time.Duration {
+	d := time.Since(time.Unix(0, c.raw.last.Load()))
+	if d < 0 {
+		// The clock was set back, so the time is unknown.
+		return 24 * time.Hour
+	}
+	return d
+}
+
+// answers pings the lender. Anything heard from it while waiting counts too.
+func (c *Conn) answers(ctx context.Context, wait time.Duration) bool {
+	before := c.raw.reads.Load()
+	pong := make(chan error, 1)
+	go func() {
+		_, err := c.mux.Ping()
+		pong <- err
+	}()
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case err := <-pong:
+		return err == nil
+	case <-ctx.Done():
+	case <-t.C:
+	}
+	return c.raw.reads.Load() != before
 }
 
 func (c *Conn) shutdown() {

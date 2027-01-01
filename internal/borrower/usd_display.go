@@ -28,12 +28,13 @@ func usdBar(st ProxyStatus, cols int) string {
 		return barText(label, cols)
 	}
 	b := st.Balance
-	text := Badge + " · " + USDStatus(st.Provider, b)
+	text := Badge + " · " + st.connection() + USDStatus(st.Provider, b)
 	if utf8.RuneCountInString(text) >= cols {
 		left := b.Available().String() + " left"
 		if b.Exhausted() {
 			left = "BUDGET EXHAUSTED"
 		}
+		left = st.connection() + left
 		text = "◈ " + CleanText(proxypolicy.ProviderLabel(st.Provider), 40) + " · " + left
 		if st.Agent == "agy" {
 			text = Badge + " · Gemini · " + left
