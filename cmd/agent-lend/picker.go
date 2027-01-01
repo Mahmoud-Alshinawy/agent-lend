@@ -21,7 +21,8 @@ var errPickCancelled = errors.New("cancelled")
 
 // pick shows a menu and asks the user to choose one entry. On an interactive
 // TTY it uses arrow-key navigation (↑/↓, j/k, 1-9, Enter, Esc/q); otherwise it
-// falls back to a numbered line prompt on stdin.
+// falls back to a numbered line prompt. A piped stdin is never read: the menu
+// opens on the controlling terminal instead, or fails if there is none.
 // When defaultIdx >= 0, pressing Enter in line mode selects that 0-based index.
 // When defaultIdx < 0 (destructive actions), pressing Enter in line mode or
 // typing q cancels and returns errPickCancelled.
@@ -44,6 +45,13 @@ func (a *app) pickSome(header, promptText string, options []string, disabled []b
 	}
 	if a.canUseRawPicker() {
 		return a.pickRawSome(a.terminal(), header, options, disabled, defaultIdx)
+	}
+	if a.stdinIsData() {
+		t, err := a.controllingTerminal()
+		if err != nil {
+			return -1, err
+		}
+		return a.pickRawSome(t, header, options, disabled, defaultIdx)
 	}
 	return a.pickLineSome(header, promptText, options, disabled, defaultIdx)
 }

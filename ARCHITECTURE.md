@@ -70,7 +70,7 @@ flowchart LR
 1. `cmd/agent-lend/cmd_use.go` picks a lender, agent and lease. `borrow_proxy.go` runs the loan.
 2. `internal/borrower/local_proxy.go` listens on a random `127.0.0.1` port with a secret made for this run.
 3. `launch_agent.go` builds the agent's arguments and environment, and `terminal_wrapper.go` runs the real CLI. The borrower's own agent settings files are not changed. For a one-off prompt, `promptArgs` picks the CLI's non-interactive command and adds no permission flags.
-4. Each model request opens an API stream. `internal/lender/peer_connection.go` accepts it and `proxy.go` handles it.
+4. Each model request opens an API stream. `internal/borrower/lender_link.go` keeps the connection for it and dials again when it drops, one dial at a time, to the same pinned key and lease (`borrow_link.go`). A request waits for the connection only before any part of it is sent, and is never sent twice. `internal/lender/peer_connection.go` accepts it and `proxy.go` handles it.
 5. The lender checks the peer, lease, route, model and limits. The routes come from `internal/proxypolicy/spec.go`, so a borrower cannot choose another host. `request_limits.go` there covers the other models a request names and features billed outside the lender's Claude plan.
 6. `credentials.go` supplies the lender's login, and the lender forwards the request.
 7. While the response streams back, the lender removes its secrets, reads the usage and charges the lease.
@@ -176,7 +176,7 @@ If the data path is too long for a Unix socket, `control.sock` goes in the temp 
 |---|---|
 | Command names, help or exit codes | `cmd/agent-lend/app.go` |
 | `use`, `lend`, `stop` | `cmd/agent-lend/cmd_use.go` |
-| Menus | `cmd/agent-lend/picker.go`, `agent_menu.go`, `borrow_source.go` |
+| Menus | `cmd/agent-lend/picker.go`, `menu_terminal.go`, `agent_menu.go`, `borrow_source.go` |
 | JSON commands | `cmd/agent-lend/json_commands.go`, `json_proxy_serve.go` |
 | Pairing | `cmd/agent-lend/cmd_pair.go`, `internal/trust/pairing.go`, `internal/lender/peer_connection.go` |
 | Lease rules and approval | `internal/lender/lease_request.go` |
@@ -196,7 +196,7 @@ If the data path is too long for a Unix socket, `control.sock` goes in the temp 
 
 ## What must stay compatible
 
-**JSON commands.** T3 Code runs `agent-lend api ...` and reads the output. Do not rename or remove fields, commands, flags or event names. Output is JSON only on stdout, errors are `{"error": "..."}` with a non-zero exit code, and the commands never prompt. Some output reuses structs from `internal/config`, `internal/protocol`, `internal/borrower` and `internal/daemon`, so changing a JSON tag there can break it too.
+**JSON commands.** T3 Code runs `agent-lend api ...` and reads the output. Do not rename or remove fields, commands, flags or event names. Output is JSON only on stdout, errors are `{"error": "..."}` with a non-zero exit code, and the commands never prompt. While `proxy-serve` has no connection it reports `paused`, and `resumed` once it is back; `ended` means the lease can't be used again. Some output reuses structs from `internal/config`, `internal/protocol`, `internal/borrower` and `internal/daemon`, so changing a JSON tag there can break it too.
 
 **Messages between peers.** Two paired computers can run different versions.
 

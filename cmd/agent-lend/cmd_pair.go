@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -66,6 +67,8 @@ func cmdJoin(ctx context.Context, a *app, args []string) error {
 	var tokenArg string
 	switch {
 	case len(pos) == 0:
+		// An invite may also be piped in. It is not an answer to a menu.
+		a.stdin = bufio.NewReader(a.in)
 		answer, err := a.prompt("Paste the invite from the lender (the `agent-lend join alend1:...` command)", "")
 		if err != nil {
 			return err

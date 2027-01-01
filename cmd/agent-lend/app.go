@@ -44,6 +44,7 @@ type app struct {
 	streams
 	paths     func() (config.Paths, error)
 	terminal  func() borrower.Terminal
+	findCLI   func(agent string) (string, error)
 	dial      borrower.DialOptions
 	approver  platform.Approver
 	installer func() (*daemon.Installer, error)
@@ -52,6 +53,11 @@ type app struct {
 	// spawnDaemon starts a background daemon for `api service start`
 	// (default: a detached `agent-lend daemon` process).
 	spawnDaemon func(config.Paths) error
+
+	// openTTY opens the controlling terminal. Questions go there when stdin is
+	// a pipe or a file.
+	openTTY func() (*borrower.OSTerminal, error)
+	tty     *borrower.OSTerminal
 
 	stdin *bufio.Reader
 	ctx   context.Context
@@ -63,6 +69,8 @@ func newApp(s streams) *app {
 		paths:     config.ResolvePaths,
 		terminal:  func() borrower.Terminal { return borrower.StdTerminal() },
 		installer: daemon.NewInstaller,
+		findCLI:   borrower.FindAgentCLI,
+		openTTY:   openTTY,
 	}
 }
 
@@ -109,8 +117,19 @@ func commands() []command {
 }
 
 func run(args []string, s streams) int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	defer stop()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(signals)
+	go func() {
+		// The first signal decides. Later ones must not cut the cleanup short.
+		select {
+		case sig := <-signals:
+			cancel(&borrower.SignalError{Signal: sig})
+		case <-ctx.Done():
+		}
+	}()
 	return newApp(s).run(ctx, args)
 }
 
@@ -204,6 +223,10 @@ func (a *app) exitCode(ctx context.Context, err error) int {
 		fmt.Fprintf(a.err, "agent-lend: %s\n", sanitizeMenuText(err.Error()))
 		return exitUsage
 	case ctx.Err() != nil:
+		var se *borrower.SignalError
+		if errors.As(context.Cause(ctx), &se) {
+			return borrower.SignalExitCode(se.Signal)
+		}
 		return exitInterrupted
 	}
 	fmt.Fprintf(a.err, "agent-lend: %s\n", sanitizeMenuText(err.Error()))
@@ -298,17 +321,18 @@ func (a *app) resolvePaths() (config.Paths, error) {
 	return p, p.EnsureDirs()
 }
 
-// prompt asks a question on stdin, returning def for an empty answer.
+// prompt asks a question on the terminal, returning def for an empty answer.
 func (a *app) prompt(question, def string) (string, error) {
-	if a.stdin == nil {
-		a.stdin = bufio.NewReader(a.in)
+	answers, show, err := a.questions()
+	if err != nil {
+		return "", err
 	}
 	if def != "" {
-		fmt.Fprintf(a.err, "%s [%s]: ", question, def)
+		fmt.Fprintf(show, "%s [%s]: ", question, def)
 	} else {
-		fmt.Fprintf(a.err, "%s: ", question)
+		fmt.Fprintf(show, "%s: ", question)
 	}
-	line, err := a.stdin.ReadString('\n')
+	line, err := answers.ReadString('\n')
 	if err != nil && !errors.Is(err, io.EOF) {
 		return "", err
 	}

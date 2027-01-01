@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
 	"strconv"
 	"strings"
 
@@ -44,7 +43,7 @@ func (a *app) pickUSD(req *protocol.LeaseRequest) error {
 	if req.Budget != 0 {
 		return nil
 	}
-	if a.in == os.Stdin && !a.canUseRawPicker() {
+	if !a.canAsk() {
 		return errors.New(missingUSD)
 	}
 	options := []string{"$0.50", "$1.00", "$2.00", "$5.00", "$10.00", "Custom amount"}

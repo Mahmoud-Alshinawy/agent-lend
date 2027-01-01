@@ -56,7 +56,9 @@ type proxyRun struct {
 	agentArgs      []string
 	// prompt makes this a one-off run: nothing is asked on the terminal and the
 	// agent CLI answers it without its own UI.
-	prompt         string
+	prompt string
+	// asks is set when there is a terminal for choosing a lease or lender.
+	asks           bool
 	req            protocol.LeaseRequest
 	wantsFresh     bool
 	interactive    bool
@@ -74,6 +76,11 @@ func (r proxyRun) args(agent string) []string {
 		return promptArgs(agent, r.prompt)
 	}
 	return append([]string(nil), r.agentArgs...)
+}
+
+// passesText reports whether the agent CLI must be started without a .cmd file.
+func (r proxyRun) passesText() bool {
+	return r.prompt != "" || borrower.PassesText(r.agentArgs)
 }
 
 // promptArgs runs one prompt with an agent's own non-interactive command. The
@@ -105,8 +112,8 @@ func (a *app) useProxy(ctx context.Context, env sessionEnv, r proxyRun) error {
 		}
 	}
 	if r.agentSpecified {
-		if _, err := borrower.FindAgentCLI(r.agent); err != nil {
-			return a.notInstalled(r.agent)
+		if err := a.checkAgentCLI(r.agent, r); err != nil {
+			return err
 		}
 	}
 
@@ -136,7 +143,7 @@ func (a *app) useProxy(ctx context.Context, env sessionEnv, r proxyRun) error {
 	if conn == nil {
 		peer := env.peer
 		if peer.ID == "" {
-			peer, err = a.resolveOrPickLender(env.paths.PeersPath(), "", env.bcfg.DefaultPeer, r.prompt == "")
+			peer, err = a.resolveOrPickLender(env.paths.PeersPath(), "", env.bcfg.DefaultPeer, r.asks)
 			if err != nil {
 				return err
 			}
@@ -175,8 +182,8 @@ func (a *app) acquireProxyLease(ctx context.Context, env sessionEnv, peer config
 				return nil, none, protocol.LeaseStatus{}, fail(err)
 			}
 		}
-		if _, err := borrower.FindAgentCLI(agent); err != nil {
-			return nil, none, protocol.LeaseStatus{}, fail(a.notInstalled(agent))
+		if err := a.checkAgentCLI(agent, r); err != nil {
+			return nil, none, protocol.LeaseStatus{}, fail(err)
 		}
 	}
 	if agent == "agy" {
@@ -228,6 +235,19 @@ func (a *app) acquireProxyLease(ctx context.Context, env sessionEnv, peer config
 		return nil, none, protocol.LeaseStatus{}, fail(err)
 	}
 	return conn, lease, st, nil
+}
+
+// checkAgentCLI fails before the lender is asked if the agent CLI is missing or
+// can't be given this run's prompt.
+func (a *app) checkAgentCLI(agent string, r proxyRun) error {
+	path, err := a.findCLI(agent)
+	if err != nil {
+		return a.notInstalled(agent)
+	}
+	if r.passesText() {
+		_, err = borrower.WithoutShim(borrower.LaunchSpec{Path: path})
+	}
+	return err
 }
 
 func (a *app) notInstalled(agent string) error {
@@ -289,11 +309,16 @@ func (a *app) resumeProxyLease(ctx context.Context, env sessionEnv, r proxyRun) 
 		}
 		eligible = append(eligible, l)
 	}
-	chosen, err := a.chooseSession(env.paths.PeersPath(), peerID, eligible, r.prompt == "")
+	chosen, err := a.chooseSession(env.paths.PeersPath(), peerID, eligible, r.asks)
 	if err != nil || chosen == nil {
 		return nil, borrower.BorrowedLease{}, noStatus, err
 	}
 	l := *chosen
+	if !r.agentSpecified {
+		if err := a.checkAgentCLI(l.EffectiveAgent(), r); err != nil {
+			return nil, borrower.BorrowedLease{}, noStatus, err
+		}
+	}
 	peer, err := borrower.FindLenderByID(env.paths.PeersPath(), l.PeerID)
 	if err != nil {
 		return nil, borrower.BorrowedLease{}, noStatus, err
@@ -386,7 +411,12 @@ func (a *app) runProxy(ctx context.Context, conn *borrower.Conn, env sessionEnv,
 	if err != nil {
 		return err
 	}
-	px, err := borrower.StartLocalProxy(borrower.LocalProxyOptions{Conn: conn, LeaseID: lease.LeaseID, Agent: launchAgent, Wire: wire, Board: board})
+	link, err := a.linkLender(conn, env, lease)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = link.Close() }()
+	px, err := borrower.StartLocalProxy(borrower.LocalProxyOptions{Link: link, LeaseID: lease.LeaseID, Agent: launchAgent, Wire: wire, Board: board})
 	if err != nil {
 		return err
 	}
@@ -394,7 +424,7 @@ func (a *app) runProxy(ctx context.Context, conn *borrower.Conn, env sessionEnv,
 
 	evCtx, stopEvents := context.WithCancel(ctx)
 	defer stopEvents()
-	go followLeaseEvents(evCtx, conn, lease.LeaseID, board)
+	go followLeaseEvents(evCtx, link, lease.LeaseID, board)
 
 	self, _ := os.Executable()
 	cwd := env.project
@@ -465,7 +495,7 @@ func (a *app) runProxy(ctx context.Context, conn *borrower.Conn, env sessionEnv,
 	if spec.Wire != wire {
 		return errProxyBilling
 	}
-	if r.prompt != "" {
+	if r.passesText() {
 		if spec, err = borrower.WithoutShim(spec); err != nil {
 			return err
 		}
@@ -518,7 +548,7 @@ func (a *app) runProxy(ctx context.Context, conn *borrower.Conn, env sessionEnv,
 	})
 	stopEvents()
 	stats := px.Stats()
-	a.printProxySummary(ctx, conn, lease, board, stats)
+	a.printProxySummary(ctx, link.Conn(), lease, board, stats)
 	finalStatus := board.Get()
 	if finalStatus.Balance.Version != 0 {
 		_ = env.book.SetBalance(lease.LeaseID, finalStatus.Balance)
@@ -574,35 +604,42 @@ func (a *app) runProxy(ctx context.Context, conn *borrower.Conn, env sessionEnv,
 }
 
 // followLeaseEvents folds the lender's lease messages into the board.
-func followLeaseEvents(ctx context.Context, conn *borrower.Conn, leaseID string, board *borrower.StatusBoard) {
+func followLeaseEvents(ctx context.Context, link *borrower.LenderLink, leaseID string, board *borrower.StatusBoard) {
 	for {
+		var up borrower.LinkUpdate
 		select {
 		case <-ctx.Done():
 			return
-		case <-conn.Done():
-			board.ApplyRevoke("lost the connection to the lender")
-			return
-		case env, ok := <-conn.Events():
-			if !ok {
-				board.ApplyRevoke("lost the connection to the lender")
-				return
+		case up = <-link.Updates():
+		}
+		switch up.State {
+		case borrower.LinkLost:
+			board.ApplyConnection(false)
+			continue
+		case borrower.LinkRestored:
+			board.ApplyConnection(true)
+			board.ApplyLeaseStatus(up.Status)
+			continue
+		case borrower.LinkOver:
+			board.ApplyRevoke(up.Reason)
+			continue
+		}
+		env := up.Event
+		switch env.Type {
+		case protocol.MsgLeaseUsage, protocol.MsgLeaseStatus:
+			var st protocol.LeaseStatus
+			if json.Unmarshal(env.Payload, &st) == nil && st.LeaseID == leaseID {
+				board.ApplyLeaseStatus(st)
 			}
-			switch env.Type {
-			case protocol.MsgLeaseUsage, protocol.MsgLeaseStatus:
-				var st protocol.LeaseStatus
-				if json.Unmarshal(env.Payload, &st) == nil && st.LeaseID == leaseID {
-					board.ApplyLeaseStatus(st)
-				}
-			case protocol.MsgLeasePause:
-				var p protocol.LeasePause
-				if json.Unmarshal(env.Payload, &p) == nil && p.LeaseID == leaseID {
-					board.ApplyPause(p)
-				}
-			case protocol.MsgLeaseRevoke:
-				var rv protocol.LeaseRevoke
-				if json.Unmarshal(env.Payload, &rv) == nil && rv.LeaseID == leaseID {
-					board.ApplyRevoke(rv.Reason)
-				}
+		case protocol.MsgLeasePause:
+			var p protocol.LeasePause
+			if json.Unmarshal(env.Payload, &p) == nil && p.LeaseID == leaseID {
+				board.ApplyPause(p)
+			}
+		case protocol.MsgLeaseRevoke:
+			var rv protocol.LeaseRevoke
+			if json.Unmarshal(env.Payload, &rv) == nil && rv.LeaseID == leaseID {
+				board.ApplyRevoke(rv.Reason)
 			}
 		}
 	}
@@ -645,7 +682,12 @@ func (a *app) printProxySummary(ctx context.Context, conn *borrower.Conn, lease 
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 	fresh := false
-	if st, err := conn.LeaseStatus(sctx, lease.LeaseID); err == nil {
+	var st protocol.LeaseStatus
+	err := borrower.ErrClosed
+	if conn != nil {
+		st, err = conn.LeaseStatus(sctx, lease.LeaseID)
+	}
+	if err == nil {
 		switch st.State {
 		case protocol.LeaseActive, protocol.LeasePaused, protocol.LeaseExpired, protocol.LeaseReleased, protocol.LeaseRevoked:
 			fresh = true
@@ -655,7 +697,9 @@ func (a *app) printProxySummary(ctx context.Context, conn *borrower.Conn, lease 
 		}
 		board.ApplyLeaseStatus(st)
 	}
-	a.writeProxySummary(lease, board.Get(), s, fresh, time.Now())
+	final := board.Get()
+	final.Reconnecting = false // nothing reconnects any more
+	a.writeProxySummary(lease, final, s, fresh, time.Now())
 }
 
 func (a *app) writeProxySummary(lease borrower.BorrowedLease, st borrower.ProxyStatus, s borrower.ProxyStats, fresh bool, now time.Time) {

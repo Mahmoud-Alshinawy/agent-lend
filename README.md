@@ -231,6 +231,14 @@ agent-lend use claude "explain what this project does"
 
 This runs your own CLI’s non-interactive command: `claude --print`, `codex exec`, `opencode run` or `agy --print`. Your CLI’s permission settings still apply, so it may refuse actions it would normally ask about. Codex also refuses to run outside a Git repository. To add the CLI’s own flags, pass them after `--` instead of a prompt, for example `agent-lend use codex -- exec --skip-git-repo-check "explain this folder"`.
 
+Piped input goes to your CLI. Any menus open on your terminal. Without a terminal, such as in a scheduled job, a new lease uses the lender’s default length and no cap of its own, so set the limits yourself:
+
+```sh
+cat error.log | agent-lend use claude --hours 1 --5h 5 -- -p "explain this error"
+```
+
+Ctrl+C lets your CLI finish for up to five seconds. Agent-lend then exits with code 130, or 143 if it was asked to terminate.
+
 ### Continue a conversation
 
 Run `agent-lend history` on the borrower. Check the project and title, then press **Enter**. Continuing a conversation can send earlier messages through the lender.
@@ -297,7 +305,9 @@ Agent-lend pauses new requests when it detects that a limit has been reached. Us
 <details>
 <summary>What happens if the lender goes offline?</summary>
 
-Requests stop until the lender reconnects. Check the last result before retrying because an interrupted request may already have incurred charges. Run `agent-lend status` to check the lease or `agent-lend history` to find the conversation.
+Your session stays open and shows **RECONNECTING**. Agent-lend keeps trying the lender’s addresses, also after your own computer slept or changed networks, and continues on the same lease once it gets through. New requests wait up to 20 seconds, then fail with a message. If the lease ended or the lender removed your device in the meantime, the message says so.
+
+A request that was already on its way is not sent again, because it may have been processed. Check the last result before retrying because an interrupted request may already have incurred charges. Run `agent-lend status` to check the lease or `agent-lend history` to find the conversation.
 
 </details>
 
@@ -369,6 +379,7 @@ Yes. In `agent-lend watch`, select the lease and press **r**. This stops new req
 | “The lender just declined a request from you” | After a decline, new requests from that borrower are refused for 30 seconds. |
 | “Too many requests waiting” | A borrower can have two requests waiting for an answer, and a lender six in all. Answer or cancel the open ones first. |
 | “Too many connections from this device” | One borrower can hold 32 connections. Close some agents and try again. |
+| “Can’t pass a prompt safely through …” | On Windows, prompts skip the `.cmd` files of npm, pnpm and Yarn 1. This one has another format. Start the agent without a prompt, or install its CLI with one of these tools. |
 | No approval dialog | Check that the lender is signed in to a desktop session and notifications are available. |
 | Can’t install a service from a temporary path | Run `npm install -g agent-lend`, then `agent-lend init`. |
 

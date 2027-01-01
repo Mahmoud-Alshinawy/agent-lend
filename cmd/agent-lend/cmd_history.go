@@ -277,7 +277,7 @@ func (a *app) resolveHistoryWorkDir(saved string) (string, error) {
 	if saved == "" {
 		return cwd, nil
 	}
-	if !a.canUseRawPicker() {
+	if !a.canPick() {
 		return "", fmt.Errorf("saved working directory %q no longer exists", sanitizeMenuText(saved))
 	}
 	idx, err := a.pick(
@@ -340,7 +340,8 @@ func (a *app) continueHistoryProxy(ctx context.Context, env sessionEnv, entry bo
 		agent:          agent,
 		agentSpecified: true,
 		agentArgs:      resumeArgs,
-		interactive:    true,
+		asks:           a.canAsk(),
+		interactive:    a.canAsk(),
 		source:         source,
 		historyID:      entry.ID,
 		historySession: entry.AgentSessionID,

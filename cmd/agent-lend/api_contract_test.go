@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -389,7 +390,7 @@ type scriptedConn struct {
 	hangUp func()
 }
 
-func startScriptedLender(t *testing.T) *scriptedLender {
+func startScriptedLender(t *testing.T, serve ...func(stream net.Conn, hangUp func())) *scriptedLender {
 	t.Helper()
 	_, _, cert, err := trust.GenerateSelfSignedCert("lender", time.Hour)
 	if err != nil {
@@ -423,6 +424,17 @@ func startScriptedLender(t *testing.T) *scriptedLender {
 					return
 				}
 				codec := protocol.NewControlCodec(stream)
+				if len(serve) > 0 {
+					go func() {
+						for {
+							data, _, err := protocol.AcceptTypedStream(mux)
+							if err != nil {
+								return
+							}
+							go serve[0](data, func() { _ = mux.Close() })
+						}
+					}()
+				}
 				for {
 					env, err := codec.ReadEnvelope()
 					if err != nil {
@@ -498,12 +510,11 @@ func TestAPIContract_ProxyServe(t *testing.T) {
 	event(serve, `{"type":"usage","status":`+contractServeStatus+`}`)
 	event(serve, `{"type":"resumed"}`)
 	lender.hangUp()
-	event(serve, `{"type":"ended","reason":"lost the connection to the lender","resumable":true}`)
-	if c := serve.exit(); c != exitOK {
-		t.Errorf("exit %d after losing the lender", c)
-	}
-
-	serve, _ = open()
+	// A dropped connection is a pause until the same lease is reached again.
+	event(serve, `{"type":"paused","reason":"lost the connection to the lender; reconnecting"}`)
+	event(serve, `{"type":"usage","status":`+contractServeStatus+`}`)
+	event(serve, `{"type":"resumed"}`)
+	<-l.conns
 	serve.send(`stop`)
 	event(serve, `{"type":"error","error":"stdin commands must be JSON objects"}`)
 	serve.send(`{"cmd":"dance"}`)

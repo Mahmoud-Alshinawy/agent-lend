@@ -185,14 +185,21 @@ func cmdUse(ctx context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
+	// Piped input is for the agent CLI. Without a terminal to ask on, the run
+	// is set up like a one-off prompt.
+	ask := !hasPrompt && a.canAsk()
+	if !ask && !hasPrompt && !hasLimit && !usesUSD {
+		fmt.Fprintln(a.err, "No terminal to ask on. A new lease uses the lender's default length and no cap of its own. Set them with --hours, --5h, --weekly or --tokens.")
+	}
 	return a.useProxy(ctx, env, proxyRun{
 		agent:          agentName,
 		agentSpecified: agentSpecified,
 		agentArgs:      agentArgs,
 		prompt:         *prompt,
 		wantsFresh:     wantsFresh,
-		interactive:    !hasPrompt && (!hasLimit || usesUSD),
-		pickSource:     !hasPrompt && source == "" && !explicit["provider"] && !explicit["allow-rollover"] && !*continueLast && !hasLimit && a.canUseRawPicker(),
+		asks:           ask,
+		interactive:    ask && (!hasLimit || usesUSD),
+		pickSource:     ask && source == "" && !explicit["provider"] && !explicit["allow-rollover"] && !*continueLast && !hasLimit && a.canPick(),
 		source:         source,
 		bar:            *bar,
 		noBar:          *noBar,

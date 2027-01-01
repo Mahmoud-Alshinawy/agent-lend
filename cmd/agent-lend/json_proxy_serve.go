@@ -56,9 +56,6 @@ type apiPauseEvent struct {
 type apiEndedEvent struct {
 	Type   string `json:"type"`
 	Reason string `json:"reason"`
-	// Resumable means the lease may still be active on the lender (the
-	// connection dropped); `--resume <lease>` picks it up again.
-	Resumable bool `json:"resumable,omitempty"`
 }
 
 // apiProxyServe borrows (or resumes) a proxy-mode lease and serves its
@@ -231,6 +228,47 @@ func (a *app) resumeServedLease(ctx context.Context, env sessionEnv, leaseID, pe
 	return conn, l, st, nil
 }
 
+// reconnectingReason is the pause reason while the connection is down.
+const reconnectingReason = "lost the connection to the lender; reconnecting"
+
+// releaseWait bounds a release, and offlineWait how much of it is spent
+// waiting for a lender that is not connected.
+const (
+	releaseWait = 15 * time.Second
+	offlineWait = 5 * time.Second
+)
+
+var errLenderGone = errors.New("the lender does not answer")
+
+// releaseOverLink ends the lease on the lender. It asks again when the
+// connection drops first, which is safe: a lease ends only once.
+func releaseOverLink(parent context.Context, link *borrower.LenderLink, leaseID, reason string) error {
+	ctx, cancel := context.WithTimeout(parent, releaseWait)
+	defer cancel()
+	for {
+		wctx, stop := context.WithTimeout(ctx, offlineWait)
+		conn, err := link.Wait(wctx)
+		stop()
+		var over *borrower.LeaseOverError
+		if errors.As(err, &over) {
+			return nil
+		}
+		if err == nil {
+			err = conn.ReleaseLease(ctx, leaseID, reason)
+			if err == nil || ctx.Err() == nil && link.Conn() == conn {
+				return err
+			}
+			if ctx.Err() == nil {
+				continue
+			}
+		}
+		if parent.Err() != nil {
+			return parent.Err()
+		}
+		return errLenderGone
+	}
+}
+
 // serveProxyLease runs the loopback proxy for a driver and streams lease
 // events until the lease ends, a stdin command stops it, stdin closes or
 // ctx is cancelled (SIGTERM).
@@ -255,7 +293,12 @@ func (a *app) serveProxyLease(ctx context.Context, conn *borrower.Conn, env sess
 	if err != nil {
 		return err
 	}
-	px, err := borrower.StartLocalProxy(borrower.LocalProxyOptions{Conn: conn, LeaseID: lease.LeaseID, Agent: launchAgent, Wire: wire, Board: board})
+	link, err := a.linkLender(conn, env, lease)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = link.Close() }()
+	px, err := borrower.StartLocalProxy(borrower.LocalProxyOptions{Link: link, LeaseID: lease.LeaseID, Agent: launchAgent, Wire: wire, Board: board})
 	if err != nil {
 		return err
 	}
@@ -317,9 +360,6 @@ func (a *app) serveProxyLease(ctx context.Context, conn *borrower.Conn, env sess
 			return nil
 		case <-expiry:
 			return ended("lease expired", true)
-		case <-conn.Done():
-			out.emit(apiEndedEvent{Type: evEnded, Reason: "lost the connection to the lender", Resumable: true})
-			return nil
 		case c, ok := <-cmds:
 			if !ok {
 				// stdin closed: same as stop.
@@ -337,11 +377,9 @@ func (a *app) serveProxyLease(ctx context.Context, conn *borrower.Conn, env sess
 				if reason == "" {
 					reason = "released by borrower"
 				}
-				rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-				err := conn.ReleaseLease(rctx, lease.LeaseID, reason)
-				cancel()
+				err := releaseOverLink(ctx, link, lease.LeaseID, reason)
 				if err != nil {
-					if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, borrower.ErrClosed) {
+					if errors.Is(err, errLenderGone) {
 						// The lender stopped answering: forget the lease here
 						// anyway. Its side ends when the lease expires.
 						return ended(reason+" (lender offline)", true)
@@ -353,11 +391,31 @@ func (a *app) serveProxyLease(ctx context.Context, conn *borrower.Conn, env sess
 			default:
 				out.emit(map[string]string{"type": evError, "error": fmt.Sprintf("unknown command %q", c.Cmd)})
 			}
-		case ev, ok := <-conn.Events():
-			if !ok {
-				out.emit(apiEndedEvent{Type: evEnded, Reason: "lost the connection to the lender", Resumable: true})
-				return nil
+		case up := <-link.Updates():
+			switch up.State {
+			case borrower.LinkLost:
+				// Nothing can be sent now, which drivers know as a pause.
+				board.ApplyConnection(false)
+				paused = true
+				out.emit(apiPauseEvent{Type: evPaused, Reason: reconnectingReason})
+				continue
+			case borrower.LinkRestored:
+				board.ApplyConnection(true)
+				s := up.Status
+				board.ApplyLeaseStatus(s)
+				out.emit(apiStatusEvent{Type: evUsage, Status: s})
+				if s.State == protocol.LeasePaused {
+					out.emit(apiPauseEvent{Type: evPaused, Reason: s.Reason, ResetsAt: s.ResetsAt})
+				} else {
+					paused = false
+					out.emit(map[string]string{"type": evResumed})
+				}
+				continue
+			case borrower.LinkOver:
+				board.ApplyRevoke(up.Reason)
+				return ended(up.Reason, true)
 			}
+			ev := up.Event
 			switch ev.Type {
 			case protocol.MsgLeaseUsage, protocol.MsgLeaseStatus:
 				var s protocol.LeaseStatus
@@ -366,9 +424,10 @@ func (a *app) serveProxyLease(ctx context.Context, conn *borrower.Conn, env sess
 				}
 				board.ApplyLeaseStatus(s)
 				out.emit(apiStatusEvent{Type: evUsage, Status: s})
-				switch s.State {
-				case protocol.LeaseRevoked, protocol.LeaseExpired, protocol.LeaseReleased:
+				if borrower.LeaseEnded(s.State) {
 					return ended(firstNonEmpty(s.Reason, "lease "+string(s.State)), true)
+				}
+				switch s.State {
 				case protocol.LeasePaused:
 					if !paused {
 						paused = true
