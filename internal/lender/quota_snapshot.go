@@ -31,6 +31,13 @@ type accountWindow struct {
 	// asOf is when the request that brought the last reading was sent. Usage
 	// from before it is included. ObservedAt can be a whole reply later.
 	asOf time.Time
+	// unclaimed is a rise seen by probes that the borrowed tokens did not
+	// explain. Like a rise without a probe in between, the next borrowed
+	// generation is charged for it, if it starts soon enough after
+	// unclaimedSince, the reading before the rise.
+	// unclaimedReady is the part that was there when a generation last ended.
+	unclaimed, unclaimedReady   float64
+	unclaimedSince, unclaimedAt time.Time
 }
 
 type windowSnapshot struct {
@@ -159,7 +166,7 @@ func (q *QuotaEngine) reconcileLease(rec *LeaseRecord, stored rateSnapshotDoc, n
 	week, five := &ws.sevenDay, &ws.fiveHour
 	if !week.ObservedAt.IsZero() && (rec.LastResetsAt.IsZero() || rec.LastResetsAt.After(now)) {
 		if week.rolledSince(stored.SevenDay, 7*24*time.Hour) {
-			rec.PendingWeeklyCost, rec.PendingWeeklyRequests = 0, 0
+			rec.PendingWeeklyCost, rec.PendingWeeklyRequests, rec.OwedWeeklyPct = 0, 0, 0
 			if rec.StopAtWeeklyReset {
 				q.expireLeaseLocked(rec, now, "weekly quota reset reached")
 				return

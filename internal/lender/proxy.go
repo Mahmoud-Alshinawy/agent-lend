@@ -706,7 +706,7 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID string
 		if limited {
 			p.d.quota.unconfirmedTokenRequest(leaseID)
 		}
-		p.account(leaseID, up, resp, nil, startedAt, receivedAt, false)
+		p.account(leaseID, up, resp, nil, startedAt, receivedAt, false, 0)
 		p.pushUsage(leaseID)
 		refuse(refusal{status: http.StatusTooManyRequests, kind: proxypolicy.RefusalCredits, message: creditsRefusal(up.Agent)})
 		return
@@ -729,7 +729,7 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID string
 			p.pushUsage(leaseID)
 		}
 	}
-	p.account(leaseID, up, resp, scan, startedAt, receivedAt, generation && resp.StatusCode >= 200 && resp.StatusCode < 300)
+	p.account(leaseID, up, resp, scan, startedAt, receivedAt, generation && resp.StatusCode >= 200 && resp.StatusCode < 300, plan.measured(up.Agent, scan))
 }
 
 // requestLimits is what a lease may ask for beyond its main model. Codex's
@@ -915,7 +915,7 @@ func (w *deadlineWriter) Write(b []byte) (int, error) {
 }
 
 // account feeds the response into the quota engine and pushes lease.usage.
-func (p *apiProxy) account(leaseID string, up proxypolicy.Upstream, resp *http.Response, scan *proxypolicy.UsageScanner, startedAt, receivedAt time.Time, generation bool) {
+func (p *apiProxy) account(leaseID string, up proxypolicy.Upstream, resp *http.Response, scan *proxypolicy.UsageScanner, startedAt, receivedAt time.Time, generation bool, pct float64) {
 	var win proxypolicy.Windows
 	switch up.Wire {
 	case proxypolicy.WireAnthropic:
@@ -937,7 +937,7 @@ func (p *apiProxy) account(leaseID string, up proxypolicy.Upstream, resp *http.R
 		return
 	}
 	u := subscriptionResponseUsage(scan, generation)
-	u.windows, u.startedAt = win, startedAt
+	u.windows, u.startedAt, u.pct = win, startedAt, pct
 	if _, err := p.d.quota.ingestProxy(leaseID, u); err != nil && !errors.Is(err, ErrLeaseNotFound) {
 		if generation {
 			p.d.quota.unconfirmedTokenRequest(leaseID)

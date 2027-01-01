@@ -49,6 +49,9 @@ const (
 	// have not been measured.
 	planClaudeTokens = 8_000_000
 	planCodexTokens  = 2_000_000
+	// planClaudeMeasured is that measurement: what borrowers are charged by,
+	// where planClaudeTokens is what they are stopped by.
+	planClaudeMeasured = 17_000_000
 	// A five-hour window is taken as a fifth of the weekly limit, and as two
 	// fifths of a model's own weekly limit.
 	planWeeklyShare = 1.0 / 5
@@ -180,6 +183,22 @@ func (r planRequest) used(status int, scan *proxypolicy.UsageScanner) float64 {
 	if status >= 300 || !scan.CompleteUsage() {
 		return r.need
 	}
+	return r.reported(scan)
+}
+
+// measured estimates what a generation used for charging it to its lease, or 0
+// if the reply did not say.
+func (r planRequest) measured(agent string, scan *proxypolicy.UsageScanner) float64 {
+	switch {
+	case !scan.CompleteUsage():
+		return 0
+	case agent == "claude":
+		return r.reported(scan) * planClaudeTokens / planClaudeMeasured
+	}
+	return r.reported(scan)
+}
+
+func (r planRequest) reported(scan *proxypolicy.UsageScanner) float64 {
 	fresh := scan.InputTokens - scan.CachedInputTokens - scan.CacheWriteTokens
 	return r.weight * (float64(fresh) + float64(scan.CachedInputTokens)*0.1 + float64(scan.CacheWriteTokens)*2 + float64(scan.OutputTokens)*5)
 }

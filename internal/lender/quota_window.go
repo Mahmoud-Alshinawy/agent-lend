@@ -60,6 +60,86 @@ func (r *LeaseRecord) expireActivity(now time.Time) {
 	}
 }
 
+// addOwed notes what a generation should have used. Providers may show its use
+// in its own reply, in a later one, or partly in each.
+func (r *LeaseRecord) addOwed(pct float64, started, now time.Time) {
+	if pct <= 0 || r.IsTerminal() {
+		return
+	}
+	r.OwedFiveHourPct += pct
+	r.OwedWeeklyPct += pct * planWeeklyShare
+	r.MeasuredAt, r.lastStarted, r.lastPct = now, started, pct
+}
+
+func (r *LeaseRecord) owed(weekly bool) (*float64, float64) {
+	if weekly {
+		return &r.OwedWeeklyPct, planWeeklyShare
+	}
+	return &r.OwedFiveHourPct, 1
+}
+
+// measuredRecently reports whether the account's use since the last reading may
+// include borrowed generations whose tokens were, or will be, counted.
+func (e *QuotaEngine) measuredRecently(agent string, matches func(*LeaseRecord) bool, now time.Time) bool {
+	for _, h := range e.holds[agent] {
+		if h.endedAt.IsZero() {
+			return true
+		}
+	}
+	for _, l := range e.leases {
+		if matches(l) && !l.MeasuredAt.IsZero() && now.Sub(l.MeasuredAt) <= freshReadingAge {
+			return true
+		}
+	}
+	return false
+}
+
+// claimLocked divides a rise of the window. direct goes to the leases by their
+// pending activity; as the lender may have worked too, that takes a borrowed
+// reading shortly after the last one. claim goes to them by what they owe, and
+// is never more than that.
+func (e *QuotaEngine) claimLocked(agent string, window *accountWindow, weekly, borrower bool, rise float64, baseline, started, now time.Time, matches func(*LeaseRecord) bool) (direct, claim, owedTotal float64) {
+	recent := func(since time.Time) bool { return !since.IsZero() && started.Sub(since) <= freshReadingAge }
+	if window.unclaimed > 0 && !recent(window.unclaimedSince) {
+		window.unclaimed, window.unclaimedReady = 0, 0
+	}
+	if borrower && recent(baseline) {
+		direct, rise = rise, 0
+		carried := 0.0
+		if !started.Before(window.unclaimedAt) {
+			carried = window.unclaimed
+		} else if !started.Before(window.unclaimedSince) {
+			carried = min(window.unclaimedReady, window.unclaimed)
+		}
+		direct += carried
+		window.unclaimed -= carried
+	}
+	for _, l := range e.leases {
+		if matches(l) {
+			owed, _ := l.owed(weekly)
+			owedTotal += max(0, *owed)
+		}
+	}
+	claim = min(owedTotal, rise+window.unclaimed)
+	if borrower {
+		// Movement while nothing was borrowed is not charged beyond that.
+		window.unclaimed = max(0, min(window.unclaimed, rise+window.unclaimed-claim))
+		window.unclaimedReady, window.unclaimedSince = window.unclaimed, now
+		return direct, claim, owedTotal
+	}
+	if rise > 0 && window.unclaimed == 0 {
+		window.unclaimedReady, window.unclaimedSince = 0, baseline
+	}
+	if rise > 0 {
+		window.unclaimedAt = now
+	}
+	window.unclaimed += rise - claim
+	if !e.measuredRecently(agent, matches, now) {
+		window.unclaimed = 0
+	}
+	return direct, claim, owedTotal
+}
+
 func validPct(p float64) bool { return p >= 0 && p <= 100 }
 
 func (e *QuotaEngine) accountLocked(agent string, windows proxypolicy.Windows, started, now time.Time, borrower bool) []QuotaTransition {
@@ -131,19 +211,17 @@ func (e *QuotaEngine) applyWindowLocked(agent string, ws *agentWindowState, w pr
 	}
 	// Never sum repeated rises after a decrease, including when a provider
 	// omitted the reset timestamp. A decrease alone does not prove a reset.
-	delta := 0.0
-	accountAdvance := window.known && w.UsedPct > window.UsedPct
+	rise := 0.0
+	fresh := !window.known || roll
+	baseline := window.ObservedAt
+	if baseline.IsZero() {
+		baseline = window.baselineSince
+	}
 	if !window.known || roll {
 		window.UsedPct = w.UsedPct
 		window.known = true
 	} else if w.UsedPct > window.UsedPct {
-		baseline := window.ObservedAt
-		if baseline.IsZero() {
-			baseline = window.baselineSince
-		}
-		if borrower && !baseline.IsZero() && started.Sub(baseline) <= freshReadingAge {
-			delta = w.UsedPct - window.UsedPct
-		}
+		rise = w.UsedPct - window.UsedPct
 		window.UsedPct = w.UsedPct
 	}
 	if w.UsedPct == window.UsedPct {
@@ -156,6 +234,12 @@ func (e *QuotaEngine) applyWindowLocked(agent string, ws *agentWindowState, w pr
 	var transitions []QuotaTransition
 	matches := func(l *LeaseRecord) bool {
 		return !l.IsTerminal() && l.Balance.Version == 0 && leaseAgent(l) == agent
+	}
+	var delta, claim, owedTotal float64
+	if fresh {
+		window.unclaimed = 0
+	} else {
+		delta, claim, owedTotal = e.claimLocked(agent, window, weekly, borrower, rise, baseline, started, now, matches)
 	}
 	// A validated reading restores the same account window.
 	// A weekly-only Codex plan need not supply 5h data unless a 5h cap
@@ -201,9 +285,18 @@ func (e *QuotaEngine) applyWindowLocked(agent string, ws *agentWindowState, w pr
 			l.MissingFiveHour = 0
 		}
 		l.expireActivity(now)
-		if roll || (accountAdvance && !borrower) {
-			// A lender-only observation advances the baseline independently.
-			// Do not carry its pending weights into the next borrower split.
+		if fresh {
+			// Only a generation of this window can still be owed in it.
+			owed, share := l.owed(weekly)
+			*owed = 0
+			if !l.lastStarted.Before(previous) {
+				*owed = l.lastPct * share
+			}
+		}
+		settled := l.MeasuredAt.IsZero() || !started.Before(l.MeasuredAt.Add(planSettle))
+		if roll || (rise > 0 && !borrower && window.unclaimed == 0 && settled) {
+			// This reading accounts for all of the lease's activity. Do not
+			// carry its pending weights into the next borrower split.
 			*pending(l) = 0
 			*requests(l) = 0
 		}
@@ -241,6 +334,21 @@ func (e *QuotaEngine) applyWindowLocked(agent string, ws *agentWindowState, w pr
 			share = delta * (float64(g.count) / float64(active)) * (*weight / g.total)
 			*weight = 0
 			l.UpdatedAt = now
+		}
+		if !l.MeasuredAt.IsZero() {
+			owed, _ := l.owed(weekly)
+			if claim > 0 && *owed > 0 {
+				share += claim * *owed / owedTotal
+				l.UpdatedAt = now
+			}
+			*owed -= share
+			// Forget what the provider did not show in time. Readings are
+			// whole percents, so up to one may still come.
+			if age := started.Sub(l.MeasuredAt); rise > 0 && age >= planSettle {
+				*owed = min(*owed, 0)
+			} else if age >= freshReadingAge {
+				*owed = min(*owed, 1)
+			}
 		}
 		if weekly {
 			l.UsedWeeklyPct += share

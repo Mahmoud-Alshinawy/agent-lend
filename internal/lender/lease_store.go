@@ -73,6 +73,13 @@ type LeaseRecord struct {
 	// Generations without complete token counts must not replace measured activity.
 	PendingWeeklyRequests   int64 `json:"pending_weekly_requests,omitempty"`
 	PendingFiveHourRequests int64 `json:"pending_five_hour_requests,omitempty"`
+	// What this lease's generations should have used by their token counts,
+	// minus what it was charged, in percent of each window. See claimLocked.
+	OwedWeeklyPct   float64   `json:"owed_weekly_pct,omitempty"`
+	OwedFiveHourPct float64   `json:"owed_five_hour_pct,omitempty"`
+	MeasuredAt      time.Time `json:"measured_at,omitzero"` // end of the last of them
+	lastStarted     time.Time // start of the last of them
+	lastPct         float64   // and its part of a five-hour window
 
 	// Missing required telemetry after a generation blocks further generation
 	// until another observation arrives, even if the borrower reconnects.

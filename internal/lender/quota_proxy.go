@@ -21,6 +21,8 @@ type proxyUsage struct {
 	usage               protocol.TokenUsage
 	// Per-response totals from the lender's scanner.
 	deltaInput, deltaOutput int64
+	// pct estimates what it used of a five-hour window, or 0 if unknown.
+	pct float64
 }
 
 // ingestProxy feeds one proxied response into the quota engine. Claude
@@ -75,6 +77,7 @@ func (e *QuotaEngine) ingestProxy(leaseID string, u proxyUsage) ([]QuotaTransiti
 			rec.addRequestActivity(now)
 		} else {
 			rec.addActivity(activityTokens, float64(u.deltaInput)+float64(u.deltaOutput), now)
+			rec.addOwed(u.pct, u.startedAt, now)
 		}
 	}
 	trs := e.accountLocked(leaseAgent(rec), u.windows, u.startedAt, now, u.generation || u.borrowerObservation)
