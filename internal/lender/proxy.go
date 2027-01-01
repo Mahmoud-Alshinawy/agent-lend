@@ -697,7 +697,7 @@ func (p *apiProxy) serveStream(peer config.Peer, stream net.Conn, leaseID string
 			if rt.Path != "/responses" {
 				err = errors.New("cannot bound this request on a token-limited lease. Start a fresh conversation without compaction")
 			} else {
-				body, err = limitTokenRequest(latest, body)
+				body, err = limitTokenRequest(latest, dropWebSearch(body))
 			}
 			if err == nil {
 				err = p.d.quota.beginTokenRequest(leaseID)

@@ -353,6 +353,27 @@ func TestTokenLeaseShapes(t *testing.T) {
 	}
 }
 
+// Codex offers the provider's web search by default. A token limit can't bound
+// it, so the request runs without it.
+func TestTokenLeaseDropsWebSearch(t *testing.T) {
+	t.Parallel()
+	h := newTokenHarness(t, 100_000)
+	up := &fakeUpstream{handle: func(*http.Request, []byte) *http.Response {
+		return respond(200, map[string]string{"Content-Type": "text/event-stream", "X-Codex-Primary-Window-Minutes": "10080", "X-Codex-Primary-Used-Percent": "10"}, strings.NewReader(tokenFinal))
+	}}
+	h.d.proxy.client.Transport = up
+	const body = `{"model":"gpt-5","tool_choice":"auto","input":"hi","tools":[{"type":"function","name":"f"},{"type":"tool_search","execution":"client"},{"type":"web_search","external_web_access":false}]}`
+	resp, out := h.do("POST", "/responses", nil, body)
+	waitTokenIdle(t, h)
+	if resp.StatusCode != 200 || strings.Contains(string(up.last().body), "web_search") || !strings.Contains(string(up.last().body), `"tool_search"`) {
+		t.Fatalf("%d %s", resp.StatusCode, out)
+	}
+	// One that must run can't be left out.
+	if resp, _ := h.do("POST", "/responses", nil, strings.Replace(body, `"auto"`, `{"type":"web_search"}`, 1)); resp.StatusCode != 403 {
+		t.Errorf("required search: %d", resp.StatusCode)
+	}
+}
+
 func TestLimitTokenRequestCodex0177Payload(t *testing.T) {
 	t.Parallel()
 	codexBody := `{"model":"gpt-5","stream":true,"store":false,"parallel_tool_calls":true,"tool_choice":"auto","prompt_cache_key":"k","reasoning":{"effort":"medium","summary":"auto"},"text":{"verbosity":"low"},"include":["reasoning.encrypted_content"],"client_metadata":{"ide":"cli"},"input":[` +
@@ -360,6 +381,9 @@ func TestLimitTokenRequestCodex0177Payload(t *testing.T) {
 		`{"type":"message","role":"user","content":[{"type":"input_text","text":"say ok"}]},` +
 		`{"type":"reasoning","summary":[{"type":"summary_text","text":"thinking"}]},` +
 		`{"type":"custom_tool_call","name":"apply_patch","input":"*** Begin Patch\n*** End Patch"},` +
+		`{"type":"reasoning","id":"rs_1","summary":[],"content":null,"encrypted_content":"gAAAAABfake"},` +
+		`{"type":"tool_search_call","call_id":"c","execution":"client","arguments":{"query":"x"}},` +
+		`{"type":"tool_search_output","call_id":"c","execution":"client","tools":[{"type":"function","name":"found"}]},` +
 		`{"type":"custom_tool_call_output","output":"ok"}` +
 		`]}`
 	got, err := limitTokenRequest(LeaseRecord{MaxTokens: int64(len(codexBody)) + 200}, []byte(codexBody))
@@ -380,7 +404,9 @@ func TestLimitTokenRequestCodex0177Payload(t *testing.T) {
 		{"hosted web_search inside additional_tools", `{"input":[{"type":"additional_tools","tools":[{"type":"web_search"}]}]}`},
 		{"hosted mcp inside namespace", `{"input":[{"type":"additional_tools","tools":[{"type":"namespace","name":"ns","tools":[{"type":"mcp"}]}]}]}`},
 		{"deeply nested namespace", `{"input":[{"type":"additional_tools","tools":[{"type":"namespace","tools":[{"type":"namespace","tools":[{"type":"namespace","tools":[{"type":"function"}]}]}]}]}]}`},
-		{"reasoning with encrypted_content", `{"input":[{"type":"reasoning","encrypted_content":"gAAAAAB..."}]}`},
+		{"reasoning with unreadable encrypted_content", `{"input":[{"type":"reasoning","encrypted_content":{"file_id":"x"}}]}`},
+		{"hosted tool search", `{"input":"hi","tools":[{"type":"tool_search"}]}`},
+		{"hosted tool found by a search", `{"input":[{"type":"tool_search_output","tools":[{"type":"mcp"}]}]}`},
 		{"custom_tool_call with non-text", `{"input":[{"type":"custom_tool_call","input":[{"type":"input_image","image_url":"https://x"}]}]}`},
 	}
 	for _, tc := range rejected {

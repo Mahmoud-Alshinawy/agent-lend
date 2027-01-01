@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/agent-lend/agent-lend/internal/protocol"
 	"github.com/agent-lend/agent-lend/internal/proxypolicy"
@@ -143,6 +144,36 @@ func boundedTextRequest(req map[string]json.RawMessage) bool {
 	return req["input"] != nil
 }
 
+// dropWebSearch removes the provider's web search from a request that may do
+// without it. What a search reads can't be bounded, and Codex offers it with
+// every request.
+func dropWebSearch(body []byte) []byte {
+	req, err := proxypolicy.ParseBody(body)
+	var tools []json.RawMessage
+	if err != nil || json.Unmarshal(req["tools"], &tools) != nil {
+		return body
+	}
+	if choice := string(req["tool_choice"]); choice != "" && choice != `"auto"` && choice != `"none"` {
+		return body
+	}
+	kept := make([]json.RawMessage, 0, len(tools))
+	for _, tool := range tools {
+		var t struct{ Type string }
+		if json.Unmarshal(tool, &t) != nil || !strings.HasPrefix(t.Type, "web_search") {
+			kept = append(kept, tool)
+		}
+	}
+	if len(kept) == len(tools) {
+		return body
+	}
+	req["tools"], _ = json.Marshal(kept)
+	out, err := json.Marshal(req)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
 // localTokenTools validates that raw is a JSON array of local client-executed
 // tool schemas (function, custom, or namespace grouping them) so no hosted
 // server-side tool can trigger unbounded expansion on a token-limited lease.
@@ -173,6 +204,8 @@ func isLocalTokenTool(raw json.RawMessage, depth int) bool {
 	switch string(m["type"]) {
 	case `"function"`, `"custom"`:
 		return true
+	case `"tool_search"`:
+		return string(m["execution"]) == `"client"`
 	case `"namespace"`:
 		return localTokenTools(m["tools"], depth+1)
 	default:
@@ -240,6 +273,11 @@ func inlineTokenInput(raw json.RawMessage) bool {
 			if !inlineTextContent(m["output"], false) {
 				return false
 			}
+		case `"tool_search_call"`: // its arguments are in the request
+		case `"tool_search_output"`:
+			if !localTokenTools(m["tools"], 0) {
+				return false
+			}
 		case `"additional_tools"`:
 			if !localTokenTools(m["tools"], 0) {
 				return false
@@ -250,7 +288,9 @@ func inlineTokenInput(raw json.RawMessage) bool {
 				}
 			}
 		case `"reasoning"`:
-			if enc, ok := m["encrypted_content"]; ok && len(enc) > 0 && string(enc) != "null" {
+			// The model reads earlier reasoning again. Encrypted, it is longer
+			// than the text, so its bytes bound it like other text.
+			if enc, ok := m["encrypted_content"]; ok && len(enc) > 0 && string(enc) != "null" && enc[0] != '"' {
 				return false
 			}
 			if sum, ok := m["summary"]; ok && len(sum) > 0 && string(sum) != "null" {
