@@ -144,11 +144,7 @@ func (a *app) joinLender(ctx context.Context, ep borrower.Endpoints, code, alias
 		myName = reverse.Name
 	}
 	opts := a.dialOptions(bcfg)
-	// Showing a certificate lets the lender recognise this machine when it pairs
-	// again. Pairing works without one, so a broken key file is left to doctor.
-	if cert, _, err := trust.LoadOrGenerateCert(paths.CertPath(), paths.KeyPath(), myName); err == nil {
-		opts.Identity = &cert
-	}
+	borrower.ShowKey(ctx, paths.PeersPath(), ep, opts)
 	peer, reverseErr, err = borrower.JoinMutual(ctx, ep, code, myName, alias, reverse, opts)
 	if err != nil {
 		if reason, ok := strings.CutPrefix(err.Error(), "pairing rejected: "); ok {

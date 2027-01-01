@@ -747,7 +747,7 @@ func apiInit(a *app, args []string) error {
 	if err := config.SaveBorrowerConfig(paths.BorrowerConfigPath(), bcfg); err != nil {
 		return err
 	}
-	if _, _, err := trust.LoadOrGenerateCert(paths.CertPath(), paths.KeyPath(), display); err != nil {
+	if _, _, err := borrower.Identity(paths, display); err != nil {
 		return fmt.Errorf("create lender certificate: %w", err)
 	}
 	return writeJSON(a.out, map[string]any{"initialized": true, "lender_config": lcfg, "borrower_config": bcfg})

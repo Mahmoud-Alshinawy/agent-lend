@@ -256,7 +256,9 @@ func (d *Server) pairBack(inv protocol.ReverseInvite, friendID string) error {
 	// A fresh pairing always replaces that machine's record: the friend may
 	// have removed this machine since, which would leave a dead token.
 	ep := borrower.Endpoints{LAN: inv.LAN, Tailscale: inv.Tailscale, SPKIPin: pin}
-	lenderPeer, err := borrower.Join(ctx, ep, inv.Code, d.cfg.DisplayName, inv.Name, borrower.DialOptions{Identity: d.identity()})
+	opts := borrower.DialOptions{Identity: d.identity()}
+	borrower.ShowKey(ctx, d.paths.PeersPath(), ep, opts)
+	lenderPeer, err := borrower.Join(ctx, ep, inv.Code, d.cfg.DisplayName, inv.Name, opts)
 	if err != nil {
 		d.logf("pairing back with %q failed: %v", inv.Name, err)
 		if errors.Is(err, borrower.ErrLenderUnreachable) || errors.Is(err, context.DeadlineExceeded) {

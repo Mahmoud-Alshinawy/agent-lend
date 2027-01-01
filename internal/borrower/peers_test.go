@@ -81,6 +81,42 @@ func TestAddLender_NameBelongsToItsFirstKey(t *testing.T) {
 	}
 }
 
+// A friend paired by an older version has a borrower record without a key under
+// the same name. It must not push the friend's lender record off its name.
+func TestAddLender_OldRecordWithoutKeyDoesNotRenameFriend(t *testing.T) {
+	t.Parallel()
+	for name, add := range map[string]func(path string, p config.Peer) error{
+		"join":      SaveLender,
+		"pair back": func(path string, p config.Peer) error { return AddLenderFromFriend(path, p, "new") },
+	} {
+		path := filepath.Join(t.TempDir(), "peers.json")
+		if err := SaveLender(path, lenderPeer("p1", "bob")); err != nil {
+			t.Fatal(err)
+		}
+		if err := config.UpdatePeers(path, func(s *config.PeerStore) (bool, error) {
+			_ = s.Upsert(config.Peer{ID: "old", Name: "bob", Role: config.RoleBorrower, TokenHash: "h"})
+			return true, s.Upsert(config.Peer{ID: "new", Name: "bob (2)", Role: config.RoleBorrower, TokenHash: "h2"})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		again := lenderPeer("p1", "bob")
+		again.ID = "again"
+		if err := add(path, again); err != nil {
+			t.Fatal(err)
+		}
+		if p, err := FindLender(path, "bob", ""); err != nil || p.ID != "again" || p.Name != "bob" {
+			t.Errorf("%s: bob = %+v, %v", name, p, err)
+		}
+		// Another machine still gets its own name.
+		if err := add(path, lenderPeer("p2", "bob")); err != nil {
+			t.Fatal(err)
+		}
+		if p, err := FindLenderByID(path, "p2"); err != nil || p.Name == "bob" {
+			t.Errorf("%s: another machine = %+v, %v", name, p, err)
+		}
+	}
+}
+
 func TestFindLender(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

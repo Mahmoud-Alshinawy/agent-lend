@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/agent-lend/agent-lend/internal/adapters"
+	"github.com/agent-lend/agent-lend/internal/borrower"
 	"github.com/agent-lend/agent-lend/internal/config"
 	"github.com/agent-lend/agent-lend/internal/platform"
 	"github.com/agent-lend/agent-lend/internal/protocol"
@@ -177,7 +178,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	tlsCfg := opts.TLSConfig
 	var spkiPin string
 	if tlsCfg == nil {
-		cert, pin, err := trust.LoadOrGenerateCert(paths.CertPath(), paths.KeyPath(), cfg.DisplayName)
+		cert, pin, err := borrower.Identity(paths, cfg.DisplayName)
 		if err != nil {
 			return nil, fmt.Errorf("load or generate TLS cert: %w", err)
 		}
@@ -707,7 +708,8 @@ func (d *Server) verifyPeerToken(req protocol.AuthRequest) (config.Peer, bool) {
 // addPairedPeer saves a borrower that redeemed an invite. spki is a key it
 // proved to hold, never one it only claims: a borrower record with the same key
 // is updated in place, keeping its ID, name and auto-approve rule, and its old
-// token stops working. Any other machine gets its own record and a free name.
+// token stops working. A machine known only as a lender keeps that name. Any
+// other machine gets its own record and a free name.
 func (d *Server) addPairedPeer(name, spki string, endpoints protocol.EndpointInfo) (peer config.Peer, plaintextToken string, err error) {
 	token, hash, err := trust.GenerateToken()
 	if err != nil {
@@ -735,17 +737,20 @@ func (d *Server) addPairedPeer(name, spki string, endpoints protocol.EndpointInf
 	}
 
 	if err := d.upsertPeer(func(fresh *config.PeerStore) (config.Peer, bool) {
+		known := false
 		for _, old := range fresh.Peers {
 			if old.Revoked || !old.SameMachine(p) {
 				continue
 			}
-			p.Name = old.Name
+			known, p.Name = true, old.Name
 			if old.Role == config.RoleBorrower {
 				p.ID, p.AddedAt, p.LastSeenAt, p.AutoApprove = old.ID, old.AddedAt, old.LastSeenAt, old.AutoApprove
 				break
 			}
 		}
-		p.Name = fresh.DistinctName(p.Name, p.SameMachine)
+		if !known {
+			p.Name = fresh.DistinctName(p.Name, p.SameMachine)
+		}
 		return p, true
 	}); err != nil {
 		return config.Peer{}, "", err
@@ -764,7 +769,7 @@ func (d *Server) touchPeerLastSeen(peer config.Peer, spki string) {
 	if time.Since(peer.LastSeenAt).Abs() < lastSeenStep && (spki == "" || peer.SPKIPin != "") {
 		return
 	}
-	peerID := peer.ID
+	peerID, newKey := peer.ID, false
 	_ = d.upsertPeer(func(fresh *config.PeerStore) (config.Peer, bool) {
 		p, ok := fresh.GetByID(peerID)
 		if !ok || p.Revoked {
@@ -772,10 +777,15 @@ func (d *Server) touchPeerLastSeen(peer config.Peer, spki string) {
 		}
 		p.LastSeenAt = time.Now().UTC()
 		if p.SPKIPin == "" {
-			p.SPKIPin = spki
+			p.SPKIPin, newKey = spki, spki != ""
 		}
 		return p, true
 	})
+	if newKey {
+		// That machine was just upgraded. If it lends to this one, show it this
+		// machine's key too, now that it can save it.
+		d.requestPeerSync()
+	}
 }
 
 // upsertPeer saves the peer chosen by pick; see updatePeers.

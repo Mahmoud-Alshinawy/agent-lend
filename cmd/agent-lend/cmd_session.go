@@ -17,6 +17,17 @@ func (a *app) dialOptions(b config.BorrowerConfig) borrower.DialOptions {
 		o.Timeout = b.ConnectTimeout.Std()
 	}
 	o.PreferTailscale = o.PreferTailscale || b.PreferTailscale
+	// Showing a certificate lets the lender recognise this machine when it pairs
+	// again. Borrowing works without one, so a broken key file is left to doctor.
+	if paths, err := a.resolvePaths(); err == nil && o.Identity == nil {
+		name := b.DisplayName
+		if name == "" {
+			name, _ = os.Hostname()
+		}
+		if cert, _, err := borrower.Identity(paths, name); err == nil {
+			o.Identity = &cert
+		}
+	}
 	return o
 }
 

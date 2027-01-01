@@ -2,6 +2,7 @@ package borrower
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"os"
@@ -100,6 +101,44 @@ func Connect(ctx context.Context, p config.Peer, opts DialOptions) (*Conn, error
 	return c, nil
 }
 
+// showKeyTimeout bounds ShowKey, which must leave time for the pairing itself.
+const showKeyTimeout = 5 * time.Second
+
+// ShowKey logs in to the lender at ep with the token saved for it, if any, and
+// shows it opts.Identity. Call it before pairing again: the token proves that
+// this machine is the one in the lender's record, so a record an older version
+// saved without a key gets one and the pairing updates it instead of adding a
+// second. It is best effort; without it the pairing still works.
+func ShowKey(ctx context.Context, path string, ep Endpoints, opts DialOptions) {
+	lenders, err := ListLenders(path)
+	if err != nil || opts.Identity == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, showKeyTimeout)
+	defer cancel()
+	for _, p := range lenders {
+		if !p.SameMachine(config.Peer{SPKIPin: ep.SPKIPin}) {
+			continue
+		}
+		p.Endpoints = config.PeerEndpoints{LAN: ep.LAN, Tailscale: ep.Tailscale}
+		if c, err := Connect(ctx, p, opts); err == nil {
+			_ = c.Close()
+		}
+	}
+}
+
+// Identity returns this machine's certificate and its key fingerprint, creating
+// it on first use. The lock keeps a CLI command and a starting daemon from each
+// writing half of a pair.
+func Identity(paths config.Paths, name string) (tls.Certificate, string, error) {
+	unlock, err := config.LockFile(paths.KeyPath(), config.LockWait)
+	if err != nil {
+		return tls.Certificate{}, "", err
+	}
+	defer unlock()
+	return trust.LoadOrGenerateCert(paths.CertPath(), paths.KeyPath(), name)
+}
+
 // SaveLender stores a lender the user chose to join; see AddLender.
 func SaveLender(path string, p config.Peer) error {
 	_, _, err := AddLender(path, p)
@@ -108,12 +147,17 @@ func SaveLender(path string, p config.Peer) error {
 
 // AddLender stores a lender the user chose to join and returns the record as
 // saved. The pinned key is the lender's identity: a record with the same key is
-// replaced, and a lender with another key never is. If its name belongs to
-// another machine it gets a numbered one. oldName is the replaced record's name.
+// replaced, and a lender with another key never is. If the wanted name belongs
+// to another machine, a known lender keeps the name it has and a new one gets a
+// numbered name. oldName is the replaced record's name; if the two differ, the
+// default_peer setting has to follow.
 func AddLender(path string, p config.Peer) (saved config.Peer, oldName string, err error) {
 	return putLender(path, p, func(store *config.PeerStore, own func(config.Peer) bool, current string) string {
+		if current != "" && config.SamePeerName(current, p.Name) {
+			return current
+		}
 		name := store.DistinctName(p.Name, own)
-		if name != p.Name && config.IsNumberedName(current, p.Name) {
+		if current != "" && name != p.Name {
 			return current
 		}
 		return name
@@ -125,10 +169,10 @@ func AddLender(path string, p config.Peer) (saved config.Peer, oldName string, e
 // friendID is the borrower record of the friend that sent the invite.
 func AddLenderFromFriend(path string, p config.Peer, friendID string) error {
 	_, _, err := putLender(path, p, func(store *config.PeerStore, own func(config.Peer) bool, current string) string {
-		if current == "" {
-			current = p.Name
+		if current != "" {
+			return current
 		}
-		return store.DistinctName(current, own)
+		return store.DistinctName(p.Name, own)
 	}, friendID)
 	return err
 }
